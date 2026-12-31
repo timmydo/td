@@ -6,7 +6,7 @@
 use crate::backoff::{self, Backoff, Entry, Refused, Row, BACKING_OFF, REFUSED};
 use crate::consent::time_setting;
 use crate::consent::volume_setting;
-use crate::consent::{Operation, Request};
+use crate::consent::{Label, Operation, Request};
 use crate::deployment::{bind_intake, unlink_intake};
 use crate::elevation::{self, Table};
 use crate::hostname::Hostname;
@@ -17,7 +17,7 @@ use crate::unlock::Event;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -47,6 +47,10 @@ impl Setting {
             time_setting::Change::decode(value)?;
         } else if let Some(value) = text.strip_prefix("volume ") {
             volume_setting::Change::decode(value)?;
+        } else if let Some(id) = text.strip_prefix(volume_setting::WRITE) {
+            if volume_setting::write_id(id).is_none() {
+                return Err("invalid disk write ID".into());
+            }
         } else {
             Hostname::parse(text)?;
         }
@@ -68,6 +72,8 @@ impl Setting {
             elevation::Operation::ManageTime
         } else if self.0.starts_with("volume ") {
             elevation::Operation::ManageVolumes
+        } else if self.0.starts_with(volume_setting::WRITE) {
+            elevation::Operation::ReplaceMedia
         } else {
             elevation::Operation::SetHostname
         }
@@ -77,11 +83,14 @@ impl Setting {
         match self.operation() {
             elevation::Operation::SetHostname => " Hostname changes require a restart.",
             elevation::Operation::AdminUpdate => " The admin service started that job.",
+
             _ => "",
         }
     }
 }
 
+const NOFOLLOW: i32 = 0x20000;
+const NONBLOCK: i32 = 0x800;
 const SOCKET: &str = "/run/td-authd/1000/hostname";
 const GREETING: &[u8; 8] = b"TDHST01\n";
 /// The reply to a whole frame admitted; `backoff::Refused` gives a
@@ -93,6 +102,9 @@ const SAVED: &str = "/var/lib/td/hostname";
 const CONSENT: Duration = Duration::from_secs(120);
 /// How long `td-disks apply` may take to mount or unmount one volume.
 const VOLUME_APPLY: Duration = Duration::from_secs(60);
+/// How long `td-disks approve-write` may take to reach the waiting writer.
+/// The write itself is not waited for.
+const WRITE_APPROVE: Duration = Duration::from_secs(15);
 /// How long `td-admin` may take to submit an approved update job.
 const ADMIN_SUBMIT: Duration = Duration::from_secs(15);
 
@@ -160,6 +172,7 @@ pub(crate) struct Places {
     owner: u32,
     backoff: Backoff,
     table: fn() -> Result<Table, String>,
+    writes: &'static Path,
 }
 
 impl Places {
@@ -169,12 +182,75 @@ impl Places {
             owner: 0,
             backoff: Backoff::system(Row::Hostname),
             table: Table::load,
+            writes: Path::new(volume_setting::WRITES),
         }
     }
 
     fn saved(&self) -> Result<Setting, String> {
         let name = saved::read_hostname(&self.saved, self.owner)?.ok_or("no saved hostname")?;
         Setting::parse(name.name())
+    }
+
+    /// The write that `id` names, as root's record in a directory only root
+    /// can enter describes it.
+    fn write(&self, requester: u32, id: &str) -> Result<Operation, String> {
+        let gone = |_: io::Error| "no such disk write waits";
+        let directory = std::fs::symlink_metadata(self.writes).map_err(gone)?;
+        if !directory.is_dir()
+            || directory.uid() != self.owner
+            || directory.mode() & 0o7777 != 0o700
+        {
+            return Err("the disk writes' directory is not root's alone".into());
+        }
+        let mut path = [0; 128];
+        let path = crate::allocation::format_into(
+            &mut path,
+            format_args!(
+                "{}/{}{id}",
+                self.writes.display(),
+                volume_setting::WRITE_RECORD
+            ),
+        )
+        .map_err(|_| "disk write record path")?;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW | NONBLOCK)
+            .open(path)
+            .map_err(gone)?;
+        let metadata = file.metadata().map_err(gone)?;
+        if !metadata.is_file() || metadata.uid() != self.owner || metadata.mode() & 0o7777 != 0o600
+        {
+            return Err("the disk write's record is not root's".into());
+        }
+        let mut bytes = [0; volume_setting::WRITE_BYTES];
+        let mut used = 0;
+        while let Some(rest) = bytes.get_mut(used..).filter(|rest| !rest.is_empty()) {
+            match file.read(rest).map_err(gone)? {
+                0 => break,
+                count => used += count,
+            }
+        }
+        let mut labels = [[0; volume_setting::RAW_LABEL]; 2];
+        let write = bytes
+            .get(..used)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| volume_setting::Write::parse(text, &mut labels))
+            .filter(|write| volume_setting::write_id(id) == Some(write.id))
+            .ok_or("malformed disk write record")?;
+        let owned = |text| {
+            crate::allocation::string_in(&crate::allocation::Alloc::UNLIMITED, text)
+                .map_err(crate::refused)
+        };
+        Ok(Operation::WriteMedia {
+            requester,
+            id: write.id,
+            disk: owned(write.disk)?,
+            sequence: write.sequence,
+            bytes: write.bytes,
+            model: write.model.map(Label::model),
+            serial: write.serial.map(Label::serial),
+            holds: owned(write.holds)?,
+        })
     }
 }
 
@@ -723,11 +799,18 @@ pub(crate) fn request(name: &str) -> Result<(), String> {
         }
         _ => return Err("hostname change was not admitted".into()),
     }
-    writeln!(
-        io::stdout(),
-        "A settings change to {} waits. Press Ctrl+Alt+Escape, then H to review it.",
-        name.name()
-    )
+    let mut out = io::stdout();
+    match name.operation() {
+        elevation::Operation::ReplaceMedia => writeln!(
+            out,
+            "The disk write waits for you. Press Ctrl+Alt+Escape, then H to review it."
+        ),
+        _ => writeln!(
+            out,
+            "A settings change to {} waits. Press Ctrl+Alt+Escape, then H to review it.",
+            name.name()
+        ),
+    }
     .map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(3600)))
@@ -735,17 +818,19 @@ pub(crate) fn request(name: &str) -> Result<(), String> {
     stream
         .read_exact(&mut reply)
         .map_err(|e| format!("hostname change ended without a completion receipt: {e}"))?;
-    if reply == [1] {
-        writeln!(
+    let write = name.operation() == elevation::Operation::ReplaceMedia;
+    match (reply == [1], write) {
+        (true, true) => writeln!(io::stdout(), "The disk write was approved."),
+        (true, false) => writeln!(
             io::stdout(),
             "Settings change completed: {}.{}",
             name.name(),
             name.consequence()
-        )
-        .map_err(|e| e.to_string())
-    } else {
-        Err("hostname change was declined, expired or failed".into())
+        ),
+        (false, true) => return Err("the disk write was declined, expired or failed".into()),
+        (false, false) => return Err("hostname change was declined, expired or failed".into()),
     }
+    .map_err(|e| e.to_string())
 }
 
 pub(crate) struct Change {
@@ -817,6 +902,8 @@ impl Change {
                     requester: ready.requester,
                     setting: setting.into(),
                 }
+            } else if let Some(id) = ready.name.name().strip_prefix(volume_setting::WRITE) {
+                places.write(ready.requester, id)?
             } else {
                 Operation::SetHostname {
                     requester: ready.requester,
@@ -940,6 +1027,22 @@ impl Change {
             command.arg("apply").args(change.words());
             // Mounting a large or multi-device filesystem can take a while.
             self.helper = Some(Inspection::printing(command, 511, VOLUME_APPLY)?);
+            self.result = None;
+            return Ok(());
+        }
+        if let Operation::WriteMedia { id, .. } = self.request.operation() {
+            let mut text = [0; 32];
+            let id = crate::allocation::format_into(
+                &mut text,
+                format_args!("{}", volume_setting::Hex(id)),
+            )
+            .map_err(|_| "disk write ID")?;
+            self.committed = true;
+            self.result = Some(false);
+            self.backoff.approved()?;
+            let mut command = Command::new("/bin/td-disks");
+            command.args(["approve-write", id]);
+            self.helper = Some(Inspection::printing(command, 511, WRITE_APPROVE)?);
             self.result = None;
             return Ok(());
         }

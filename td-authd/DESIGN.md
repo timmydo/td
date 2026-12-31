@@ -3730,8 +3730,8 @@ its own `ENTER:` row.
 
 `consent::Request::awaits_approval` names the requests and steps whose
 prompt takes that approval, the one predicate root, the compositor, the
-workers and td-install ask: tags 5, 11, 12, 16, 18, 39, 40, 42, 43, 46 and
-47, tag 17's review, tag 21's identify step, tag 41's step zero and a
+workers and td-install ask: tags 5, 11, 12, 16, 18, 39, 40, 42, 43, 46, 47
+and 48, tag 17's review, tag 21's identify step, tag 41's step zero and a
 login description that carries a disclosure. Those are the first step
 of a first enrollment (8), its first `connect`, of either count, and the
 first step of a removal (10), its `identify`, when the removal leaves at
@@ -3832,10 +3832,10 @@ read. Its text is the line `td-elevation-v1`, then at most 64 rows in
 strictly increasing UID order, each a canonical decimal UID from 1000 to
 65533 and one or more operations, each after a tab, from
 `deploy-rollback`, `set-hostname`, `deploy-publish`, `manage-time`,
-`enroll-admin-key`, `manage-volumes`, `replace-publisher`, `admin-update`
-and `signal-processes` in that order
+`enroll-admin-key`, `manage-volumes`, `replace-publisher`,
+`admin-update`, `signal-processes` and `replace-media` in that order
 without a repeat; every line ends in a newline, and nothing else is
-admitted. The system recipe ships the v1 row, `1000`, then all nine
+admitted. The system recipe ships the v1 row, `1000`, then all ten
 operations (`build_elevation_table`), as regular immutable `/etc`
 content its shape check holds at 0444. Any departure refuses as the
 table's `01`; the table grants and never denies.
@@ -5308,6 +5308,36 @@ what happened. The static image table grants
 the primary owner `manage-volumes`. The public client is `td-authd
 volume add|remove ...`, which `td-disks add` and `remove` run.
 
+## Raw disk writes through the protected settings intake
+
+`disk-write ID` on the same intake asks for the one raw write of a
+removable disk that a root child of `media-serve` holds ready under that
+ID, 32 lowercase hexadecimal digits (`td-disks/DESIGN.md`, "Raw
+writing"). It needs the distinct `replace-media` grant for the owner and
+the requester. The requester says nothing else: at selection root reads
+`/run/td-disks/writes/write-ID`, a regular file of root's with mode 0600
+that is opened with `O_NOFOLLOW | O_NONBLOCK`, and refuses if it is
+absent, malformed or names another ID, or if the directory is not root's
+with mode exactly 0700. The record's one canonical line is
+`setting::Write` in `td-disks/src/setting.rs`, at most 1024 bytes.
+
+Tag 48 carries a requester u32 equal to the owner, the 16-byte ID, the
+disk's sequence number and size as u64s, its name, its model and serial
+number as the labels tag 6 uses, and what is on it, at most 64 bytes of
+`[A-Za-z0-9 ._;-]` that root composed: at most 236 bytes in all. Model and
+serial number are the disk's own bytes and go through the label rule:
+controls and spaces are escaped, and what is too long is cut and marked.
+The prompt shows every field but the ID and the sequence number, and that
+all data on the disk will be lost.
+
+Commitment is consumed first, clears the common backoff and starts only
+`/bin/td-disks approve-write ID` under a fifteen-second Inspection
+deadline. It hands the approval to the waiting child, which compares the
+disk's sequence number and answers before it writes; success is that
+answer. The write itself runs on under `media-serve` with no deadline
+here, and its command tells its end. The public client is `td-authd
+disk-write ID`, which `td-disks write` runs.
+
 Power helper failures report launch errors, monotonic deadline expiry, or
 helper failure/disconnection on the authority's diagnostic stream. Wall-clock
 correction does not alter that two-second Instant deadline. A timeout leaves
@@ -5393,7 +5423,8 @@ above it may quote what the process held. The launcher's other helpers
 keep a tail that no text quotes yet, since root reports their outcome
 as a state or their own printed result: store and login inspection,
 `td-svc status`, `suspend-system`, `td-admin accept-key`, `td-admin
-accept-publisher`, `td-admin submit`, `td-time apply`, `td-disks apply`.
+accept-publisher`, `td-admin submit`, `td-time apply`, `td-disks apply`,
+`td-disks approve-write`.
 The notebook's two processes have their own
 rule ("Notebook token descriptions").
 

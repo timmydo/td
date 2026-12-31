@@ -1,6 +1,8 @@
 //! A disk's bytes to its owner. It changes nothing and asks nobody.
 
-use super::{ask, piece, say, told, Blocks, Disk, Lines, Pieces, Progress, Stop, STEP};
+use super::{
+    ask, connection_ended, piece, say, told, Blocks, Disk, Lines, Pieces, Progress, Stop, STEP,
+};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -81,7 +83,7 @@ fn receive(
     loop {
         let read = pieces
             .fill(blocks.first_mut(STEP))
-            .map_err(|_| told(format_args!("the reader of {name} ended without an answer")))?;
+            .map_err(|_| connection_ended(name))?;
         if read == 0 {
             break;
         }

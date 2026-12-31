@@ -7,7 +7,8 @@ the session owner changes through one consented operation; nothing in
 the recipe graph names a machine's disks, and nothing mounts a disk the
 owner did not name. It also mounts removable media for the session
 owner, without a consent, while the session is unlocked ("Removable
-media" below).
+media" below), reads such a disk raw for the owner and, with one consent
+for each write, writes an image over it ("Raw reading", "Raw writing").
 
 The `no_std` crate `td-disks-model` parses volume settings and
 validates and formats the table. It compiles the same
@@ -211,7 +212,8 @@ to the privilege it already has:
   connection, at most 256
   bytes, whole within five seconds however slowly it arrives: `mount
   DEVICE`, `unmount NAME`, `eject NAME` and `list`, answered `ok …` or
-  `error …`, and `read DISK` ("Raw reading" below). A name matches a mount point before a device. It rechecks
+  `error …`, and `read DISK` and `write DISK` ("Raw reading" and "Raw
+  writing" below). A name matches a mount point before a device. It rechecks
   everything the asker could have lied about: the device is on USB or
   an SD card, has media (non-zero size), no holder, is not a
   partitioned whole disk, is mounted nowhere, shares its disk with no
@@ -333,9 +335,9 @@ the caller's connection as stdin. So a disk that stalls holds up that
 child and no other medium. Until the child ends, a mount or an eject of
 the disk is refused as "being read or written whole"; when it ends, by a
 crash too, what had been mounted is mounted again, unless the disk was
-exchanged. A restarted `media-serve` does not know of a child its
-predecessor started: that child goes on, and an eject then ends it with
-an error.
+exchanged. A `media-serve` that was started again after a crash does not
+know of a child its predecessor started: that child goes on, and an eject
+then ends it with an error.
 
 The child opens the node with `O_NOFOLLOW`, compares it with sysfs as a
 mount does, and claims the disk with `O_EXCL`, which the kernel refuses
@@ -361,6 +363,115 @@ that belong to other accounts.
 A td that starts from a removable stick which holds only its boot loader,
 none of it mounted, cannot be told from any other stick, so its bytes can
 be read.
+
+## Raw writing
+
+`td-disks write DISK [--size BYTES] < IMAGE` writes an image over a
+removable disk from its first byte on. The disk is admitted, unmounted
+and claimed as for a read, by a child `td-disks raw-write DISK DISKSEQ
+ID`, and the caller gets no descriptor of it either. A disk that is
+write-protected is refused too. What differs is the consent and what must
+be true before the command says "written".
+
+**The consent.** One trusted approval is for one write to the disk that
+was shown, and no approval is remembered. `media-serve` draws a random
+16-byte ID and makes the file `write-ID`, root's alone (0600), in
+`/run/td-disks/writes` (`setting::WRITES`). That directory is root's with
+mode 0700 from the moment it is made, and `media-serve`, the child, the
+approval's helper and root's authority each refuse it when it is not: so
+whatever the umask is and whatever mode a socket has in its first moment,
+nobody but root reaches a file in it. The ID is no secret, and knowing it
+approves nothing. The child claims the disk, looks at it and fills that
+record with one line (`setting::Write`): the ID, the disk's name, sequence
+number and size, its model and serial number as sysfs has them, and what
+is on it. It then waits for a message at the datagram socket
+`write-ID.s`. The caller learns the ID and queues it, and nothing else, as
+the settings request `disk-write ID` (`td-authd/DESIGN.md`, "Raw disk
+writes through the protected settings intake"). Root's authority reads
+the record itself and shows it. After the person's Enter it runs
+`/bin/td-disks approve-write ID`, which sends the approval from a socket
+that it binds as `write-ID.a` in the same directory. The child drops a
+message from any other address, and one from that address unless the
+socket there is root's: the kernel gives a socket's file to the user that
+bound it, so that owner is the sender's. (This stands for `SO_PEERCRED`,
+which Rust's standard library does not offer, in a crate that forbids
+`unsafe`.) The child has the kernel look for an exchanged card, compares
+the sequence number, answers, removes the files and only then begins: so
+an approval works once, only for the disk that was shown, and not after
+its helper has given up and told the person of a failure. A stick that is
+exchanged between the question and the answer ends the request. The
+child holds the disk while it waits, for as long as the caller stays; the
+settings intake ends a request that nobody answers.
+
+"What is on it" is made by root from a fixed set of words. For each
+partition, or for the whole disk when it has none, it is the type and
+label that `media-identify` finds, `unknown` or `unreadable`; without any,
+`nothing td knows`. Root maps the label as for a mount point, so it is one
+word without a space or a semicolon, whatever the worker answers. A
+list that is longer than the prompt's row ends in `more`. So a disk that
+holds a LUKS or Btrfs volume says `unknown`.
+
+**The image** is a stream whose length nobody need know. What shows
+before the question is refused before it: an empty image, one longer than
+the disk, and one that `--size` contradicts. The length shows of a file,
+and of a pipe that ends within its first 1 MiB.
+The caller's half sends it in the pieces a read uses; after the empty
+piece a line `end BYTES` closes it, so a connection that breaks is never
+the image's end. The child:
+
+1. clears the disk's first 1 MiB, so its old partition table is gone;
+2. writes everything behind the image's first 1 MiB, with `O_DIRECT` and
+   comparing the sequence number at each step;
+3. sees that the image is whole: the caller's count agrees, and a GPT in
+   it does not name a last block that did not come. `--size BYTES` says
+   what the length must be, and replaces the look at the GPT;
+4. flushes the disk, writes the first 1 MiB and flushes it again;
+5. reads the image's whole length back with `O_DIRECT`, which passes the
+   page cache, and compares its SHA-256 with that of what came;
+6. gives up its claim and has the kernel read the partitions again
+   (`/bin/td-init reread-partitions`).
+
+Only then the command says `written`. A disk or driver that refuses
+`O_DIRECT` is refused before the question: compared with the page cache,
+"written" would say nothing about the disk. If the image ends inside a
+block, zeros fill the block, and the command says how many. An image
+shorter than 1 MiB leaves the rest of that first 1 MiB zero. Everything
+behind the image stays as it was: a write is not an erasure.
+
+**What ends a write early.**
+
+| what happens | before the first byte | after it |
+|---|---|---|
+| no, or no answer in the intake's time | nothing was written | |
+| the image is longer than the disk | refused, if its length shows | an error at the disk's end |
+| the image ends early | refused, if its length shows and `--size` is another | an error, if its GPT, `--size` or a broken input shows it; an image with neither GPT nor `--size` cannot show it |
+| the image stalls | the question waits for its first 1 MiB | the write waits as long as the caller does |
+| the disk is pulled out or exchanged | the request ends | an error |
+| the caller is killed | the request ends | the child stops at its next piece or step |
+| the session locks | nothing can be approved until it is unlocked | the write goes on, and the command tells its end |
+
+Before the first byte, the child leaves the record, by which
+`media-serve` knows that nothing was written and mounts what it had
+unmounted. After it, a write that does not end well leaves the first
+1 MiB clear, also when only the comparison failed or was cut short, so no
+table names half an image. The command then says that the disk has no
+partition table now and must be written again. It says so only on the
+child's word: where the command ends the write, for a broken input or a wrong
+`--size`, it waits for that word and the child's end. Where a disk that is gone
+or broken could not be cleared, it says that what is on it is not the
+image. `media-serve` removes the write's files when its child ends,
+however it ends, and at its own start, so the next request is
+possible at once.
+
+After a write `media-serve` mounts nothing. `media-watch` treats a
+partition whose name is new as it does one that was plugged in, so the
+command says to eject the disk before it is pulled out.
+
+What this does not establish: the prompt shows what the disk says of
+itself, and a hostile stick can give any model and serial number. That
+the comparison agrees says that the disk gave the bytes back once, not
+that it keeps them. The boot stick of "Raw reading" can be written over
+as it can be read, with the person's approval.
 
 ## Status
 

@@ -67,6 +67,7 @@ impl Fixture {
             owner: self.scratch.owner.0,
             backoff: self.scratch.backoff(),
             table,
+            writes: Path::new("/nonexistent"),
         }
     }
 
@@ -890,6 +891,108 @@ fn volume_changes_have_a_distinct_principal_and_refuse_malformed_values() {
         },
     )
     .is_err());
+}
+
+/// The description of a disk write is root's record of it and nothing the
+/// requester says: without that record, or with one that is not root's own
+/// or names another write, there is nothing to approve.
+#[test]
+fn a_disk_write_is_described_by_roots_record_alone() {
+    let id = "a5".repeat(16);
+    let record = format!("{id} sdc 17 31042043904 x{} - vfat CAMERA\n", "1b5b324a");
+    let tree = crate::test_temp::TempDir::new("disk-write").unwrap();
+    let path = tree.path().join(format!("write-{id}"));
+    let describe = || {
+        let fixture = Fixture::new("td");
+        let (mut intake, client) = queued_for_consent(&fixture, &format!("disk-write {id}"));
+        intake.places.writes = Box::leak(tree.path().to_path_buf().into_boxed_path());
+        let ready = intake.select().unwrap();
+        assert_eq!(ready.operation(), elevation::Operation::ReplaceMedia);
+        let change = intake.describe(PRIMARY_UID, ready);
+        drop(client);
+        (fixture, change)
+    };
+    let refused = || describe().1.err().unwrap();
+    let mode = |mode| fs::set_permissions(tree.path(), fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o700);
+    assert_eq!(refused(), "no such disk write waits");
+    fs::write(&path, &record).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(refused(), "the disk write's record is not root's");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let other = record.replacen("a5", "b5", 1);
+    for wrong in ["", &other, record.trim_end(), &"x".repeat(5000)] {
+        fs::write(&path, wrong).unwrap();
+        assert_eq!(refused(), "malformed disk write record");
+    }
+    let elsewhere = tree.path().join("elsewhere");
+    fs::write(&elsewhere, &record).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert_eq!(refused(), "no such disk write waits");
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &record).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Where others can enter, the right record is not taken either.
+    for open in [0o755, 0o711, 0o770, 0o1700] {
+        mode(open);
+        assert_eq!(
+            refused(),
+            "the disk writes' directory is not root's alone",
+            "{open:o}"
+        );
+    }
+    mode(0o700);
+
+    let (_fixture, change) = describe();
+    let mut change = change.unwrap();
+    let request = change.request().clone();
+    assert!(request.awaits_approval());
+    assert_eq!(Request::decode(&request.encode()).unwrap(), request);
+    assert_eq!(
+        request.operation(),
+        &Operation::WriteMedia {
+            requester: PRIMARY_UID,
+            id: [0xa5; 16],
+            disk: "sdc".into(),
+            sequence: 17,
+            bytes: 31_042_043_904,
+            model: Some(Label::model(b"\x1b[2J")),
+            serial: None,
+            holds: "vfat CAMERA".into(),
+        }
+    );
+    // Nothing runs before the person's Enter on the presented prompt, nor
+    // after a no.
+    assert!(change.commit(&request).is_err());
+    change.presented(&request).unwrap();
+    change.cancel().unwrap();
+    assert!(change.commit(&request).is_err());
+    assert!(matches!(change.poll().unwrap(), Event::Failed(_)));
+    assert!(change.helper.is_none());
+}
+
+#[test]
+fn disk_writes_have_a_distinct_principal_and_name_one_id() {
+    let id = "a5".repeat(16);
+    assert_eq!(
+        Setting::parse(&format!("disk-write {id}"))
+            .unwrap()
+            .operation(),
+        elevation::Operation::ReplaceMedia
+    );
+    for text in [
+        "disk-write ".to_string(),
+        "disk-write sdc".into(),
+        format!("disk-write {id}\n"),
+        format!("disk-write {}", id.to_uppercase()),
+        format!("disk-write x/{id}"),
+    ] {
+        assert!(Setting::parse(&text).is_err(), "{text:?}");
+    }
+    let table = Table::parse("td-elevation-v1\n1000\tmanage-volumes\n").unwrap();
+    assert!(!table.grants(1000, elevation::Operation::ReplaceMedia));
 }
 
 #[test]

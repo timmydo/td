@@ -31,6 +31,7 @@ dependencies = [
  "td-btrfs",
  "td-disks-model",
  "td-fs",
+ "td-primitives",
 ]
 
 [[package]]
@@ -43,6 +44,10 @@ dependencies = [
 
 [[package]]
 name = "td-fs"
+version = "0.1.0"
+
+[[package]]
+name = "td-primitives"
 version = "0.1.0"
 
 [[package]]

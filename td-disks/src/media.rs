@@ -10,7 +10,8 @@
 //! holding only the device root opened.
 
 use crate::probe;
-use crate::raw::{self, attribute, told, under};
+use crate::raw::{self, attribute, told, under, write::Wait};
+use crate::setting::Hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -40,7 +41,7 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 /// The identify worker's reads of a device that may stall. A stopped disk
 /// takes 5 to 20 seconds to spin up; other media wait meanwhile, so a slower
 /// one is asked again rather than waited for longer.
-const IDENTIFY_DEADLINE: Duration = Duration::from_secs(30);
+pub const IDENTIFY_DEADLINE: Duration = Duration::from_secs(30);
 /// How often the watcher asks for a medium that did not answer in time.
 const IDENTIFY_TRIES: usize = 4;
 /// How `serve` ends the reply about one.
@@ -231,7 +232,16 @@ pub struct Job {
     sequence: u64,
     /// What was mounted from the disk before, to be mounted again.
     mounted: Vec<String>,
+    /// A write's record, by which one that never began is known.
+    wait: Option<Wait>,
     child: Child,
+}
+
+/// What a child is started for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Raw {
+    Read,
+    Write,
 }
 
 /// A disk that may be claimed whole: its sequence number and what `serve`
@@ -352,72 +362,82 @@ impl Serve {
         &self,
         device: File,
     ) -> Result<Option<(Media, Option<String>)>, String> {
-        let (mut reader, writer) = UnixStream::pair().map_err(|e| e.to_string())?;
-        reader.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let mut command = Command::new(&self.worker);
-        command
-            .arg(IDENTIFY_VERB)
-            .env_clear()
-            .current_dir("/")
-            .stdin(device)
-            .stdout(Stdio::from(OwnedFd::from(writer)))
-            .stderr(Stdio::null());
-        if fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid() == 0 {
-            command.uid(IDENTIFY_UID).gid(IDENTIFY_UID);
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("{IDENTIFY_VERB}: {e}"))?;
-        // The command keeps its copy of the writer, which would hide EOF.
-        drop(command);
-        // Polled on this thread, so what survives a deadline is at most the one
-        // reaper: a stalled worker, or a descendant holding the socket, pins
-        // nothing else of root's.
-        let started = Instant::now();
-        let mut reply = Vec::new();
-        let mut buffer = [0u8; MAX_IDENTITY as usize + 1];
-        let mut ended = false;
-        let status = loop {
-            if !ended {
-                match reader.read(&mut buffer) {
-                    Ok(0) => ended = true,
-                    Ok(read) => {
-                        reply.extend_from_slice(buffer.get(..read).unwrap_or(&[]));
-                        if reply.len() as u64 > MAX_IDENTITY {
-                            abandon(child);
-                            return Err(format!("{IDENTIFY_VERB} answered too much"));
-                        }
-                        continue;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => {
-                        abandon(child);
-                        return Err(format!("{IDENTIFY_VERB}: {error}"));
-                    }
-                }
-            }
-            if ended {
-                match child.try_wait() {
-                    Ok(Some(status)) => break status,
-                    Ok(None) => {}
-                    Err(error) => {
-                        abandon(child);
-                        return Err(format!("{IDENTIFY_VERB}: {error}"));
-                    }
-                }
-            }
-            if started.elapsed() >= self.identify_deadline {
-                abandon(child);
-                return Err(format!("the device {UNANSWERED}"));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        if !status.success() {
-            return Err(format!("{IDENTIFY_VERB} failed"));
-        }
-        parse_identity(&String::from_utf8_lossy(&reply))
+        identify_by_worker(&self.worker, self.identify_deadline, device)
     }
+}
 
+pub fn identify_by_worker(
+    worker: &Path,
+    deadline: Duration,
+    device: File,
+) -> Result<Option<(Media, Option<String>)>, String> {
+    let (mut reader, writer) = UnixStream::pair().map_err(|e| e.to_string())?;
+    reader.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let mut command = Command::new(worker);
+    command
+        .arg(IDENTIFY_VERB)
+        .env_clear()
+        .current_dir("/")
+        .stdin(device)
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .stderr(Stdio::null());
+    if fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid() == 0 {
+        command.uid(IDENTIFY_UID).gid(IDENTIFY_UID);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{IDENTIFY_VERB}: {e}"))?;
+    // The command keeps its copy of the writer, which would hide EOF.
+    drop(command);
+    // Polled on this thread, so what survives a deadline is at most the one
+    // reaper: a stalled worker, or a descendant holding the socket, pins
+    // nothing else of root's.
+    let started = Instant::now();
+    let mut reply = Vec::new();
+    let mut buffer = [0u8; MAX_IDENTITY as usize + 1];
+    let mut ended = false;
+    let status = loop {
+        if !ended {
+            match reader.read(&mut buffer) {
+                Ok(0) => ended = true,
+                Ok(read) => {
+                    reply.extend_from_slice(buffer.get(..read).unwrap_or(&[]));
+                    if reply.len() as u64 > MAX_IDENTITY {
+                        abandon(child);
+                        return Err(format!("{IDENTIFY_VERB} answered too much"));
+                    }
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    abandon(child);
+                    return Err(format!("{IDENTIFY_VERB}: {error}"));
+                }
+            }
+        }
+        if ended {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(error) => {
+                    abandon(child);
+                    return Err(format!("{IDENTIFY_VERB}: {error}"));
+                }
+            }
+        }
+        if started.elapsed() >= deadline {
+            abandon(child);
+            return Err(format!("the device {UNANSWERED}"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if !status.success() {
+        return Err(format!("{IDENTIFY_VERB} failed"));
+    }
+    parse_identity(&String::from_utf8_lossy(&reply))
+}
+
+impl Serve {
     /// `/run/media` root-owned 0755, and the owner's directory beneath it
     /// root-owned too, so no mount point can be swapped for a link, with
     /// the owner's private group at 0750, so no other account reads a
@@ -568,13 +588,13 @@ impl Serve {
 
     /// Start `verb` for the whole disk `name` with the caller as its stdin.
     /// Whatever ends early, the caller reads why and finds its media mounted.
-    fn raw(&self, caller: UnixStream, verb: &str, name: &str) -> Result<(), String> {
+    fn raw(&self, caller: UnixStream, what: Raw, name: &str) -> Result<(), String> {
         let refused = |why: String| {
             let _ = raw::say(&caller, format_args!("error {}", printable(&why)));
             why
         };
         let admitted = self.admit(name).map_err(refused)?;
-        let started = self.start(&caller, verb, name, &admitted);
+        let started = self.start(&caller, what, name, &admitted);
         if let Err(error) = started {
             self.remount(name, &admitted);
             return Err(refused(error));
@@ -585,11 +605,11 @@ impl Serve {
     fn start(
         &self,
         caller: &UnixStream,
-        verb: &str,
+        what: Raw,
         name: &str,
         admitted: &Admitted,
     ) -> Result<(), String> {
-        let text = |error: io::Error| told(format_args!("{verb}: {error}"));
+        let text = |error: io::Error| told(format_args!("start {name}'s child: {error}"));
         let admission = td_alloc::Alloc::UNLIMITED;
         let mut number = [0; 20];
         let sequence = td_alloc::format_into(&mut number, format_args!("{}", admitted.sequence))
@@ -604,14 +624,34 @@ impl Serve {
         let mut jobs = self.jobs.lock().map_err(|_| String::new())?;
         td_alloc::reserve_vec(&admission, &mut jobs, 1).map_err(|_| String::new())?;
         let stdin = OwnedFd::from(caller.try_clone().map_err(text)?);
-        let child = Command::new(&self.worker)
-            .args([verb, name, sequence])
+        let mut command = Command::new(&self.worker);
+        command
             .env_clear()
             .current_dir("/")
             .stdin(stdin)
-            .stdout(Stdio::null())
-            .spawn()
-            .map_err(text)?;
+            .stdout(Stdio::null());
+        let wait = match what {
+            Raw::Read => {
+                command.args([raw::read::VERB, name, sequence]);
+                None
+            }
+            Raw::Write => {
+                let id = raw::write::draw().map_err(text)?;
+                let mut text_of = [0; 32];
+                let word = td_alloc::format_into(&mut text_of, format_args!("{}", Hex(&id)))
+                    .map_err(|_| String::new())?;
+                command.args([raw::write::VERB, name, sequence, word]);
+                let wait = Wait::new(&self.records(), &id);
+                wait.create().map_err(text)?;
+                Some(wait)
+            }
+        };
+        let child = command.spawn().map_err(|error| {
+            if let Some(wait) = &wait {
+                wait.remove();
+            }
+            text(error)
+        })?;
         td_alloc::push_in(
             &admission,
             &mut jobs,
@@ -619,14 +659,22 @@ impl Serve {
                 disk,
                 sequence: admitted.sequence,
                 mounted,
+                wait,
                 child,
             },
         )
         .map_err(|_| String::new())
     }
 
-    /// Finish the jobs whose child has ended: a disk that was only read has
-    /// its media mounted again.
+    /// Root's directory with the records of writes, beside the socket:
+    /// `setting::WRITES`.
+    fn records(&self) -> PathBuf {
+        let run = self.socket.parent().unwrap_or(Path::new("/run/td-disks"));
+        under(run, "writes")
+    }
+
+    /// Finish the jobs whose child has ended, however it did. A disk that
+    /// was not written to has its media mounted again.
     pub fn reap(&self) {
         loop {
             let ended = {
@@ -639,6 +687,9 @@ impl Serve {
                 ended.map(|at| jobs.swap_remove(at))
             };
             let Some(job) = ended else { return };
+            if job.wait.is_some_and(|wait| !wait.remove()) {
+                continue;
+            }
             self.remount(
                 &job.disk,
                 &Admitted {
@@ -829,7 +880,7 @@ impl Serve {
             Some(Request::Unmount(which)) => self.unmount(which),
             Some(Request::Eject(which)) => self.eject(which),
             Some(Request::List) => self.list(),
-            _ => Err("expected mount, unmount, eject or read NAME, or list".into()),
+            _ => Err("expected mount, unmount, eject, read or write NAME, or list".into()),
         };
         match result {
             Ok(text) if text.ends_with('\n') || text.is_empty() => format!("ok\n{text}"),
@@ -858,6 +909,8 @@ impl Serve {
     pub fn serve(&self) -> Result<(), String> {
         self.prepare()?;
         let listener = self.bind()?;
+        // A write that waited for its approval cannot get it any more.
+        raw::write::sweep(&self.records());
         let (sys, dev) = (self.sys.clone(), self.dev.clone());
         std::thread::Builder::new()
             .spawn(move || loop {
@@ -889,10 +942,13 @@ impl Serve {
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         let line = read_request(&stream, Instant::now() + REQUEST_DEADLINE)?;
-        if let Some(Request::Read(name)) = model::request(&line) {
-            return self
-                .raw(stream, raw::read::VERB, name)
-                .map_err(io::Error::other);
+        let raw = match model::request(&line) {
+            Some(Request::Read(name)) => Some((Raw::Read, name)),
+            Some(Request::Write(name)) => Some((Raw::Write, name)),
+            _ => None,
+        };
+        if let Some((what, name)) = raw {
+            return self.raw(stream, what, name).map_err(io::Error::other);
         }
         let reply = self.answer(&line);
         (&stream).write_all(reply.as_bytes())
@@ -1249,16 +1305,16 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let spawner = source
-            .split_once("pub fn identify_confined(")
-            .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+            .split_once("pub fn identify_by_worker(")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
             .map(|(body, _)| body)
             .unwrap();
         // The same value in both columns, and this test holds which: 65534 is
         // td-time's worker and a human's uid would pass the worker's own guard.
         assert_eq!(IDENTIFY_UID, 65532);
         assert!(spawner.contains(
-            "if fs::metadata(\"/proc/self\").map_err(|e| e.to_string())?.uid() == 0 {\n            \
-             command.uid(IDENTIFY_UID).gid(IDENTIFY_UID);\n        }"
+            "if fs::metadata(\"/proc/self\").map_err(|e| e.to_string())?.uid() == 0 {\n        \
+             command.uid(IDENTIFY_UID).gid(IDENTIFY_UID);\n    }"
         ));
         assert!(spawner.contains(".env_clear()"));
         assert!(spawner.contains(".stdin(device)"));
@@ -1410,7 +1466,7 @@ mod tests {
             mounts: root.join("mounts"),
             mount: "/nonexistent/mount".into(),
             umount: "/nonexistent/umount".into(),
-            worker: "/nonexistent/td-disks".into(),
+            worker: "/proc/self/exe".into(),
             identify_deadline: IDENTIFY_DEADLINE,
             uid: 1000,
             gid: 100,
@@ -1517,6 +1573,7 @@ mod tests {
             disk: "sde".into(),
             sequence: 17,
             mounted: vec![],
+            wait: None,
             child,
         });
         for request in ["mount sde1", "eject sde1", "eject sde"] {
@@ -1554,6 +1611,28 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(60));
             serve.reap();
             std::thread::sleep(Duration::from_millis(10));
+        }
+        // A write's child that dies without a word leaves no record, and the
+        // next request is admitted at once.
+        for _ in 0..2 {
+            let admitted = serve.admit("sde").unwrap();
+            let (_caller, child) = UnixStream::pair().unwrap();
+            serve.start(&child, Raw::Write, "sde", &admitted).unwrap();
+            let waits = || {
+                fs::read_dir(serve.records())
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with("write-"))
+            };
+            assert!(waits());
+            assert_eq!(refused("sde"), "sde is being read or written whole");
+            let started = Instant::now();
+            while !serve.jobs.lock().unwrap().is_empty() {
+                assert!(started.elapsed() < Duration::from_secs(60));
+                serve.reap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!waits());
         }
         assert!(serve.admit("sde").is_ok());
         assert_eq!(look(), ["mount sde1: error sde1 has no device number\n"]);

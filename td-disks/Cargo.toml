@@ -14,6 +14,7 @@ clippy-all-targets = true
 td-alloc = { path = "../td-alloc" }
 td-disks-model = { path = "../td-disks-model" }
 td-fs = { path = "../td-fs" }
+td-primitives = { path = "../td-primitives" }
 
 [dev-dependencies]
 td-btrfs = { path = "../td-btrfs" }

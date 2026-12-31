@@ -1758,7 +1758,7 @@ mod confinement {
         };
         assert_eq!(
             fingerprint(include_str!("../../td-authd/src/consent.rs")),
-            0x0fa54ab146d99049,
+            0xede012a7ed96509f,
             "shared consent changed: reconcile td-secret's lib.rs, td-authd's confinement test and this pin"
         );
         assert_eq!(fingerprint(AUTHORITY), AUTHORITY_FINGERPRINT);

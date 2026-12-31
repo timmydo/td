@@ -9216,8 +9216,8 @@ WAITING` only while the count `1f` carries is not zero, each followed by
 requests it counts), or `H: REFUSED - SETTINGS BACKOFF UNUSABLE` while
 root cannot read or write the backoff; with nothing waiting, nothing
 denied and a working intake there is no row. The settings intake queues a
-hostname, time, extra-volume, admin-key, publisher or local
-admin-update request; the prompt's first line names which. Any other `1f`
+hostname, time, extra-volume, admin-key, publisher, local
+admin-update or raw disk write request; the prompt's first line names which. Any other `1f`
 answer ends the paired generation; the direct profile, which has no
 authority, shows no `H` row. The row is a notice: `H` asks root
 whatever it says, or whether it shows, and root decides. Root's description must be the
@@ -10594,6 +10594,15 @@ restarts. It uses the ordinary fresh presented Enter approval; success
 says UPDATE JOB SUBMITTED once the admin service started that job, which
 runs on there. Another job already running is a failure.
 `td-update/ADMIN.md`, "Local consent", owns the policy.
+
+### Raw disk write
+
+H also selects tag 48, an image over a removable disk that the primary
+account asked for with `td-disks write` (td-disks/DESIGN.md, "Raw
+writing"). It uses the ordinary fresh presented Enter approval. Success
+says DISK WRITE APPROVED once the writer took the approval; the write runs
+on without the attention screen, also while the session is locked, and
+its command says how it ended.
 
 ### Update publisher recovery
 

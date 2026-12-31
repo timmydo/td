@@ -149,7 +149,7 @@ const USAGE: &str = "usage: td-authd channel-check --peer-uid UID | \
      td-authd workspace-exec UID LAUNCHER SPEC pty|pipes TERM -- PROGRAM [ARG...] | \
      td-authd workspace-empty UID | \
      td-authd request-update SOURCE DEPLOYMENT-ID | td-authd request-hostname NAME | \
-     td-authd time ACTION VALUE | td-authd volume add|remove ...";
+     td-authd time ACTION VALUE | td-authd volume add|remove ... | td-authd disk-write ID";
 
 fn run(arguments: &[String]) -> Result<(), String> {
     let admission = allocation::Alloc::UNLIMITED;
@@ -172,6 +172,16 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if let [verb, name] = arguments {
         if verb == "request-hostname" {
             return set_hostname::request(name);
+        }
+        if verb == "disk-write" {
+            let mut request = [0; 64];
+            return set_hostname::request(
+                allocation::format_into(
+                    &mut request,
+                    format_args!("{}{name}", consent::volume_setting::WRITE),
+                )
+                .map_err(|_| USAGE)?,
+            );
         }
     }
     if let [verb, source, deployment] = arguments {

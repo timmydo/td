@@ -502,8 +502,8 @@ hardware remains trusted; keyboard events never prove a FIDO assertion.
 
 It says what the first operations are and why. Time management shares
 the protected settings queue and has its own `manage-time` grant, as
-extra volumes have `manage-volumes`. The protocol, encodings and write
-rules are in
+extra volumes have `manage-volumes` and raw disk writes `replace-media`.
+The protocol, encodings and write rules are in
 `td-authd/DESIGN.md`, "Elevation operations"; which key presses
 confirm is in `td-compositor/DESIGN.md`, "Elevation consent".
 
@@ -515,6 +515,7 @@ confirm is in `td-compositor/DESIGN.md`, "Elevation consent".
 | `replace-publisher` | `td-admin trust-publisher` queues a typed settings request; H selects it | the complete public-root SHA-256; future-release authority and version-history reset | `/bin/td-admin accept-publisher SHA256` |
 | `manage-time` | `td-time` queues a typed settings request; the menu's `H` selects it | exact UTC timestamp, timezone identifier, or automatic on/off | `/bin/td-time apply ACTION VALUE` |
 | `manage-volumes` | `td-disks` queues a typed settings request; the menu's `H` selects it | the volume's name, filesystem UUID and kind, and whether its programs may run | `/bin/td-disks apply add\|remove ...` |
+| `replace-media` | `td-disks write` queues a typed settings request that names one waiting write by its ID; the menu's `H` selects it | the removable disk's name, size, model, serial number and present contents, from root's own record | `/bin/td-disks approve-write ID`, which lets the root child that holds the disk write the requester's image over it once |
 | `admin-update` | `td-admin update` or `update-from-source`, run locally, queues a typed settings request; the menu's `H` selects it. The menu's `U` starts trusted main's, without reboot, with no request or prompt | signed release or trusted main, and whether it restarts | `/bin/td-admin submit update\|update-from-source [--no-reboot]` |
 
 **`deploy-rollback`.** The person opens secure attention and presses
@@ -596,8 +597,9 @@ queued request, to its requester, refuses with a named diagnostic
 (property 4). Its v1 row is "UID 1000 may perform every v1 operation":
 `deploy-rollback`, `set-hostname`, `deploy-publish` (update
 installation), `manage-time`, `enroll-admin-key`, `manage-volumes`,
-`replace-publisher` and `admin-update`. Each authorizes one reviewed
-setting or, for `admin-update`, one fixed admin service job, never
+`replace-publisher`, `admin-update` and `replace-media`. Each authorizes
+one reviewed setting or, for `admin-update`, one fixed admin service job
+and, for `replace-media`, one image over the shown removable disk, never
 arbitrary root execution; `td-time/DESIGN.md` defines clock and RTC
 policy and `td-disks/DESIGN.md` which volumes mount. A machine with
 other rows builds them into its own image; no user's home or setting

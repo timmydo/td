@@ -261,6 +261,8 @@ pub enum Request<'a> {
     List,
     /// A whole disk's bytes to the caller.
     Read(&'a str),
+    /// The caller's image over a whole disk.
+    Write(&'a str),
 }
 
 pub fn request(text: &str) -> Option<Request<'_>> {
@@ -275,6 +277,7 @@ pub fn request(text: &str) -> Option<Request<'_>> {
         "unmount" if canonical() => Some(Request::Unmount(name)),
         "eject" if canonical() => Some(Request::Eject(name)),
         "read" if media_name(name) => Some(Request::Read(name)),
+        "write" if media_name(name) => Some(Request::Write(name)),
         _ => None,
     }
 }
@@ -470,6 +473,8 @@ mod tests {
         assert_eq!(request("mount sda1"), Some(Request::Mount("sda1")));
         assert_eq!(request("mount sda1 "), None);
         assert_eq!(request("read mmcblk0"), Some(Request::Read("mmcblk0")));
+        assert_eq!(request("write sdc"), Some(Request::Write("sdc")));
+        assert_eq!(request("write sdc 1"), None);
         assert_eq!(request("read ../sda"), None);
         assert_eq!(request("read vda"), None);
         let owned = [

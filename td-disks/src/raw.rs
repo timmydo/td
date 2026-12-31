@@ -7,8 +7,10 @@
 //! the CLI.
 
 pub mod read;
+pub mod write;
 
 use crate::probe;
+use crate::setting::RAW_LABEL;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -25,6 +27,7 @@ use td_alloc::Alloc;
 const O_EXCL: i32 = 0o200;
 const O_DIRECT: i32 = 0o40000;
 const O_NOFOLLOW: i32 = 0o400000;
+const O_NONBLOCK: i32 = 0o4000;
 
 /// The bytes moved at once: what a run holds in memory, whatever the disk's
 /// size, and how often it looks whether the disk is still the same.
@@ -47,6 +50,15 @@ pub enum Stop {
     Held,
     /// The disk cannot be read past the page cache.
     Cached,
+    /// The disk's switch or its kernel says that it is not to be written.
+    Protected,
+    /// The image goes on where the disk ends.
+    Long,
+    /// The image ends after this many bytes, and its own table says that it
+    /// has so many.
+    Short(u64, u64),
+    /// What was read back is not what was written.
+    Differs,
     /// The kernel refused a step on the disk, at this byte.
     Device(&'static str, u64, io::Error),
     /// Something other than the disk failed.
@@ -61,6 +73,13 @@ impl fmt::Display for Stop {
             Self::Exchanged => f.write_str("the disk was pulled out or exchanged"),
             Self::Held => f.write_str("the disk or a part of it is in use"),
             Self::Cached => f.write_str("the disk cannot be read past the system's cache"),
+            Self::Protected => f.write_str("the disk is write-protected"),
+            Self::Long => f.write_str("the image is longer than the disk"),
+            Self::Short(came, needs) => write!(
+                f,
+                "the image ends early: {came} bytes came and its partition table is for {needs}"
+            ),
+            Self::Differs => f.write_str("the disk does not give back what was written to it"),
             Self::Device(what, at, error) => write!(f, "{what} at byte {at} failed: {error}"),
             Self::System(what, error) => write!(f, "{what}: {error}"),
             Self::Memory => f.write_str("out of memory"),
@@ -111,9 +130,18 @@ pub struct Disk {
     pub bytes: u64,
     /// The logical block size, which every offset and length is a multiple of.
     pub block: usize,
-    /// Its sysfs `diskseq`, which a new disk under the same name, or another
-    /// card in the same reader, changes.
-    sequence: (PathBuf, u64),
+    watch: Watch,
+}
+
+/// By what a disk is known to be still the same: a new disk under the same
+/// name, or another card in the same reader, changes its sequence number.
+pub struct Watch {
+    /// The node, which makes the kernel look for an exchanged card when it
+    /// is opened.
+    pub node: PathBuf,
+    /// The sysfs file with the number, and the number.
+    pub diskseq: PathBuf,
+    pub sequence: u64,
 }
 
 impl Disk {
@@ -141,6 +169,7 @@ impl Disk {
             .open(&node)
             .map_err(|error| match error.kind() {
                 io::ErrorKind::ResourceBusy => Stop::Held,
+                io::ErrorKind::ReadOnlyFilesystem => Stop::Protected,
                 io::ErrorKind::InvalidInput => Stop::Cached,
                 _ => Stop::System("open the disk", error),
             })?;
@@ -153,12 +182,20 @@ impl Disk {
         let block = attribute(&under(&entry, "queue/logical_block_size"))
             .and_then(|text| text.parse().ok())
             .ok_or(Stop::Exchanged)?;
-        Self::over(file, block, (under(&entry, "diskseq"), sequence))
+        if write && attribute(&under(&entry, "ro")).as_deref() != Some("0") {
+            return Err(Stop::Protected);
+        }
+        let watch = Watch {
+            node,
+            diskseq: under(&entry, "diskseq"),
+            sequence,
+        };
+        Self::over(file, block, watch)
     }
 
     /// The disk behind an open file, once its first block was read past the
     /// cache: a run never begins on one that would answer from memory.
-    pub fn over(file: File, block: usize, sequence: (PathBuf, u64)) -> Result<Self, Stop> {
+    pub fn over(file: File, block: usize, watch: Watch) -> Result<Self, Stop> {
         use std::io::{Seek, SeekFrom};
         let bytes = (&file)
             .seek(SeekFrom::End(0))
@@ -177,7 +214,7 @@ impl Disk {
             file,
             bytes,
             block,
-            sequence,
+            watch,
         };
         let mut first = Blocks::new(block)?;
         match disk.read(first.first_mut(block), 0) {
@@ -190,12 +227,46 @@ impl Disk {
 
     /// Whether this is still the disk the run began with.
     pub fn same(&self) -> Result<(), Stop> {
-        let (path, expected) = &self.sequence;
-        if attribute(path).and_then(|text| text.parse().ok()) == Some(*expected) {
+        let now = attribute(&self.watch.diskseq).and_then(|text| text.parse().ok());
+        if now == Some(self.watch.sequence) {
             Ok(())
         } else {
             Err(Stop::Exchanged)
         }
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.watch.sequence
+    }
+
+    /// `same`, after the kernel looked for an exchanged card.
+    pub fn look(&self) -> Result<(), Stop> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(&self.watch.node)
+            .map_err(|_| Stop::Exchanged)?;
+        self.same()
+    }
+
+    /// Whole blocks to `at`.
+    pub fn write(&self, blocks: &[u8], at: u64) -> Result<(), Stop> {
+        use std::os::unix::fs::FileExt;
+        self.same()?;
+        self.file.write_all_at(blocks, at).map_err(|error| {
+            self.same()
+                .err()
+                .unwrap_or(Stop::Device("writing", at, error))
+        })
+    }
+
+    /// Have the disk put away what it still holds in its own memory.
+    pub fn sync(&self) -> Result<(), Stop> {
+        self.file.sync_all().map_err(|error| {
+            self.same()
+                .err()
+                .unwrap_or(Stop::System("finish writing to the disk", error))
+        })
     }
 
     /// Whole blocks from `at`. A failure on a disk that has gone is told as
@@ -218,19 +289,30 @@ impl Disk {
 
 /// A sysfs attribute's text, or none when it cannot be read.
 pub fn attribute(path: &Path) -> Option<String> {
-    let mut bytes = [0u8; 129];
+    let (bytes, used) = label(path)?;
+    let text = core::str::from_utf8(bytes.get(..used)?).ok()?;
+    td_alloc::string_in(&admission(), text).ok()
+}
+
+/// A sysfs attribute's bytes, whatever they are, cut to `RAW_LABEL` and
+/// without the white space around them.
+pub fn label(path: &Path) -> Option<([u8; RAW_LABEL], usize)> {
+    let mut bytes = [0u8; RAW_LABEL];
     let mut used = 0;
     let mut file = File::open(path).ok()?;
-    loop {
-        match file.read(bytes.get_mut(used..)?) {
+    while let Some(rest) = bytes.get_mut(used..).filter(|rest| !rest.is_empty()) {
+        match file.read(rest) {
             Ok(0) => break,
             Ok(read) => used += read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return None,
         }
     }
-    let text = core::str::from_utf8(bytes.get(..used)?).ok()?;
-    td_alloc::string_in(&admission(), text.trim_end()).ok()
+    let read = bytes.get(..used)?;
+    let start = used - read.trim_ascii_start().len();
+    let kept = read.trim_ascii().len();
+    bytes.copy_within(start..start + kept, 0);
+    Some((bytes, kept))
 }
 
 /// Bytes in marked pieces: each has its length ahead of it, and a zero says
@@ -423,6 +505,13 @@ pub fn admission() -> Alloc {
 /// An error's text; without memory for it, an empty one.
 pub fn told(text: fmt::Arguments<'_>) -> String {
     td_alloc::format_in(&admission(), text).unwrap_or_default()
+}
+
+/// What a caller says of a child that is gone without a word.
+pub fn connection_ended(name: &str) -> String {
+    told(format_args!(
+        "the service for {name} ended without an answer"
+    ))
 }
 
 /// `name` in `dir`, one of the fixed directories here; without memory for

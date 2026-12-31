@@ -9,6 +9,7 @@ pub fn recipe() -> Recipe {
             "td-btrfs-format",
             "td-disks-model",
             "td-fs",
+            "td-primitives",
             "td-std",
         ])
         .build_root()

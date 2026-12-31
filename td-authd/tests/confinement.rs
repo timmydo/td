@@ -205,7 +205,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert!(!volume_setting.contains("std::fs"));
     assert_eq!(
         fingerprint(include_str!("../src/consent.rs")),
-        0x0fa54ab146d99049,
+        0xede012a7ed96509f,
         "shared consent changed: reconcile td-secret's lib.rs, compositor confinement and this pin"
     );
     assert_eq!(
@@ -684,8 +684,9 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // the queue; and at commit, the confirmation consumed, the backoff
     // cleared, the saved name read again and written through
     // td-firstboot's shared source. Only time, volume, initial admin-key
-    // enrollment, publisher replacement and a local admin update start
-    // their fixed helpers; the update passes only the codec's own words.
+    // enrollment, publisher replacement, a local admin update and a raw
+    // disk write start their fixed helpers; the update passes only the
+    // codec's own words, and the write only its ID.
     let rename = include_str!("../src/set_hostname.rs")
         .split("#[cfg(test)]")
         .next()
@@ -729,7 +730,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert_eq!(rename.matches("self.unwritten = None;").count(), 1);
     // A failed write is sticky: `1f` answers 02 while one stands.
     assert!(rename.contains("            _ => [0x9f, 2, 0],"));
-    assert_eq!(rename.matches("Command::new(").count(), 5);
+    assert_eq!(rename.matches("Command::new(").count(), 6);
     assert!(rename.contains(
         "            command\n                .arg(\"submit\")\n                .args(crate::consent::admin_update_words(*source, *reboot));\n            // The client's own exchange with the service is bounded inside\n            // this: two seconds to send, ten to answer.\n            self.helper = Some(Inspection::printing(command, 511, ADMIN_SUBMIT)?);"
     ));
@@ -740,6 +741,14 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert!(rename.contains("Command::new(\"/bin/td-time\")"));
     assert!(rename.contains(
         "            let mut command = Command::new(\"/bin/td-disks\");\n            command.arg(\"apply\").args(change.words());"
+    ));
+    assert!(rename.contains("command.args([\"approve-write\", id]);"));
+    assert!(include_str!("../../td-disks/src/setting.rs")
+        .contains("pub const WRITES: &str = \"/run/td-disks/writes\";"));
+    assert!(rename.contains("            writes: Path::new(volume_setting::WRITES),"));
+    assert!(rename.contains("            || directory.mode() & 0o7777 != 0o700\n"));
+    assert!(rename.contains(
+        "if !metadata.is_file() || metadata.uid() != self.owner || metadata.mode() & 0o7777 != 0o600"
     ));
     for forbidden in [
         ".spawn(",
@@ -2073,7 +2082,7 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 const CACHE_FINGERPRINT: u64 = 0xab9e82495e043a85;
 const SOFTWARE_FINGERPRINT: u64 = 0x99dc37bb8358a0c3;
 const LAUNCH_FINGERPRINT: u64 = 0xf84088334fd105bd;
-const MAIN_FINGERPRINT: u64 = 0x58de0ce5dce7b0f8;
+const MAIN_FINGERPRINT: u64 = 0xc99ff77a2e894c3c;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0x8f74dabd5278612c;
 
@@ -2085,8 +2094,8 @@ const INSTALLATION_FINGERPRINT: u64 = 0x699af1916bc94644;
 const SHARED_LOGIN_TIER_FINGERPRINT: u64 = 0xb0d5ccf021f64f9d;
 const SHARED_MEMORY_FINGERPRINT: u64 = 0xe860c6bf21db03b0;
 const ROLLBACK_FINGERPRINT: u64 = 0xf96a32041165e345;
-const ELEVATION_FINGERPRINT: u64 = 0x293654d2125dd0a7;
-const SET_HOSTNAME_FINGERPRINT: u64 = 0xa182a36f8f5f7c27;
+const ELEVATION_FINGERPRINT: u64 = 0x5e3b26861df1561f;
+const SET_HOSTNAME_FINGERPRINT: u64 = 0x7b9759de864209fb;
 const BACKOFF_FINGERPRINT: u64 = 0x44907b8671cafe6b;
 const SHARED_SAVED_FINGERPRINT: u64 = 0x181983faf45559fa;
 const REVOCATION_FINGERPRINT: u64 = 0x65addeaec2b8d9eb;

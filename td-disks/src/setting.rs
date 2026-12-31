@@ -228,6 +228,137 @@ impl Change {
     }
 }
 
+/// The settings request for a raw write ends with its ID.
+pub const WRITE: &str = "disk-write ";
+/// Root's directory, mode 0700, with the records of raw writes that wait and
+/// the sockets of their approvals.
+pub const WRITES: &str = "/run/td-disks/writes";
+/// The record in `WRITES` that says what `ID` writes over is named
+/// `write-ID`, in lowercase hexadecimal.
+pub const WRITE_RECORD: &str = "write-";
+/// A whole record's bytes at most.
+pub const WRITE_BYTES: usize = 1024;
+/// What a disk holds now, as the prompt shows it.
+pub const HOLDS_BYTES: usize = 64;
+/// A model or serial number as the disk gave it, cut to this many bytes.
+/// The prompt shows fewer.
+pub const RAW_LABEL: usize = 128;
+
+/// Bytes as lowercase hexadecimal.
+pub struct Hex<'a>(pub &'a [u8]);
+
+impl core::fmt::Display for Hex<'_> {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(out, "{byte:02x}"))
+    }
+}
+
+/// `text`'s bytes in `out`, if it is their one lowercase spelling.
+fn unhex<'a>(text: &str, out: &'a mut [u8]) -> Option<&'a [u8]> {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    let out = out.get_mut(..pairs.len())?;
+    for (slot, [high, low]) in out.iter_mut().zip(pairs) {
+        *slot = digit(*high)? << 4 | digit(*low)?;
+    }
+    Some(out)
+}
+
+/// A raw write's random ID.
+pub fn write_id(text: &str) -> Option<[u8; 16]> {
+    let mut id = [0; 16];
+    (unhex(text, &mut id)?.len() == id.len()).then_some(id)
+}
+
+/// What a disk holds, in the words and mapped labels root puts together:
+/// never a byte of the disk's own.
+pub fn holds(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= HOLDS_BYTES
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" ._-;".contains(&byte))
+}
+
+/// One raw write as root's record describes it (td-disks/DESIGN.md, "Raw
+/// writing"): the disk by name and sequence number, and what the person is
+/// to recognize it by.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Write<'a> {
+    pub id: [u8; 16],
+    pub disk: &'a str,
+    pub sequence: u64,
+    pub bytes: u64,
+    pub model: Option<&'a [u8]>,
+    pub serial: Option<&'a [u8]>,
+    pub holds: &'a str,
+}
+
+impl<'a> Write<'a> {
+    /// The one line `Display` writes; the labels' bytes go to `labels`.
+    pub fn parse(text: &'a str, labels: &'a mut [[u8; RAW_LABEL]; 2]) -> Option<Self> {
+        let mut fields = text.strip_suffix('\n')?.splitn(7, ' ');
+        let mut next = || fields.next();
+        let number = |text: &str| {
+            let value = text.parse::<u64>().ok()?;
+            (value != 0 && text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0'))
+                .then_some(value)
+        };
+        let [model, serial] = labels;
+        let id = write_id(next()?)?;
+        let disk = next()?;
+        let sequence = number(next()?)?;
+        let bytes = number(next()?)?;
+        let model = label(next()?, model)?;
+        let serial = label(next()?, serial)?;
+        let held = next()?;
+        (disk.bytes().all(|b| b.is_ascii_alphanumeric()) && !disk.is_empty() && holds(held))
+            .then_some(Self {
+                id,
+                disk,
+                sequence,
+                bytes,
+                model,
+                serial,
+                holds: held,
+            })
+    }
+}
+
+/// `-` for a label the disk does not report, else `x` and its bytes.
+fn label<'a>(text: &str, out: &'a mut [u8]) -> Option<Option<&'a [u8]>> {
+    if text == "-" {
+        return Some(None);
+    }
+    unhex(text.strip_prefix('x')?, out).map(Some)
+}
+
+impl core::fmt::Display for Write<'_> {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            out,
+            "{} {} {} {} ",
+            Hex(&self.id),
+            self.disk,
+            self.sequence,
+            self.bytes
+        )?;
+        for label in [self.model, self.serial] {
+            match label {
+                Some(bytes) => write!(out, "x{} ", Hex(bytes))?,
+                None => out.write_str("- ")?,
+            }
+        }
+        writeln!(out, "{}", self.holds)
+    }
+}
+
 /// Description rows whose text after the label is an argument.
 pub const ARGUMENTS: &[&str] = &["VOLUME: ", "UUID: "];
 
@@ -279,6 +410,67 @@ mod tests {
         );
         assert!(Change::decode(&add).is_ok());
         assert!(format!("volume {add}").len() <= 79);
+    }
+
+    #[test]
+    fn a_write_record_round_trips_and_admits_no_other_spelling() {
+        let write = Write {
+            id: [0xa5; 16],
+            disk: "sdc",
+            sequence: 17,
+            bytes: 31_042_043_904,
+            model: Some(b"Ultra \xff\n"),
+            serial: None,
+            holds: "vfat CAMERA; ext4",
+        };
+        let text = write.to_string();
+        assert_eq!(
+            text,
+            "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5 sdc 17 31042043904 x556c74726120ff0a - vfat CAMERA; ext4\n"
+        );
+        let parse = |text: &str| {
+            let mut labels = [[0; RAW_LABEL]; 2];
+            Write::parse(text, &mut labels).map(|write| write.to_string())
+        };
+        assert_eq!(parse(&text).as_deref(), Some(text.as_str()));
+        for (from, to) in [
+            ("a5 ", "A5 "),
+            ("a5 ", " "),
+            ("sdc", "../sdc"),
+            ("sdc ", ""),
+            (" 17", " 017"),
+            (" 17", " +17"),
+            (" 17", " 0"),
+            ("x55", "55"),
+            ("x55", "x5"),
+            (";", "\x1b"),
+            (" vfat CAMERA; ext4", " "),
+            (" ext4\n", " ext4"),
+            (" ext4\n", " ext4\n\n"),
+        ] {
+            assert_eq!(parse(&text.replacen(from, to, 1)), None, "{from:?} {to:?}");
+        }
+        // The longest one fits its bound and says a length no longer does.
+        let held = "a".repeat(HOLDS_BYTES);
+        let mut longest = Write {
+            id: [0; 16],
+            disk: "mmcblk0",
+            sequence: u64::MAX,
+            bytes: u64::MAX,
+            model: Some(&[0xff; RAW_LABEL]),
+            serial: Some(&[0xff; RAW_LABEL]),
+            holds: &held,
+        };
+        assert!(longest.to_string().len() <= WRITE_BYTES);
+        assert!(parse(&longest.to_string()).is_some());
+        longest.model = Some(&[0xff; RAW_LABEL + 1]);
+        assert_eq!(parse(&longest.to_string()), None);
+        // Its request fits the settings intake's payload.
+        assert!(WRITE.len() + 32 <= 79);
+        assert_eq!(write_id(&"a5".repeat(16)), Some([0xa5; 16]));
+        for text in ["", "a5", &"a5".repeat(17), &"g5".repeat(16)] {
+            assert_eq!(write_id(text), None);
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub(crate) enum Operation {
     ReplacePublisher,
     AdminUpdate,
     SignalProcesses,
+    ReplaceMedia,
 }
 
 impl Operation {
@@ -43,6 +44,7 @@ impl Operation {
         Self::ReplacePublisher,
         Self::AdminUpdate,
         Self::SignalProcesses,
+        Self::ReplaceMedia,
     ];
 
     fn name(self) -> &'static str {
@@ -56,6 +58,7 @@ impl Operation {
             Self::ReplacePublisher => "replace-publisher",
             Self::SignalProcesses => "signal-processes",
             Self::AdminUpdate => "admin-update",
+            Self::ReplaceMedia => "replace-media",
         }
     }
 

@@ -6187,7 +6187,7 @@ fn build_firefox_tls_ready() -> String {
 /// consults it before any prompt.
 fn build_elevation_table() -> String {
     format!(
-        "td-elevation-v1\n{UI_UID}\tdeploy-rollback\tset-hostname\tdeploy-publish\tmanage-time\tenroll-admin-key\tmanage-volumes\treplace-publisher\tadmin-update\tsignal-processes\n"
+        "td-elevation-v1\n{UI_UID}\tdeploy-rollback\tset-hostname\tdeploy-publish\tmanage-time\tenroll-admin-key\tmanage-volumes\treplace-publisher\tadmin-update\tsignal-processes\treplace-media\n"
     )
 }
 
@@ -12962,7 +12962,7 @@ td_login() {
         assert_eq!(ELEVATION_TABLE, "/etc/td-elevation.tsv");
         assert_eq!(
             build_elevation_table(),
-            "td-elevation-v1\n1000\tdeploy-rollback\tset-hostname\tdeploy-publish\tmanage-time\tenroll-admin-key\tmanage-volumes\treplace-publisher\tadmin-update\tsignal-processes\n"
+            "td-elevation-v1\n1000\tdeploy-rollback\tset-hostname\tdeploy-publish\tmanage-time\tenroll-admin-key\tmanage-volumes\treplace-publisher\tadmin-update\tsignal-processes\treplace-media\n"
         );
         assert!(etc_files(&SYSTEM)
             .unwrap()

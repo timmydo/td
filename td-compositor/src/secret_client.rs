@@ -426,6 +426,7 @@ impl Elevation {
             | Operation::ManageTime { .. }
             | Operation::SignalProcesses { .. }
             | Operation::ManageVolumes { .. }
+            | Operation::WriteMedia { .. }
             | Operation::ReplacePublisher { .. }
             | Operation::EnrollAdminKey { .. }
             | Operation::AdminUpdate { .. } => Some(Self::Hostname),
@@ -2148,6 +2149,11 @@ impl Client {
                             Operation::ManageVolumes { .. }
                         ) {
                             crate::attention::Notice::VolumeSaved
+                        } else if matches!(
+                            pending.request.operation(),
+                            Operation::WriteMedia { .. }
+                        ) {
+                            crate::attention::Notice::WriteApproved
                         } else if matches!(
                             pending.request.operation(),
                             Operation::SignalProcesses { .. }

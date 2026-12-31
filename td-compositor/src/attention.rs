@@ -39,6 +39,9 @@ pub(crate) enum Notice {
     AdminKeySaved,
     /// Root's success for tag 46: the admin service started the job.
     AdminUpdateSubmitted,
+    /// Root's success for tag 48: the write has begun, and its command
+    /// tells the end.
+    WriteApproved,
     /// Root's `ae 04`: the menu's `U` started trusted main's update.
     UpdateStarted,
     /// Root's `ae 03`, or no end in time: `td-admin submit` failed, could
@@ -795,6 +798,7 @@ fn notice_rows(notice: Notice) -> Vec<String> {
         Notice::VolumeSaved => "VOLUME CHANGE APPLIED",
         Notice::AdminKeySaved => "REMOTE ADMIN KEY ENROLLED",
         Notice::AdminUpdateSubmitted => "UPDATE JOB SUBMITTED",
+        Notice::WriteApproved => "DISK WRITE APPROVED",
         Notice::UpdateStarted => "UPDATE FROM MAIN STARTED",
         Notice::UpdateNotSubmitted => "UPDATE NOT SUBMITTED",
         Notice::NoChoice => "NOT A MENU CHOICE - REOPEN TO TRY AGAIN",
@@ -1105,6 +1109,7 @@ mod tests {
     /// cannot hold their wrapped arguments, refuses rather than clips.
     #[test]
     fn the_widest_elevation_prompts_fit_an_800_by_600_output() {
+        use crate::authority::consent::Label;
         let prompts = [
             Operation::ReplacePublisher {
                 requester: 65533,
@@ -1137,6 +1142,17 @@ mod tests {
                 requester: 65533,
                 setting: "add abcdefghijklmnop 3f1c2a4e-9b7d-4c21-8e55-0d6a7b8c9e10 btrfs exec"
                     .into(),
+            },
+            // A disk of 16 TiB whose own words are as long as they are shown.
+            Operation::WriteMedia {
+                requester: 65533,
+                id: [0xa5; 16],
+                disk: "sdzz".into(),
+                sequence: u64::MAX,
+                bytes: 16 << 40,
+                model: Some(Label::model(&[b'M'; 128])),
+                serial: Some(Label::serial(&[0xff; 128])),
+                holds: "a".repeat(64),
             },
         ]
         .map(|operation| Request::new([1; 32], 65533, operation).unwrap());
@@ -1618,6 +1634,7 @@ mod tests {
         Notice::VolumeSaved,
         Notice::AdminKeySaved,
         Notice::AdminUpdateSubmitted,
+        Notice::WriteApproved,
         Notice::PublisherSaved,
         Notice::Returning,
         Notice::Enrolled,

@@ -1185,6 +1185,18 @@ pub enum Operation {
         requester: u32,
         blob: String,
     },
+    /// Tag 48: one raw write over a removable disk (td-disks/DESIGN.md,
+    /// "Raw writing"), as root's record described the disk.
+    WriteMedia {
+        requester: u32,
+        id: [u8; 16],
+        disk: String,
+        sequence: u64,
+        bytes: u64,
+        model: Option<Label>,
+        serial: Option<Label>,
+        holds: String,
+    },
     /// Tag 46: one admin update job, requested locally. `source` builds
     /// trusted main; otherwise a signed release.
     AdminUpdate {
@@ -1810,6 +1822,28 @@ impl Request {
             {
                 return Err("invalid consent volume change".into());
             }
+            Operation::WriteMedia {
+                requester,
+                id: _,
+                disk,
+                sequence: _,
+                bytes,
+                model,
+                serial,
+                holds,
+            } if *requester != owner
+                || !disk_name(disk)
+                || *bytes == 0
+                || !model
+                    .as_ref()
+                    .is_none_or(|label| label.canonical(MODEL_WIDTH))
+                || !serial
+                    .as_ref()
+                    .is_none_or(|label| label.canonical(SERIAL_WIDTH))
+                || !volume_setting::holds(holds) =>
+            {
+                return Err("invalid consent disk write".into());
+            }
             Operation::SetHostname {
                 requester,
                 old,
@@ -1993,6 +2027,7 @@ impl Request {
             | Operation::ManageTime { .. }
             | Operation::SignalProcesses { .. }
             | Operation::ManageVolumes { .. }
+            | Operation::WriteMedia { .. }
             | Operation::ReplacePublisher { .. }
             | Operation::EnrollAdminKey { .. }
             | Operation::AdminUpdate { .. }
@@ -2593,6 +2628,29 @@ impl Request {
                 bytes.extend_from_slice(&requester.to_be_bytes());
                 put_text(&mut bytes, setting);
             }
+            Operation::WriteMedia {
+                requester,
+                id,
+                disk,
+                sequence,
+                bytes: size,
+                model,
+                serial,
+                holds,
+            } => {
+                bytes.extend(
+                    [48].into_iter()
+                        .chain(requester.to_be_bytes())
+                        .chain(*id)
+                        .chain(sequence.to_be_bytes())
+                        .chain(size.to_be_bytes()),
+                );
+                // Construction bounds every string below 128 bytes.
+                put_text(&mut bytes, disk);
+                put_label(&mut bytes, model.as_ref());
+                put_label(&mut bytes, serial.as_ref());
+                put_text(&mut bytes, holds);
+            }
             Operation::SetHostname {
                 requester,
                 old,
@@ -2881,6 +2939,16 @@ impl Request {
                 requester: input.number()?,
                 setting: input.text()?,
             },
+            48 => Operation::WriteMedia {
+                requester: input.number()?,
+                id: input.take(16)?.try_into().map_err(|_| "disk write ID")?,
+                sequence: input.wide()?,
+                bytes: input.wide()?,
+                disk: input.text()?,
+                model: input.label()?,
+                serial: input.label()?,
+                holds: input.text()?,
+            },
             12 => {
                 let requester = input.number()?;
                 let old = input.text()?;
@@ -3030,6 +3098,25 @@ impl Request {
                 row(format_args!("{APPROVE_ROW}"))?;
                 row(format_args!("ESC: CANCEL"))
             }
+            Operation::WriteMedia {
+                requester,
+                disk,
+                bytes,
+                model,
+                serial,
+                holds,
+                ..
+            } => {
+                row(format_args!("WRITE AN IMAGE TO A REMOVABLE DISK"))?;
+                row(format_args!("REQUESTER UID {requester}"))?;
+                row(format_args!("DISK: {disk}, {}", Size(*bytes)))?;
+                row(format_args!("{}", LabelRow("MODEL", model.as_ref())))?;
+                row(format_args!("{}", LabelRow("SERIAL", serial.as_ref())))?;
+                row(format_args!("NOW ON IT: {holds}"))?;
+                row(format_args!("ALL DATA ON THIS DISK WILL BE LOST"))?;
+                row(format_args!("{APPROVE_ROW}"))?;
+                row(format_args!("ESC: CANCEL"))
+            }
             _ => Ok(()),
         }
     }
@@ -3039,7 +3126,10 @@ impl Request {
         &self,
         mut row: impl FnMut(std::fmt::Arguments<'_>) -> Result<(), E>,
     ) -> Result<bool, E> {
-        if !matches!(self.operation, Operation::SignalProcesses { .. }) {
+        if !matches!(
+            self.operation,
+            Operation::SignalProcesses { .. } | Operation::WriteMedia { .. }
+        ) {
             return Ok(false);
         }
         row(format_args!("TD SECURE ATTENTION"))?;
@@ -3057,7 +3147,7 @@ impl Request {
             format!("SESSION USER {}", self.owner),
         ];
         match &self.operation {
-            Operation::SignalProcesses { .. } => {
+            Operation::SignalProcesses { .. } | Operation::WriteMedia { .. } => {
                 let _: Result<(), std::convert::Infallible> = self.bounded_content(|row| {
                     lines.push(row.to_string());
                     Ok(())
@@ -3092,13 +3182,9 @@ impl Request {
                     .into(),
                 );
                 lines.push(format!("DISK: {disk}"));
-                lines.push(format!(
-                    "SIZE: {}.{} GB, {capacity} BYTES",
-                    capacity / 1_000_000_000,
-                    capacity / 100_000_000 % 10
-                ));
-                lines.push(label_line("MODEL", model.as_ref()));
-                lines.push(label_line("SERIAL", serial.as_ref()));
+                lines.push(format!("SIZE: {}", Size(*capacity)));
+                lines.push(format!("{}", LabelRow("MODEL", model.as_ref())));
+                lines.push(format!("{}", LabelRow("SERIAL", serial.as_ref())));
                 lines.push(
                     if *preserve {
                         "HOME, ACCOUNT AND SETTINGS WILL BE KEPT"
@@ -3362,12 +3448,33 @@ fn shown_name(text: &str, max: usize) -> bool {
     !text.is_empty() && text.len() <= max && text.bytes().all(displayed)
 }
 
-fn label_line(field: &str, label: Option<&Label>) -> String {
-    match label {
-        None => format!("{field}: NOT REPORTED"),
-        Some(label) if label.text().is_empty() => format!("{field}: REPORTED EMPTY"),
-        Some(label) if label.truncated() => format!("{field}: {} (TRUNCATED)", label.text()),
-        Some(label) => format!("{field}: {}", label.text()),
+struct Size(u64);
+
+impl std::fmt::Display for Size {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = self.0;
+        write!(
+            f,
+            "{}.{} GB, {bytes} BYTES",
+            bytes / 1_000_000_000,
+            bytes / 100_000_000 % 10
+        )
+    }
+}
+
+struct LabelRow<'a>(&'a str, Option<&'a Label>);
+
+impl std::fmt::Display for LabelRow<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(field, label) = self;
+        match label {
+            None => write!(f, "{field}: NOT REPORTED"),
+            Some(label) if label.text().is_empty() => write!(f, "{field}: REPORTED EMPTY"),
+            Some(label) if label.truncated() => {
+                write!(f, "{field}: {} (TRUNCATED)", label.text())
+            }
+            Some(label) => write!(f, "{field}: {}", label.text()),
+        }
     }
 }
 
@@ -4895,6 +5002,129 @@ mod tests {
                 assert!(line.is_ascii() && !line.contains('\n'));
             }
         }
+    }
+
+    fn disk_write(model: Option<&[u8]>, serial: Option<&[u8]>, holds: &str) -> Operation {
+        Operation::WriteMedia {
+            requester: 1000,
+            id: [0xa5; 16],
+            disk: "sdc".into(),
+            sequence: 17,
+            bytes: 31_042_043_904,
+            model: model.map(Label::model),
+            serial: serial.map(Label::serial),
+            holds: holds.into(),
+        }
+    }
+
+    /// The prompt names the disk by all the person can compare, and what
+    /// the disk says of itself cannot write a row or a control of its own.
+    #[test]
+    fn a_disk_write_shows_the_disk_and_escapes_what_it_says() {
+        let request = Request::new(
+            [1; 32],
+            1000,
+            disk_write(Some(b"Ultra Fit"), None, "vfat CAMERA; ext4"),
+        )
+        .unwrap();
+        assert!(request.awaits_approval());
+        assert_eq!(Request::decode(&request.encode()).unwrap(), request);
+        let rows = |request: &Request| {
+            let mut rows = Vec::new();
+            let bounded = request.bounded_rows(|row| {
+                rows.push(row.to_string());
+                Ok::<_, ()>(())
+            });
+            assert_eq!(bounded, Ok(true));
+            assert_eq!(rows, request.lines());
+            rows
+        };
+        assert_eq!(
+            rows(&request),
+            [
+                "TD SECURE ATTENTION",
+                "SESSION USER 1000",
+                "WRITE AN IMAGE TO A REMOVABLE DISK",
+                "REQUESTER UID 1000",
+                "DISK: sdc, 31.0 GB, 31042043904 BYTES",
+                "MODEL: Ultra\\sFit",
+                "SERIAL: NOT REPORTED",
+                "NOW ON IT: vfat CAMERA; ext4",
+                "ALL DATA ON THIS DISK WILL BE LOST",
+                APPROVE_ROW,
+                "ESC: CANCEL",
+            ]
+        );
+        // Controls, a forged row, bytes outside ASCII and names far too long.
+        let hostile = b"\n\x1b[2JENTER: APPROVE\xff\0 and much more after it";
+        let request = Request::new(
+            [1; 32],
+            1000,
+            disk_write(Some(hostile), Some(&[b'9'; 128]), &"a".repeat(64)),
+        )
+        .unwrap();
+        assert!(request.encode().len() <= 256);
+        assert_eq!(Request::decode(&request.encode()).unwrap(), request);
+        let rows = rows(&request);
+        assert_eq!(rows.len(), 11);
+        assert_eq!(
+            rows[5],
+            "MODEL: \\x0a\\x1b[2JENTER:\\sAPPROVE\\xff (TRUNCATED)"
+        );
+        assert_eq!(rows[6], format!("SERIAL: {} (TRUNCATED)", "9".repeat(24)));
+        assert!(rows
+            .iter()
+            .flat_map(|row| row.bytes())
+            .all(|b| b == b' ' || b.is_ascii_graphic()));
+        for (index, row) in rows.iter().enumerate() {
+            assert!(
+                (4..=7).contains(&index) || row.len() <= PROMPT_COLUMNS,
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disk_write_is_refused_where_its_fields_do_not_hold() {
+        let refused = |change: fn(&mut Operation)| {
+            let mut operation = disk_write(Some(b"m"), Some(b"s"), "nothing");
+            change(&mut operation);
+            Request::new([1; 32], 1000, operation).is_err()
+        };
+        assert!(!refused(|_| ()));
+        assert!(refused(|op| {
+            if let Operation::WriteMedia { requester, .. } = op {
+                *requester = 1001;
+            }
+        }));
+        assert!(refused(|op| {
+            if let Operation::WriteMedia { disk, .. } = op {
+                *disk = "../sda".into();
+            }
+        }));
+        assert!(refused(|op| {
+            if let Operation::WriteMedia { bytes, .. } = op {
+                *bytes = 0;
+            }
+        }));
+        assert!(refused(|op| {
+            if let Operation::WriteMedia { holds, .. } = op {
+                *holds = "a\nENTER".into();
+            }
+        }));
+        assert!(refused(|op| {
+            if let Operation::WriteMedia { holds, .. } = op {
+                *holds = "a".repeat(65);
+            }
+        }));
+        assert!(refused(|op| {
+            if let Operation::WriteMedia { model, .. } = op {
+                *model = Some(Label {
+                    text: "two words".into(),
+                    truncated: false,
+                });
+            }
+        }));
     }
 
     #[test]
