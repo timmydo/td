@@ -846,6 +846,10 @@ the retained check reports with them.
 - `verified-ref-<SHA-256 of full ref name>` is one replaceable file
   per extended branch name, covering the combined pack including at
   a checkpoint. A fork of an extended branch normally starts cold.
+- `verified-past-<SHA-256 of main's ref name>` is one replaceable file
+  for the past state of main that was verified last, when its index could
+  not be cut from main's (below). It is as large as that state's index, and
+  there is never a second. The next push on the same old main finds it.
 - `verified-on-<SHA-256 of full ref name>` covers what a branch's PR comes
   to before it lands, for the PRs on top of it (["Stacks"](#stacks)), and
   under main's name the trees of a group. Such a snapshot is no branch's
@@ -893,11 +897,23 @@ Main's file covers its current state only, while a branch can start at a
 [past one](#where-a-branch-meets-main). The entries of that state are the
 first ones of main's pack, so cut its index out of main's, in memory:
 keep the objects whose entries lie before the end of the past pack. Do so
-only if both have the same root and the past increments are the first of
-main's, by digest and in order, and if the length and the entry count that
-the past packs themselves give meet the start of an entry in main's index.
-The result carries the past state's own binding, tip and checksum. Without
-main's index, or in any doubt, the past state is a miss like any other.
+only if main's pack begins with the past one, and only if no index is kept
+for the past state, as `verified-root-` for a single pack or as
+`verified-past-`. Skip the packs at the start of both that have the same
+digest. Without one nothing can be cut, since a checkpoint keeps the seed,
+and nothing is read. A checkpoint copies the other entries in order, so
+read the rest of the past packs and compare it byte for byte with main's at
+the same offset. Within main's current series nothing is left to read. Across
+checkpoints it is what the packs that both share do not hold: at most
+what landed since the seed, read twice, which has no limit of its own as a
+verification reads as much and unpacks it too. Then the length and the
+entry count that the past packs themselves give must meet the start of an
+entry in main's index. The result carries the past state's own binding, tip
+and checksum. Without main's index, or in any doubt, the past state is a
+miss like any other, which costs one verification, and its index is kept as
+`verified-past-`. That is so for the states before a
+[repack](#repack-main), which orders all entries after the seed anew, and
+for those before main was set to a branch that does not extend it.
 The count of links stays main's: it is not known which of them came later,
 and an upper bound is what the
 [estimate of memory](#how-large-main-may-grow) needs. So such a branch is
@@ -925,7 +941,8 @@ process lives on, also
 starts the rebuild of such an index in the background when it reads one,
 and answers from the old one meanwhile. A renewal gives way to a rebuild
 that runs, and one that failed is not tried again while the process
-remembers the failure. An index of any other version is a miss.
+remembers the failure. A `verified-past-` index is not renewed: it is read
+until the next one replaces it. An index of any other version is a miss.
 
 A change of the format raises the version by one, reads the version
 before it and drops the one before that. If that version lacks something
@@ -7054,10 +7071,11 @@ verifications (a resolution with no verified base) and the entries
 they resolved, advances, objects a resolution hashed (an indexed read
 hashes without counting), bytes inflated and bytes of bodies rebuilt
 from deltas. The forge counts database query round trips, the rows
-they return, transactions and the bytes of stored snapshots read into
-memory as one pack. No answer depends on the counts; an SSH exchange
-sees by them, and by the bytes of pack files it hashes, which are not
-reported, that its own work goes on ("Private Git over SSH").
+they return, transactions, the bytes of stored snapshots read into
+memory as one pack and the bytes of pack files read whole or in part to
+hash them or to compare them with others. No answer depends on the
+counts; an SSH exchange sees by them that its own work goes on
+("Private Git over SSH").
 With `TD_FORGE_WORK` set the forge writes them on
 stderr as one `td-forge-work` line when it exits, and the review
 handler after each request; the totals are the process's so far.
@@ -7069,7 +7087,7 @@ one complete verification of it is about 18,000 objects and 13 MB of
 rebuilt bodies, far from any incremental step. It needs no network,
 takes under a second to generate, and lands one commit so main is a
 root pack and an increment, as the live forge keeps it. To model lost
-indexes, a test gives every `verified-ref-`, `verified-on-` and
+indexes, a test gives every `verified-ref-`, `verified-past-`, `verified-on-` and
 `verified-root-` file a version that nothing reads. To model a deploy
 that changes the index format, one rewrites them all in the previous
 format. The scenarios and what each limit allows:
@@ -7091,7 +7109,11 @@ format. The scenarios and what each limit allows:
   and 256 KiB rebuilt, which covers the new objects' delta chains.
 - A new branch at main as it was one and more landings ago, back to the
   import that began it, and a forced push there: the bounds of a push on
-  the current main.
+  the current main, also for the mains before a checkpoint. After a repack
+  the first push at a main from before it costs one complete verification,
+  of at most that main's objects, and the next ones there stay within the
+  bounds. Each of them reads at most 64 KiB of pack files to compare or
+  hash, far less than main's seed, but for the one that verifies.
 - A preparation after main moves by one landing, warm and after one
   cold pass: no complete verification and the warm read bounds of at
   most 200 objects verified, 256 KiB inflated and 512 KiB rebuilt.

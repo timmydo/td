@@ -49,6 +49,7 @@ struct Work {
     rows: u64,
     transactions: u64,
     joined: u64,
+    read: u64,
 }
 
 impl Work {
@@ -73,6 +74,7 @@ impl Work {
             rows: get("rows"),
             transactions: get("transactions"),
             joined: get("joined"),
+            read: get("read"),
         };
         Some((get("pid"), work))
     }
@@ -88,6 +90,7 @@ impl Work {
             rows: f(self.rows, other.rows),
             transactions: f(self.transactions, other.transactions),
             joined: f(self.joined, other.joined),
+            read: f(self.read, other.read),
         }
     }
 
@@ -150,6 +153,15 @@ impl Limits {
         self.at_most(step, "objects verified", w.verified, 200);
         self.at_most(step, "bytes inflated", w.inflated, 64 << 10);
         self.at_most(step, "bytes reconstructed", w.reconstructed, 256 << 10);
+    }
+
+    /// A push at a past main reads no pack files to compare or hash, but for
+    /// what main took since the seed when a checkpoint has copied it: here
+    /// some 60 commits of one new file, twice (measured: 31 KB). The seed
+    /// alone is over 2 MB.
+    fn past_push(&mut self, step: &str, w: Work) {
+        self.small_advance(step, w);
+        self.at_most(step, "bytes of packs read", w.read, 64 << 10);
     }
 
     /// A request that reads a few named objects through warm indexes:
@@ -402,9 +414,14 @@ fn indexes(f: &Fixture) -> Vec<std::path::PathBuf> {
         .map(|e| e.unwrap().path())
         .filter(|path| {
             let name = path.file_name().unwrap().to_str().unwrap();
-            ["verified-ref-", "verified-on-", "verified-root-"]
-                .iter()
-                .any(|kind| name.starts_with(kind))
+            [
+                "verified-ref-",
+                "verified-past-",
+                "verified-on-",
+                "verified-root-",
+            ]
+            .iter()
+            .any(|kind| name.starts_with(kind))
         })
         .collect()
 }
@@ -662,10 +679,10 @@ fn one_commit_pushes_cost_their_objects() {
 /// objects and leave a sound snapshot.
 fn start_and_rewrite(f: &Fixture, limits: &mut Limits, name: &str, at: &str) {
     let (_, w) = branch_at(f, name, at);
-    limits.small_advance(&format!("{name}: a new branch"), w);
+    limits.past_push(&format!("{name}: a new branch"), w);
     f.git(&["-C", "client", "commit", "-q", "--amend", "-m", "rewritten"]);
     let force = ["-C", "client", "push", "-q", "--force", "origin", "HEAD"];
-    limits.small_advance(&format!("{name}: a forced push"), ssh(f, &force));
+    limits.past_push(&format!("{name}: a forced push"), ssh(f, &force));
     let tip = f.git(&["-C", "client", "rev-parse", "HEAD"]);
     f.run(&["fsck", "repo", &format!("refs/heads/work/{name}"), &tip]);
 }
@@ -690,6 +707,49 @@ fn pushes_on_a_past_main_cost_their_objects() {
     // The state that the first import left is one pack.
     let first = format!("{}~", states.first().unwrap());
     start_and_rewrite(&f, &mut limits, "oldest", &first);
+    limits.finish();
+}
+
+/// The same holds for the mains before a checkpoint, whose packs it copied
+/// into one. A repack orders main's pack anew: then one push at a past main
+/// verifies it, and those after it on the same main do not.
+#[test]
+#[ignore = "requires host Git"]
+fn pushes_on_a_main_before_a_checkpoint_or_a_repack_are_bounded() {
+    let f = forge();
+    let first = main_tip(&f);
+    // Main takes 62 increments at once, and the next landings one each.
+    branch(&f, "long");
+    for n in 1..62 {
+        commit(&f, &format!("long{n}"));
+        push(&f);
+    }
+    f.run(&["set-main", "repo", "refs/heads/work/long", &first, "why"]);
+    let mut states = vec![first.clone(), main_tip(&f)];
+    let cuts = || {
+        let all = fs::read_dir(f.scratch.join("repo")).unwrap();
+        all.map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("verified-cuts-"))
+            .count()
+    };
+    for n in 0..3 {
+        assert_eq!(cuts() > 0, n == 2, "landing {n}");
+        let name = format!("n{n}");
+        let (tip, _) = branch(&f, &name);
+        states.push(land(&f, &name, &tip, states.last().unwrap()));
+    }
+    let mut limits = Limits::new("push-on-main-before-a-checkpoint");
+    let names = ["first", "moved", "full", "checkpoint", "current"];
+    for (at, name) in states.iter().zip(names) {
+        start_and_rewrite(&f, &mut limits, name, at);
+    }
+
+    f.run(&["repack-main", "repo"]);
+    let at = states.get(1).unwrap();
+    let (_, w) = branch_at(&f, "cold", at);
+    limits.one_complete("a new branch after a repack", w, objects(&f, &[at]));
+    start_and_rewrite(&f, &mut limits, "warm", at);
+    start_and_rewrite(&f, &mut limits, "repacked", states.last().unwrap());
     limits.finish();
 }
 

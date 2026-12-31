@@ -89,6 +89,7 @@ pub(super) struct Installed {
 enum Slot<'a> {
     Root(&'a [u8; 32]),
     Branch(&'a str),
+    Past(&'a str),
     Unlanded(&'a str),
     Cuts(&'a [u8; 32]),
 }
@@ -166,6 +167,9 @@ impl std::fmt::Display for Slot<'_> {
             Self::Cuts(digest) => write!(f, "verified-cuts-{}", Hex(*digest)),
             Self::Unlanded(name) => {
                 write!(f, "verified-on-{}", Hex(&Sha256::digest(name.as_bytes())))
+            }
+            Self::Past(name) => {
+                write!(f, "verified-past-{}", Hex(&Sha256::digest(name.as_bytes())))
             }
             Self::Branch(name) => {
                 write!(f, "verified-ref-{}", Hex(&Sha256::digest(name.as_bytes())))
@@ -532,12 +536,11 @@ impl Objects {
     fn read_index(
         &self,
         admission: &impl Reservations,
-        base: &Head,
-        name: &str,
+        slot: Slot<'_>,
         snapshot: &Snapshot,
     ) -> Result<pack::CachedIndex, Failure> {
         let digest = snapshot.binding;
-        let (mut file, meta) = self.open_cache(slot(base, name, snapshot))?;
+        let (mut file, meta) = self.open_cache(slot)?;
         let count = u32::from_be_bytes(*snapshot.prefix.last_chunk().ok_or_else(invalid)?);
         if meta.len() > pack::SnapshotIndex::most(count as usize) as u64 {
             return Err(invalid().into());
@@ -685,7 +688,7 @@ impl Objects {
             let bytes = buf.get_mut(..n).ok_or_else(invalid)?;
             file.read_exact(bytes)?;
             sha.update(bytes);
-            crate::meter::hashed(n);
+            crate::meter::read(n);
             out.write_all(bytes)?;
             left -= n;
         }
@@ -1197,7 +1200,8 @@ impl Objects {
     /// for a single pack, whose slot its digest names, and for a branch
     /// only while it is the branch's current snapshot and its slot is
     /// unchanged, so neither a read of an earlier revision nor one an
-    /// advance overtook replaces the current index. Returns the index
+    /// advance overtook replaces the current index. That of an earlier
+    /// main goes to the one slot for such. Returns the index
     /// and whether publication succeeded; skipping it is success.
     fn rebuild(
         &self,
@@ -1219,7 +1223,9 @@ impl Objects {
             Slot::Branch(name) => current(admission, head, name),
             _ => true,
         };
-        let saved = if current && self.slot_state(slot) == before {
+        let saved = if let (false, Slot::Branch(integrate::MAIN)) = (current, slot) {
+            self.save_index(Slot::Past(integrate::MAIN), &encoded)
+        } else if current && self.slot_state(slot) == before {
             timed("cache-rebuilt", || self.save_index(slot, &encoded))
         } else {
             Ok(())
@@ -1247,10 +1253,25 @@ impl Objects {
         name: &str,
         snapshot: &Snapshot,
     ) -> Result<Option<pack::CachedIndex>, Failure> {
-        match timed("read-index", || {
-            self.read_index(admission, base, name, snapshot)
-        }) {
-            Ok(cache) => Ok(Some(cache)),
+        match slot(base, name, snapshot) {
+            // It may be a past state's, which was verified before.
+            slot @ Slot::Branch(integrate::MAIN) => match self.stored(admission, slot, snapshot)? {
+                None => self.stored(admission, Slot::Past(name), snapshot),
+                found => Ok(found),
+            },
+            slot => self.stored(admission, slot, snapshot),
+        }
+    }
+
+    /// The index in `slot`, if there is one and it is this snapshot's.
+    fn stored(
+        &self,
+        admission: &impl Reservations,
+        slot: Slot<'_>,
+        snapshot: &Snapshot,
+    ) -> Result<Option<pack::CachedIndex>, Failure> {
+        match timed("read-index", || self.read_index(admission, slot, snapshot)) {
+            Ok(index) => Ok(Some(index).filter(pack::CachedIndex::matches_binding)),
             Err(Failure::Io(_)) => Ok(None),
             Err(e) => Err(e),
         }

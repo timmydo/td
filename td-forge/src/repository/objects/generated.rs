@@ -30,7 +30,7 @@ impl Generated {
             let part = buf.get(..n).ok_or_else(invalid)?;
             raw.update(part);
             git.update(part);
-            crate::meter::hashed(n);
+            crate::meter::read(n);
         }
         let trailer = git.finish();
         raw.update(trailer.as_bytes());
