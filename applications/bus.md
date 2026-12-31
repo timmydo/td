@@ -930,6 +930,12 @@ bus. The name carries a version for the same reason
 between two td programs, and one digit now is cheaper than a flag day
 later.
 
+The broker walks both registration name lists into bounded arrays of
+borrowed views. It reserves storage for each list, name and identifier
+before handing the registration to the registry. A reservation failure
+closes that connection without recording a partial grant. `Complete`
+borrows its token from the incoming message.
+
 The start time is NOT an argument to `Complete`. `applications/bus.md`
 describes the record as `{stage-2 pid, start time}` and the broker reads
 the second field out of `/proc` for itself, because it is the field
@@ -1715,7 +1721,9 @@ would be taken, which is the refusal that holds if the first is ever bypassed.
 The crossing is explicit and narrow. A root, unconfined supervisor calls
 `td.Portal1.Prepare(as names) -> s token` at `/td/Portal1`; the list is
 bounded to the same 32-name ownership ceiling and contains distinct exact
-members of the public or implementation portal namespaces. The broker proves
+members of the public or implementation portal namespaces. A failure to
+reserve the new name list leaves the pending preparation intact. The
+broker holds the 32 hex digits of the token inline. The broker proves
 the supervisor from its socket and retains that process's pidfd with the
 token. The intended portal child then calls
 `td.Portal1.Activate(s token) -> ()` from its own connection. That connection

@@ -595,7 +595,8 @@ impl<'a> Seq<'a> {
         Ok(out)
     }
 
-    fn walk<F>(&self, limit: usize, mut visit: F) -> Result<(), WireError>
+    /// Visit at most `limit` values. A false return stops the walk early.
+    pub(crate) fn walk<F>(&self, limit: usize, mut visit: F) -> Result<(), WireError>
     where
         F: FnMut(Value<'a>) -> bool,
     {

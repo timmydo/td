@@ -818,12 +818,13 @@ fn is_socket(mode: u32) -> bool {
 /// character device has none. The first draft did, and the test below hung
 /// rather than failed — which is the useful shape of that mistake, since a
 /// broker that hangs at startup is one `ready=` waits out.
-pub fn guid_text() -> io::Result<String> {
+pub fn guid_text(text: &mut [u8; GUID_LEN]) -> io::Result<&str> {
     use std::io::Read;
     let mut file = fs::File::open("/dev/urandom")?;
     let mut bytes = [0u8; GUID_LEN / 2];
     file.read_exact(&mut bytes)?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    allocation::format_into(text, format_args!("{:032x}", u128::from_be_bytes(bytes)))
+        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 /// What a connection is doing with a peer.
@@ -894,6 +895,10 @@ pub enum Ended {
     NoPendingMemory,
     /// A requested name list or credential snapshot could not be stored.
     NoQueryMemory,
+    /// A jail registration or portal preparation could not be stored.
+    NoGrantMemory,
+    PortalToken(io::Error),
+    PortalPreparation(&'static str),
     /// This peer's match request could not be stored.
     NoMatchMemory,
     /// An ownership change or handover notice could not be stored.
@@ -2077,7 +2082,7 @@ impl<'a> Connection<'a> {
         };
         match self
             .instances
-            .complete(&RealProcfs, &token, pid, self.credential.uid, completer)
+            .complete(&RealProcfs, token, pid, self.credential.uid, completer)
         {
             Ok(()) if wants_reply => self.answer(message, "", |_| Ok(())),
             Ok(()) => Ok(()),
@@ -2639,10 +2644,11 @@ impl<'a> Connection<'a> {
                 wants_reply,
             );
         };
+        let mut slots = [""; crate::registry::MAX_NAMES_PER_CONNECTION];
         let Some(names) = self.well_known_names(
             message,
             &seq,
-            crate::registry::MAX_NAMES_PER_CONNECTION,
+            &mut slots,
             "that portal name list cannot be read",
             "an activated portal service must be a well-known bus name",
             wants_reply,
@@ -2650,12 +2656,8 @@ impl<'a> Connection<'a> {
         else {
             return Ok(());
         };
-        let mut seen = std::collections::BTreeSet::new();
-        if names.is_empty()
-            || names
-                .iter()
-                .any(|name| !policy::is_portal_service_name(name) || !seen.insert(name))
-        {
+        let names = self.copy_names(names)?;
+        if Bus::validate_portal_names(&names).is_err() {
             return self.refuse_if_wanted(
                 message,
                 "td.Portal1.Error.Refused",
@@ -2671,13 +2673,13 @@ impl<'a> Connection<'a> {
                 wants_reply,
             );
         };
-        let token = guid_text()
-            .map_err(|why| Ended::Failed(format!("cannot make a portal token: {why}")))?;
+        let mut text = [0; GUID_LEN];
+        let token = guid_text(&mut text).map_err(Ended::PortalToken)?;
         self.bus
-            .prepare_portal(supervisor, pidfd, names, token.clone())
-            .map_err(|why| Ended::Failed(format!("cannot prepare the portal: {why}")))?;
+            .prepare_portal(supervisor, pidfd, names, token)
+            .map_err(Ended::PortalPreparation)?;
         if wants_reply {
-            self.answer(message, "s", move |writer| writer.string(&token))
+            self.answer(message, "s", move |writer| writer.string(token))
         } else {
             Ok(())
         }
@@ -2718,12 +2720,7 @@ impl<'a> Connection<'a> {
             .args()
             .first()
             .and_then(crate::wire::Value::as_str)
-            .filter(|token| {
-                token.len() == GUID_LEN
-                    && token
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            });
+            .filter(|token| Guid::new(token).is_ok());
         let Some(token) = token else {
             return self.refuse_if_wanted(
                 message,
@@ -2860,10 +2857,11 @@ impl<'a> Connection<'a> {
             )?;
             return Ok(None);
         }
+        let mut service_slots = [""; crate::lineage::MAX_SERVICES];
         let Some(services) = self.well_known_names(
             message,
             &names,
-            crate::lineage::MAX_SERVICES,
+            &mut service_slots,
             "that service list cannot be read",
             "a predeclared service must be a bus name",
             wants_reply,
@@ -2871,10 +2869,11 @@ impl<'a> Connection<'a> {
         else {
             return Ok(None);
         };
+        let mut owned_slots = [""; crate::lineage::MAX_OWNED_NAMES];
         let Some(owned) = self.graded_names(
             message,
             &grants,
-            crate::lineage::MAX_OWNED_NAMES,
+            &mut owned_slots,
             (
                 "that list of names cannot be read",
                 "a name an instance may own must be a bus name",
@@ -2904,90 +2903,110 @@ impl<'a> Connection<'a> {
         // omission into a privilege widening when the first app service does.
         let mut claimed = owned.iter().chain(services.iter());
         if let Some(reserved) = claimed.find(|name| policy::is_reserved_name(name)) {
-            self.refuse_if_wanted(
-                message,
-                "td.Jail1.Error.Refused",
-                &format!("{reserved:?} is reserved for this broker and the portal"),
-                wants_reply,
-            )?;
+            if wants_reply {
+                let why = allocation::format_in(
+                    &self.admission,
+                    format_args!("{reserved:?} is reserved for this broker and the portal"),
+                )
+                .map_err(|_| Ended::NoGrantMemory)?;
+                self.refuse(message, "td.Jail1.Error.Refused", &why)?;
+            }
             return Ok(None);
         }
+        let services = self.copy_names(services)?;
+        let owned = self.copy_names(owned)?;
         Ok(Some(Registration {
-            instance: instance.to_string(),
-            app_id: app_id.to_string(),
+            instance: allocation::string_in(&self.admission, instance)
+                .map_err(|_| Ended::NoGrantMemory)?,
+            app_id: allocation::string_in(&self.admission, app_id)
+                .map_err(|_| Ended::NoGrantMemory)?,
             services,
             owned,
         }))
     }
 
-    /// One `as` argument read as at most `most` well-known bus names.
+    /// One `as` argument read as at most `LIMIT` well-known bus names.
     ///
     /// Both of `Register`'s name lists want the identical grading and differ
     /// only in what they are FOR, so the two refusals are parameters rather
     /// than a second copy of the loop. A unique name — `:1.7` — fails it:
     /// those are the broker's to hand out and nobody's to claim, which makes
     /// `valid_bus_name` the wrong grader for either list.
-    fn well_known_names(
+    fn well_known_names<'m, 's>(
         &mut self,
         message: &message::Message<'_>,
-        seq: &crate::wire::Seq<'_>,
-        most: usize,
+        seq: &crate::wire::Seq<'m>,
+        slots: &'s mut [&'m str],
         unreadable: &str,
         malformed: &str,
         wants_reply: bool,
-    ) -> Result<Option<Vec<String>>, Ended> {
+    ) -> Result<Option<&'s [&'m str]>, Ended> {
         self.graded_names(
             message,
             seq,
-            most,
+            slots,
             (unreadable, malformed),
             wants_reply,
             crate::name::valid_well_known_name,
         )
     }
 
-    /// `well_known_names` with the grader a parameter: `Register`'s owned
-    /// list also admits applications/bus.md's `BASE.*` suffix grant.
-    fn graded_names(
+    /// `Register`'s owned list also admits a `BASE.*` suffix grant.
+    fn graded_names<'m, 's>(
         &mut self,
         message: &message::Message<'_>,
-        seq: &crate::wire::Seq<'_>,
-        most: usize,
+        seq: &crate::wire::Seq<'m>,
+        storage: &'s mut [&'m str],
         (unreadable, malformed): (&str, &str),
         wants_reply: bool,
         grade: fn(&str) -> bool,
-    ) -> Result<Option<Vec<String>>, Ended> {
-        let Ok(values) = seq.values(most) else {
+    ) -> Result<Option<&'s [&'m str]>, Ended> {
+        // Finish the walk even after a malformed name. An overlong
+        // list must still take precedence as unreadable.
+        let limit = storage.len();
+        let mut slots = storage.iter_mut();
+        let mut valid = true;
+        let read = seq.walk(limit, |value| {
+            match (slots.next(), value.as_str()) {
+                (Some(slot), Some(name)) => {
+                    *slot = name;
+                    valid &= grade(name);
+                }
+                _ => valid = false,
+            }
+            true
+        });
+        if read.is_err() || !valid {
             self.refuse_if_wanted(
                 message,
                 "org.freedesktop.DBus.Error.InvalidArgs",
-                unreadable,
+                if read.is_err() { unreadable } else { malformed },
                 wants_reply,
             )?;
             return Ok(None);
-        };
-        let mut names = Vec::with_capacity(values.len());
-        for value in &values {
-            let Some(name) = value.as_str().filter(|name| grade(name)) else {
-                self.refuse_if_wanted(
-                    message,
-                    "org.freedesktop.DBus.Error.InvalidArgs",
-                    malformed,
-                    wants_reply,
-                )?;
-                return Ok(None);
-            };
-            names.push(name.to_string());
         }
-        Ok(Some(names))
+        let count = limit.saturating_sub(slots.len());
+        Ok(storage.get(..count))
+    }
+
+    fn copy_names(&self, values: &[&str]) -> Result<Vec<String>, Ended> {
+        let mut names = allocation::with_capacity_in(&self.admission, values.len())
+            .map_err(|_| Ended::NoGrantMemory)?;
+        for value in values {
+            let name =
+                allocation::string_in(&self.admission, value).map_err(|_| Ended::NoGrantMemory)?;
+            allocation::push_in(&self.admission, &mut names, name)
+                .map_err(|_| Ended::NoGrantMemory)?;
+        }
+        Ok(names)
     }
 
     /// `Complete`'s two arguments, validated, or a refusal already sent.
-    fn completion_arguments(
+    fn completion_arguments<'m>(
         &mut self,
-        message: &message::Message<'_>,
+        message: &message::Message<'m>,
         wants_reply: bool,
-    ) -> Result<Option<(String, i32)>, Ended> {
+    ) -> Result<Option<(&'m str, i32)>, Ended> {
         if !self.takes_if_wanted(message, "su", wants_reply)? {
             return Ok(None);
         }
@@ -3015,7 +3034,7 @@ impl<'a> Connection<'a> {
             )?;
             return Ok(None);
         };
-        Ok(Some((token.to_string(), pid)))
+        Ok(Some((token, pid)))
     }
 
     /// A method return to whoever sent `message`, with a body this bus writes.
@@ -4475,8 +4494,9 @@ pub fn loopback(uid: u32) -> Result<String, String> {
 fn loopback_at(path: &Path, uid: u32) -> Result<String, String> {
     let bound =
         bind(path).map_err(|error| format!("cannot listen on {}: {error}", path.display()))?;
-    let text = guid_text().map_err(|error| format!("cannot make a guid: {error}"))?;
-    let guid = Guid::new(&text).map_err(|error| format!("bad guid: {error:?}"))?;
+    let mut bytes = [0; GUID_LEN];
+    let text = guid_text(&mut bytes).map_err(|error| format!("cannot make a guid: {error}"))?;
+    let guid = Guid::new(text).map_err(|error| format!("bad guid: {error:?}"))?;
 
     // A blocking `accept` inside a `scope` is a deadlock waiting for a reason:
     // `scope` will not return until the thread does, and the thread returns
@@ -10348,6 +10368,99 @@ mod tests {
         assert_eq!(arrived.fields.destination, Some(remote));
     }
 
+    #[test]
+    fn invalid_grants_need_no_copies_and_silent_refusals_need_no_text() {
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut caller =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        caller.unique = Some(":1.1".to_string());
+        for (bad, expected) in [
+            ("org.freedesktop.DBus", "td.Jail1.Error.Refused"),
+            (":1.3", "org.freedesktop.DBus.Error.InvalidArgs"),
+        ] {
+            let frame = jail_call("Register", 2, "ssasas", |writer| {
+                writer.string("fixture")?;
+                writer.string("fixture")?;
+                writer.array("s", |array| array.string("org.example.Service"))?;
+                writer.array("s", |array| {
+                    array.string("org.example.First")?;
+                    array.string(bad)
+                })
+            });
+            let (request, _) = message::decode(&frame, 0).unwrap();
+            // Two list allocations and three names used to precede the
+            // diagnostic. No silent refusal needs any of them.
+            for permits in (0..=5).rev() {
+                caller.admission = Alloc::new(permits);
+                caller.jail_register(&request, false).unwrap();
+                assert_eq!(caller.outbox.frames_pending(), 0);
+            }
+            if bad == "org.freedesktop.DBus" {
+                assert!(matches!(
+                    caller.jail_register(&request, true),
+                    Err(Ended::NoGrantMemory)
+                ));
+                assert_eq!(caller.outbox.frames_pending(), 0);
+            }
+            assert_eq!(instances.granted("fixture"), None);
+            caller.admission = Alloc::UNLIMITED;
+            caller.jail_register(&request, true).unwrap();
+            assert_eq!(caller.outbox.frames_pending(), 1);
+            let refusal = caller.outbox.take().unwrap();
+            assert_eq!(error_of(&refusal.bytes).as_deref(), Some(expected));
+            caller.outbox.finished(refusal.bytes.len(), 0);
+        }
+        let frame = jail_call("Register", 3, "ssasas", |writer| {
+            writer.string("fixture")?;
+            writer.string("fixture")?;
+            writer.array("s", |_| Ok(()))?;
+            writer.array("s", |array| array.string("org.example.Next"))
+        });
+        let (request, _) = message::decode(&frame, 0).unwrap();
+        caller.jail_register(&request, false).unwrap();
+        assert_eq!(
+            instances.granted("fixture"),
+            Some(vec!["org.example.Next".into()])
+        );
+    }
+
+    #[test]
+    fn refused_grant_storage_records_nothing_and_allows_retry() {
+        let bus = Bus::new();
+        let quota = Quota::new();
+        let instances = Instances::new();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let mut caller =
+            Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
+        let frame = jail_call("Register", 2, "ssasas", |writer| {
+            writer.string("fixture")?;
+            writer.string("fixture")?;
+            writer.array("s", |array| array.string("org.example.Service"))?;
+            writer.array("s", |array| array.string("org.mozilla.firefox.*"))
+        });
+        let (request, _) = message::decode(&frame, 0).unwrap();
+
+        // Refuse each list, name and identifier in turn.
+        for permits in 0..6 {
+            caller.admission = Alloc::new(permits);
+            assert!(matches!(
+                caller.jail_register(&request, false),
+                Err(Ended::NoGrantMemory)
+            ));
+            assert_eq!(instances.granted("fixture"), None);
+        }
+
+        caller.admission = Alloc::new(6);
+        caller.jail_register(&request, false).unwrap();
+        assert_eq!(
+            instances.granted("fixture"),
+            Some(vec!["org.mozilla.firefox.*".into()])
+        );
+    }
+
     /// `Register` records a suffix grant and refuses one wider than applications/bus.md admits.
     #[test]
     fn registration_admits_only_a_narrow_suffix_grant() {
@@ -11766,11 +11879,13 @@ mod tests {
 
     #[test]
     fn a_guid_is_thirty_two_hex_digits_and_differs_per_bus() {
-        let one = guid_text().expect("guid");
-        let two = guid_text().expect("guid");
+        let mut first = [0; GUID_LEN];
+        let mut second = [0; GUID_LEN];
+        let one = guid_text(&mut first).expect("guid");
+        let two = guid_text(&mut second).expect("guid");
         assert_eq!(one.len(), GUID_LEN);
         assert!(one.bytes().all(|byte| byte.is_ascii_hexdigit()), "{one}");
-        assert!(Guid::new(&one).is_ok(), "{one} is not a guid");
+        assert!(Guid::new(one).is_ok(), "{one} is not a guid");
         assert_ne!(one, two, "two buses would claim the same identity");
     }
 
@@ -12327,6 +12442,23 @@ mod tests {
             .and_then(crate::wire::Value::as_str)
             .expect("a token")
             .to_string();
+
+        // A refused replacement must leave the first token usable.
+        let replacement = portal_prepare(
+            &[
+                "org.freedesktop.portal.Settings",
+                "org.freedesktop.impl.portal.Secret",
+            ],
+            7,
+        );
+        let (replacement, _) = message::decode(&replacement, 0).unwrap();
+        supervisor_connection.admission = Alloc::new(2);
+        assert!(matches!(
+            supervisor_connection.portal_prepare_using(&replacement, true, &direct),
+            Err(Ended::NoGrantMemory)
+        ));
+        assert_eq!(supervisor_connection.outbox.frames_pending(), 0);
+        supervisor_connection.admission = Alloc::UNLIMITED;
 
         child_connection.credential.uid = 1000;
         let zeros = "0".repeat(GUID_LEN);

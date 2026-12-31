@@ -144,15 +144,17 @@ fn serve_bound(
     bound: transport::Bound,
     profile: Option<app_policy::Policy>,
 ) -> Result<String, String> {
-    let text = transport::guid_text().map_err(|error| format!("cannot make a guid: {error}"))?;
+    let mut guid_text = [0; auth::GUID_LEN];
+    let text = transport::guid_text(&mut guid_text)
+        .map_err(|error| format!("cannot make a guid: {error}"))?;
     // Validated once HERE, so a guid this bus cannot use fails at startup
     // rather than once per peer in a thread whose failure nobody is reading.
-    auth::Guid::new(&text).map_err(|error| format!("bad guid: {error:?}"))?;
+    auth::Guid::new(text).map_err(|error| format!("bad guid: {error:?}"))?;
     eprintln!("td-busd: listening on {} as {text}", bound.path().display());
 
     // The quota is shared with every connection thread and outlives this
-    // function's frame, so it is an `Arc` rather than a borrow. Same for the
-    // guid text, which each thread re-validates into a `Guid` of its own.
+    // function's frame, so it is an `Arc` rather than a borrow. Each worker
+    // takes its own fixed-size copy of the bus GUID.
     let quota = Arc::new(transport::Quota::new());
     let bus = Arc::new(registry::Bus::new());
     // Every jail instance this broker knows. Shared with every connection
@@ -161,7 +163,7 @@ fn serve_bound(
         Some(policy) => lineage::Instances::for_session(policy),
         None => lineage::Instances::new(),
     });
-    let guid_text = Arc::new(text);
+
     // Consecutive failed accepts. Reset by any success, so a busy bus that
     // sheds the occasional peer never approaches the ceiling.
     let mut failures = 0usize;
@@ -227,7 +229,7 @@ fn serve_bound(
                 continue;
             }
         };
-        let text = Arc::clone(&guid_text);
+
         let directory = Arc::clone(&bus);
         let registered = Arc::clone(&instances);
         let limits = Arc::clone(&quota);
@@ -249,7 +251,8 @@ fn serve_bound(
             // `admitted` stays in this frame, so the peer's place is given
             // back when the worker ends, however it ends.
             let _admitted = admitted;
-            match auth::Guid::new(text.as_str()) {
+            let text = std::str::from_utf8(&guid_text).map_err(|_| auth::AuthError::BadGuid);
+            match text.and_then(auth::Guid::new) {
                 Ok(guid) => serve_one(
                     stream,
                     guid,
@@ -309,6 +312,27 @@ fn serve_one(
                 transport::Ended::Registration(why) => {
                     use std::io::Write;
                     let _ = writeln!(std::io::stderr().lock(), "td-busd: dropped {who}: {why}");
+                }
+                transport::Ended::NoGrantMemory => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "td-busd: dropped {who} for lack of grant storage"
+                    );
+                }
+                transport::Ended::PortalToken(why) => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "td-busd: dropped {who}: cannot make a portal token: {why}"
+                    );
+                }
+                transport::Ended::PortalPreparation(why) => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "td-busd: dropped {who}: cannot prepare the portal: {why}"
+                    );
                 }
                 transport::Ended::NoQueryMemory => {
                     use std::io::Write;

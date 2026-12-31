@@ -13,7 +13,7 @@
 //! ceiling is in bytes: a queue is only a queue if somebody else owns the far
 //! end of it.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -1210,7 +1210,7 @@ struct PortalPreparation {
     supervisor: Caller,
     supervisor_pidfd: OwnedFd,
     names: Vec<String>,
-    token: String,
+    token: [u8; crate::auth::GUID_LEN],
 }
 
 /// The bus's directory.
@@ -1271,20 +1271,20 @@ impl Bus {
         supervisor: Caller,
         supervisor_pidfd: OwnedFd,
         names: Vec<String>,
-        token: String,
-    ) -> Result<(), String> {
+        token: &str,
+    ) -> Result<(), &'static str> {
         Self::validate_portal_names(&names)?;
-        if token.len() != crate::auth::GUID_LEN
-            || !token
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err("a portal token must be 32 lowercase hex digits".to_string());
-        }
+        const BAD_TOKEN: &str = "a portal token must be 32 lowercase hex digits";
+        let token = crate::auth::Guid::new(token)
+            .map_err(|_| BAD_TOKEN)?
+            .as_str()
+            .as_bytes()
+            .try_into()
+            .map_err(|_| BAD_TOKEN)?;
         let mut directory = self
             .directory
             .lock()
-            .map_err(|_| "the bus directory is poisoned".to_string())?;
+            .map_err(|_| "the bus directory is poisoned")?;
         directory.portal_pending = Some(PortalPreparation {
             supervisor,
             supervisor_pidfd,
@@ -1319,7 +1319,7 @@ impl Bus {
         };
         let supervisor_live = procfs.named_by(pending.supervisor_pidfd.as_raw_fd())
             == Named::Pid(pending.supervisor.pid);
-        let authorized = token == pending.token
+        let authorized = token.as_bytes() == pending.token
             && supervisor_live
             && parent == pending.supervisor.pid
             && process.starttime >= pending.supervisor.starttime;
@@ -1336,18 +1336,19 @@ impl Bus {
         PortalActivation::Activated(handovers)
     }
 
-    fn validate_portal_names(names: &[String]) -> Result<(), String> {
-        let distinct: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    pub(crate) fn validate_portal_names(names: &[String]) -> Result<(), &'static str> {
+        // At most 32 entries. Comparing against the prefix needs no auxiliary set.
         if names.is_empty()
             || names.len() > MAX_NAMES_PER_CONNECTION
-            || distinct.len() != names.len()
-            || names.iter().any(|name| {
-                !crate::name::valid_well_known_name(name) || !policy::is_portal_service_name(name)
+            || names.iter().enumerate().any(|(i, name)| {
+                !crate::name::valid_well_known_name(name)
+                    || !policy::is_portal_service_name(name)
+                    || names.iter().take(i).any(|prior| prior == name)
             })
         {
-            return Err(format!(
-                "portal activation requires 1..={MAX_NAMES_PER_CONNECTION} distinct exact portal service names"
-            ));
+            return Err(
+                "portal activation requires a bounded list of distinct exact portal service names",
+            );
         }
         Ok(())
     }
@@ -2916,7 +2917,7 @@ mod tests {
                 portal,
                 pidfd,
                 vec!["org.freedesktop.portal.Desktop".to_string()],
-                "not-a-token".to_string(),
+                "not-a-token",
             )
             .is_err());
     }
