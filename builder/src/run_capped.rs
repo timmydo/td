@@ -86,6 +86,7 @@ const OVERRIDE_ENV: &str = "TD_RUN_CAPPED_MIB";
 ///
 /// ```text
 /// cargo test              <target>/debug/deps/td_sh-6c723055c1a2b3d4   capped
+///   since 1.101           <target>/debug/build/td-sh/6c723055c1a2b3d4/out/td_sh-6c723055c1a2b3d4
 /// cargo test --example x  <target>/debug/examples/x-7de23f2819f45846   capped
 /// cargo run               <target>/debug/td-sh                         not
 /// cargo run --example x   <target>/debug/examples/x                    not
@@ -630,6 +631,7 @@ mod tests {
         for path in [
             "td-sh/target/debug/deps/td_sh-6c723055c1a2b3d4",
             "target/debug/deps/td_builder-0123456789abcdef",
+            "td-sh/target/debug/build/td-sh/6c723055c1a2b3d4/out/td_sh-6c723055c1a2b3d4",
             ".cargo-test-scratch/target/debug/deps/td_busd-fedcba9876543210",
             "/abs/target/debug/examples/demo-7de23f2819f45846",
         ] {
@@ -641,6 +643,7 @@ mod tests {
             "target/release/td-builder",
             "td-sh/target/debug/td-sh",
             "target/debug/examples/demo",
+            "target/debug/build/td-sh/6c723055c1a2b3d4/out/td_sh",
             "target/deps/tool",
         ] {
             assert!(!is_test_artifact(path), "{path} is not a test artifact");

@@ -1144,8 +1144,44 @@ mod cargo_cache {
         Ok(bytes)
     }
 
-    // Cargo rebuilds a missing output even when its fingerprint exists.
-    // Require rustc's matching dep-info and keep hard links to named binaries.
+    /// Cargo's name for one unit, or what a crate's files have in common.
+    fn is_hash(name: &str) -> bool {
+        name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    /// The folders `build/PACKAGE/HASH` of a profile, one for each unit that
+    /// Cargo 1.101 or newer built: `out` has what `deps` had of it before,
+    /// and `fingerprint` what `.fingerprint` had. Older ones know only
+    /// `build/PACKAGE-HASH`, of build scripts. A profile may have both kinds.
+    fn units(admission: &allocation::Alloc, debug: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut units = Vec::new();
+        let build = child(admission, debug, "build")?;
+        if !directory(&build) {
+            return Ok(units);
+        }
+        for package in fs::read_dir(build)? {
+            let package = package?;
+            if !package.file_type()?.is_dir() {
+                continue;
+            }
+            for unit in fs::read_dir(package.path())? {
+                let unit = unit?;
+                if unit.file_name().to_str().is_some_and(is_hash) && unit.file_type()?.is_dir() {
+                    allocation::push_in(admission, &mut units, unit.path())
+                        .map_err(io::Error::other)?;
+                }
+            }
+        }
+        Ok(units)
+    }
+
+    /// The hash of a unit in a folder of its own.
+    fn unit_hash(unit: &Path) -> io::Result<&str> {
+        unit.file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("missing unit hash"))
+    }
+
     fn artifacts(
         admission: &allocation::Alloc,
         debug: &Path,
@@ -1153,13 +1189,50 @@ mod cargo_cache {
         idle: Duration,
         dry: bool,
     ) -> io::Result<u64> {
-        use std::io::Read;
-        let deps = child(admission, debug, "deps")?;
-        if !directory(&deps) || !old(&deps, now, idle)? {
-            return Ok(0);
-        }
         let mut bytes = 0u64;
-        for entry in fs::read_dir(&deps)? {
+        let deps = child(admission, debug, "deps")?;
+        if directory(&deps) && old(&deps, now, idle)? {
+            bytes = outputs(admission, &deps, None, dry)?;
+        }
+        let units = units(admission, debug)?;
+        let mut outs = Vec::new();
+        for unit in &units {
+            let out = child(admission, unit, "out")?;
+            if !directory(&out) {
+                continue;
+            }
+            // As in `deps`, one new output shows that all are in use.
+            if !old(&out, now, idle)? {
+                return Ok(bytes);
+            }
+            // There a build script wrote whatever it likes.
+            let ran = child(admission, unit, "run")?;
+            if ran
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                allocation::push_in(admission, &mut outs, (out, unit_hash(unit)?))
+                    .map_err(io::Error::other)?;
+            }
+        }
+        for (out, hash) in &outs {
+            bytes = bytes.saturating_add(outputs(admission, out, Some(hash), dry)?);
+        }
+        Ok(bytes)
+    }
+
+    // Cargo rebuilds a missing output even when its fingerprint exists.
+    // Require rustc's matching dep-info and keep hard links to named binaries.
+    // A folder of one unit has only files of its `own` hash.
+    fn outputs(
+        admission: &allocation::Alloc,
+        deps: &Path,
+        own: Option<&str>,
+        dry: bool,
+    ) -> io::Result<u64> {
+        use std::io::Read;
+        let mut bytes = 0u64;
+        for entry in fs::read_dir(deps)? {
             let entry = entry?;
             let file = entry.file_name();
             let Some(name) = file.to_str() else { continue };
@@ -1182,8 +1255,8 @@ mod cargo_cache {
                 || !krate
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                || hash.len() != 16
-                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                || !is_hash(hash)
+                || own.is_some_and(|own| own != hash)
                 || !entry.file_type()?.is_file()
             {
                 continue;
@@ -1193,7 +1266,7 @@ mod cargo_cache {
             else {
                 continue;
             };
-            if !regular(&child(admission, &deps, info)?) {
+            if !regular(&child(admission, deps, info)?) {
                 continue;
             }
             let path = entry.path();
@@ -1211,7 +1284,7 @@ mod cargo_cache {
         Ok(bytes)
     }
 
-    // Cargo keeps four small files per completed unit even after its
+    // Cargo keeps a few small files per completed unit even after its
     // output disappears. On Btrfs these can consume scarce metadata.
     fn fingerprints(
         admission: &allocation::Alloc,
@@ -1220,105 +1293,140 @@ mod cargo_cache {
         idle: Duration,
         dry: bool,
     ) -> io::Result<u64> {
+        let mut bytes = 0u64;
         let prints = child(admission, debug, ".fingerprint")?;
         let deps = child(admission, debug, "deps")?;
-        if !directory(&prints) || !directory(&deps) {
-            return Ok(0);
-        }
-        let mut bytes = 0u64;
-        'unit: for entry in fs::read_dir(prints)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some((package, hash)) = name.to_str().and_then(|s| s.rsplit_once('-')) else {
-                continue;
-            };
-            if !entry.file_type()?.is_dir()
-                || package.is_empty()
-                || !package
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                || hash.len() != 16
-                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                continue;
-            }
-            let dir = entry.path();
-            let mut dep = None;
-            let mut count = 0;
-            let mut size = 0u64;
-            for file in fs::read_dir(&dir)? {
-                let file = file?;
-                let meta = file.metadata()?;
-                if !meta.is_file() || meta.nlink() != 1 || count == 4 {
-                    continue 'unit;
-                }
-                count += 1;
-                size = size.saturating_add(meta.blocks().saturating_mul(512));
-                let file = file.file_name();
-                if file.as_encoded_bytes().starts_with(b"dep-") {
-                    dep = Some(file);
-                }
-            }
-            let Some(unit) = dep
-                .as_ref()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.strip_prefix("dep-"))
-            else {
-                continue;
-            };
-            let Some(krate) = ["lib-", "test-lib-", "test-bin-", "test-integration-test-"]
-                .iter()
-                .find_map(|prefix| unit.strip_prefix(prefix))
-            else {
-                continue;
-            };
-            if count != 4 || krate.is_empty() {
-                continue;
-            }
-            // Cargo names the fingerprint after the target, rustc the
-            // dep-info and outputs after the normalized crate.
-            let mut buf = [0; 256];
-            let Some(stem) = buf.get_mut(..krate.len()) else {
-                continue;
-            };
-            for (dst, byte) in stem.iter_mut().zip(krate.bytes()) {
-                *dst = match byte {
-                    b'-' => b'_',
-                    b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => byte,
-                    _ => continue 'unit,
+        if directory(&prints) && directory(&deps) {
+            for entry in fs::read_dir(prints)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some((package, hash)) = name.to_str().and_then(|s| s.rsplit_once('-')) else {
+                    continue;
                 };
-            }
-            let krate = std::str::from_utf8(stem).map_err(io::Error::other)?;
-            let named = |root: &Path, args: std::fmt::Arguments<'_>| {
-                let mut buf = [0; 512];
-                let file = allocation::format_into(&mut buf, args).map_err(io::Error::other)?;
-                child(admission, root, file)
-            };
-            if !regular(&named(&deps, format_args!("{krate}-{hash}.d"))?)
-                || !regular(&child(admission, &dir, "invoked.timestamp")?)
-                || !regular(&child(admission, &dir, unit)?)
-                || !regular(&named(&dir, format_args!("{unit}.json"))?)
-            {
-                continue;
-            }
-            for (prefix, suffix) in [("", ""), ("lib", ".rlib"), ("lib", ".rmeta")] {
-                let output = named(&deps, format_args!("{prefix}{krate}-{hash}{suffix}"))?;
-                if !output
-                    .symlink_metadata()
-                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                {
-                    continue 'unit;
+                if entry.file_type()?.is_dir() && is_package(package) && is_hash(hash) {
+                    let dir = entry.path();
+                    let size = fingerprint(admission, &dir, &deps, hash, now, idle, dry)?;
+                    bytes = bytes.saturating_add(size);
                 }
             }
-            if !old(&dir, now, idle)? {
-                continue;
+        }
+        for unit in units(admission, debug)? {
+            let dir = child(admission, &unit, "fingerprint")?;
+            let out = child(admission, &unit, "out")?;
+            let package = unit.parent().and_then(Path::file_name);
+            if package
+                .and_then(|name| name.to_str())
+                .is_some_and(is_package)
+                && directory(&dir)
+                && directory(&out)
+            {
+                let size = fingerprint(admission, &dir, &out, unit_hash(&unit)?, now, idle, dry)?;
+                bytes = bytes.saturating_add(size);
             }
-            if !dry {
-                fs::remove_dir_all(&dir)?;
-            }
-            bytes = bytes.saturating_add(size);
         }
         Ok(bytes)
+    }
+
+    fn is_package(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }
+
+    /// Removes the fingerprint `dir` of the unit `hash` if it is one that is
+    /// complete and idle and whose output in `deps` is gone.
+    fn fingerprint(
+        admission: &allocation::Alloc,
+        dir: &Path,
+        deps: &Path,
+        hash: &str,
+        now: SystemTime,
+        idle: Duration,
+        dry: bool,
+    ) -> io::Result<u64> {
+        let (mut dep, mut messages) = (None, None);
+        let mut count = 0;
+        let mut size = 0u64;
+        for file in fs::read_dir(dir)? {
+            let file = file?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 || count == 5 {
+                return Ok(0);
+            }
+            count += 1;
+            size = size.saturating_add(meta.blocks().saturating_mul(512));
+            let file = file.file_name();
+            if file.as_encoded_bytes().starts_with(b"dep-") {
+                dep = Some(file);
+            } else if file.as_encoded_bytes().starts_with(b"output-") {
+                messages = Some(file);
+            }
+        }
+        let Some(unit) = dep
+            .as_ref()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("dep-"))
+        else {
+            return Ok(0);
+        };
+        // What the compiler said, which Cargo keeps to say it again.
+        let expected = match &messages {
+            None => 4,
+            Some(name) if name.to_str().and_then(|s| s.strip_prefix("output-")) == Some(unit) => 5,
+            Some(_) => return Ok(0),
+        };
+        let Some(krate) = ["lib-", "test-lib-", "test-bin-", "test-integration-test-"]
+            .iter()
+            .find_map(|prefix| unit.strip_prefix(prefix))
+        else {
+            return Ok(0);
+        };
+        if count != expected || krate.is_empty() {
+            return Ok(0);
+        }
+        // Cargo names the fingerprint after the target, rustc the
+        // dep-info and outputs after the normalized crate.
+        let mut buf = [0; 256];
+        let Some(stem) = buf.get_mut(..krate.len()) else {
+            return Ok(0);
+        };
+        for (dst, byte) in stem.iter_mut().zip(krate.bytes()) {
+            *dst = match byte {
+                b'-' => b'_',
+                b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => byte,
+                _ => return Ok(0),
+            };
+        }
+        let krate = std::str::from_utf8(stem).map_err(io::Error::other)?;
+        let named = |root: &Path, args: std::fmt::Arguments<'_>| {
+            let mut buf = [0; 512];
+            let file = allocation::format_into(&mut buf, args).map_err(io::Error::other)?;
+            child(admission, root, file)
+        };
+        if !regular(&named(deps, format_args!("{krate}-{hash}.d"))?)
+            || !regular(&child(admission, dir, "invoked.timestamp")?)
+            || !regular(&child(admission, dir, unit)?)
+            || !regular(&named(dir, format_args!("{unit}.json"))?)
+        {
+            return Ok(0);
+        }
+        for (prefix, suffix) in [("", ""), ("lib", ".rlib"), ("lib", ".rmeta")] {
+            let output = named(deps, format_args!("{prefix}{krate}-{hash}{suffix}"))?;
+            if !output
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                return Ok(0);
+            }
+        }
+        if !old(dir, now, idle)? {
+            return Ok(0);
+        }
+        if !dry {
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(size)
     }
 
     fn prune(
@@ -1814,7 +1922,13 @@ mod cargo_cache {
     }
 
     /// Removes the fingerprints up to `depth` directories below `dir`.
-    fn forget(dir: &Path, depth: u8) -> io::Result<()> {
+    fn forget(admission: &allocation::Alloc, dir: &Path, depth: u8) -> io::Result<()> {
+        for unit in units(admission, dir)? {
+            let print = child(admission, &unit, "fingerprint")?;
+            if directory(&print) {
+                fs::remove_dir_all(print)?;
+            }
+        }
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -1823,7 +1937,7 @@ mod cargo_cache {
             if entry.file_name() == ".fingerprint" {
                 fs::remove_dir_all(entry.path())?;
             } else if let Some(depth) = depth.checked_sub(1) {
-                forget(&entry.path(), depth)?;
+                forget(admission, &entry.path(), depth)?;
             }
         }
         Ok(())
@@ -1833,9 +1947,9 @@ mod cargo_cache {
     /// for built even where a build script's files are gone, so those go
     /// first, and the tag last: what an interruption leaves is still a build
     /// folder, both to Cargo and to the next pass.
-    fn remove(target: &Path) -> io::Result<()> {
+    fn remove(admission: &allocation::Alloc, target: &Path) -> io::Result<()> {
         // `target/td-native-fixture/ID/debug` is the deepest.
-        forget(target, 3)?;
+        forget(admission, target, 3)?;
         for entry in fs::read_dir(target)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
@@ -1859,7 +1973,7 @@ mod cargo_cache {
     ) -> io::Result<()> {
         let cache = child(admission, root, ".td-build-cache")?;
         if !path.starts_with(&cache) {
-            return remove(path);
+            return remove(admission, path);
         }
         let named =
             |name: &std::ffi::OsStr| name.as_encoded_bytes().starts_with(CLEARED.as_bytes());
@@ -2676,6 +2790,213 @@ mod cargo_cache {
             assert!(
                 other.exists() && linked.exists() && unknown.exists() && symlinked.is_symlink()
             );
+        }
+
+        /// The folder of a unit as Cargo 1.101 makes it.
+        fn unit(debug: &Path, package: &str, hash: &str) -> PathBuf {
+            let unit = debug.join("build").join(package).join(hash);
+            for dir in ["fingerprint", "out"] {
+                fs::create_dir_all(unit.join(dir)).unwrap();
+            }
+            unit
+        }
+
+        #[test]
+        fn units_in_folders_of_their_own_go_as_those_in_deps_do() {
+            let root = TempDir::new("td-cargo-units").unwrap();
+            let debug = root.join("target/debug");
+            fs::create_dir_all(debug.join("deps")).unwrap();
+            fs::write(root.join("target/CACHEDIR.TAG"), TAG).unwrap();
+            for name in [".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"] {
+                fs::write(debug.join(name), []).unwrap();
+            }
+            let collect = |time, dry| {
+                prune(&allocation::Alloc::UNLIMITED, &root, time, MIN_IDLE, dry).unwrap()
+            };
+            let pause = || std::thread::sleep(Duration::from_millis(50));
+            let (one, two) = ("0123456789abcdef", "fedcba9876543210");
+            let write = |dir: &Path, name: String, bytes: &[u8]| {
+                fs::write(dir.join(&name), bytes).unwrap();
+                dir.join(name)
+            };
+            // What an older Cargo left beside them, long ago.
+            let deps = debug.join("deps");
+            write(&deps, format!("td_a-{one}.d"), b"");
+            let before = write(&deps, format!("td_a-{one}"), b"\x7fELFtest");
+            pause();
+            let between = SystemTime::now() + MIN_IDLE;
+            pause();
+            let lib = unit(&debug, "td-a", one);
+            let out = lib.join("out");
+            write(&out, format!("td_a-{one}.d"), b"");
+            let gone = [
+                write(&out, format!("libtd_a-{one}.rlib"), b"!<arch>\n"),
+                write(&out, format!("libtd_a-{one}.rmeta"), b"rustmetadata"),
+            ];
+            let test = unit(&debug, "td-a", two);
+            write(&test.join("out"), format!("td_a-{two}.d"), b"");
+            let program = write(&test.join("out"), format!("td_a-{two}"), b"\x7fELFtest");
+            // Of another unit.
+            write(&out, format!("td_a-{two}.d"), b"");
+            let foreign = write(&out, format!("libtd_a-{two}.rlib"), b"!<arch>\n");
+            // A program with a name in the profile, and td-crypto's TLS peer.
+            let main = unit(&debug, "td-b", one).join("out");
+            write(&main, "td_b.d".into(), b"");
+            let main = write(&main, "td_b".into(), b"\x7fELFmain");
+            let named = debug.join("td-b");
+            fs::hard_link(&main, &named).unwrap();
+            let peer = unit(&debug, "td-crypto", one).join("out");
+            write(&peer, format!("td_crypto-{one}.d"), b"");
+            let peer = write(&peer, format!("td_crypto-{one}"), b"\x7fELFpeer");
+            // What a build script made, in the form of now and of before.
+            let script = unit(&debug, "td-c", one);
+            fs::create_dir(script.join("run")).unwrap();
+            let older = debug.join("build").join(format!("td-c-{one}/out"));
+            fs::create_dir_all(&older).unwrap();
+            let made = [script.join("out"), older].map(|dir| {
+                write(&dir, format!("td_c-{one}.d"), b"");
+                write(&dir, format!("libtd_c-{one}.rlib"), b"!<arch>\n")
+            });
+            let elsewhere = root.join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            write(&elsewhere, format!("td_d-{one}.d"), b"");
+            let linked = write(&elsewhere, format!("td_d-{one}"), b"\x7fELFtest");
+            let link = unit(&debug, "td-d", one).join("out");
+            fs::remove_dir(&link).unwrap();
+            symlink(&elsewhere, &link).unwrap();
+            let kept = [&foreign, &main, &named, &peer, &linked];
+            // The older Cargo's are idle, these are not.
+            assert!(collect(between, false) > 0);
+            assert!(!before.exists());
+            assert!(gone.iter().chain([&program]).all(|path| path.exists()));
+            pause();
+            let idle = SystemTime::now() + MIN_IDLE;
+            pause();
+            // One unit that was built since shows that all are in use.
+            let new = write(&test.join("out"), "new".into(), b"");
+            assert_eq!(collect(idle, false), 0);
+            fs::remove_file(new).unwrap();
+            let future = SystemTime::now() + MIN_IDLE + Duration::from_secs(60);
+            let bytes = collect(future, true);
+            assert!(gone.iter().chain([&program]).all(|path| path.exists()));
+            {
+                let _lock = hold(&debug.join(".cargo-lock")).unwrap();
+                assert_eq!(collect(future, false), 0);
+            }
+            assert_eq!(collect(future, false), bytes);
+            assert!(!gone.iter().chain([&program]).any(|path| path.exists()));
+            assert!(kept.into_iter().chain(&made).all(|path| path.exists()));
+
+            // The next pass takes the fingerprints of those.
+            let print = test.join("fingerprint");
+            for name in ["dep-test-lib-td_a", "test-lib-td_a", "test-lib-td_a.json"] {
+                fs::write(print.join(name), [0; 4096]).unwrap();
+            }
+            fs::write(print.join("invoked.timestamp"), []).unwrap();
+            let other = write(&print, "output-lib-td_b".into(), b"");
+            assert_eq!(collect(future, false), 0);
+            fs::rename(other, print.join("output-test-lib-td_a")).unwrap();
+            fs::write(&program, b"kept").unwrap();
+            assert_eq!(collect(future, false), 0);
+            fs::remove_file(&program).unwrap();
+            assert_eq!(collect(SystemTime::now(), false), 0);
+            assert!(collect(future, false) > 0);
+            assert!(!print.exists() && test.join("out").exists());
+        }
+
+        /// The layout is Cargo's own and changes with it, so this machine's
+        /// Cargo builds here what the sweep then takes.
+        #[test]
+        fn what_this_machines_cargo_built_goes_and_is_built_again() {
+            let root = TempDir::new("td-cargo-real").unwrap();
+            for dir in ["td-a/src", "td-a/tests", "td-b/src"] {
+                fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            let package = |name: &str, rest: &str| {
+                format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n{rest}"
+                )
+            };
+            let uses = "[workspace]\n[dependencies]\ntd-b = { path = \"../td-b\" }\n";
+            for (path, text) in [
+                ("td-a/Cargo.toml", package("td-a", uses)),
+                ("td-a/build.rs", "fn main() {}".into()),
+                ("td-a/src/lib.rs", "#[test]\nfn t() { td_b::f() }".into()),
+                ("td-a/src/main.rs", "fn main() { td_b::f() }".into()),
+                // For this one Cargo builds the program itself too.
+                ("td-a/tests/whole.rs", "#[test]\nfn t() {}".into()),
+                ("td-b/Cargo.toml", package("td-b", "")),
+                ("td-b/src/lib.rs", "pub fn f() {}".into()),
+            ] {
+                fs::write(root.join(path), text).unwrap();
+            }
+            let home = root.join("td-a");
+            let target = home.join("target");
+            // The outputs that Cargo made now, and all others.
+            let test = || {
+                let mut cargo = Command::new("cargo");
+                cargo
+                    .args(["test", "--offline", "--message-format=json"])
+                    .current_dir(&home)
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_INCREMENTAL", "0")
+                    .env_remove("CARGO_BUILD_TARGET")
+                    .env_remove("CARGO_BUILD_BUILD_DIR")
+                    .env_remove("RUSTFLAGS")
+                    .env_remove("CARGO_ENCODED_RUSTFLAGS");
+                crate::rustc_cache::detach(&mut cargo);
+                let output = cargo.output().unwrap();
+                let said = String::from_utf8(output.stdout).unwrap();
+                let errors = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{said}{errors}");
+                let made = said.lines().filter(|line| line.starts_with('{'));
+                let mut files = Vec::new();
+                for line in made {
+                    let made = td_engine::json::parse(line).unwrap();
+                    let names = made.get("filenames").and_then(|names| names.as_arr());
+                    for name in names.unwrap_or_default() {
+                        files.push(PathBuf::from(name.as_str().unwrap()));
+                    }
+                }
+                files
+            };
+            let built = test();
+            // Two libraries with their metadata, and the tests of each target.
+            let hashed: Vec<_> = built
+                .iter()
+                .filter(|path| {
+                    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap();
+                    stem.rsplit_once('-').is_some_and(|(_, hash)| is_hash(hash))
+                })
+                .collect();
+            assert!(hashed.len() >= 5, "{built:?}");
+            let named = target.join("debug/td-a");
+            assert!(named.exists() && hashed.iter().all(|path| path.exists()));
+            let future = SystemTime::now() + MIN_IDLE + Duration::from_secs(60);
+            let admission = allocation::Alloc::UNLIMITED;
+            let collect = || prune(&admission, &home, future, MIN_IDLE, false).unwrap();
+            assert!(collect() > 0);
+            assert!(!hashed.iter().any(|path| path.exists()), "{hashed:?}");
+            assert!(named.exists());
+            assert!(collect() > 0, "the fingerprints");
+            assert_eq!(collect(), 0);
+            let again = test();
+            assert!(again.iter().all(|path| path.exists()));
+            assert_eq!(again.len(), built.len());
+
+            // Nor does an interrupted removal leave a fingerprint.
+            forget(&admission, &target, 3).unwrap();
+            let mut left = vec![target];
+            while let Some(dir) = left.pop() {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name().unwrap().to_str().unwrap();
+                    assert!(!name.contains("fingerprint"), "{path:?}");
+                    if directory(&path) {
+                        left.push(path);
+                    }
+                }
+            }
         }
 
         #[test]
@@ -3532,16 +3853,24 @@ mod cargo_cache {
             let root = TempDir::new("td-build-folder").unwrap();
             let target = root.join("target");
             build_folder(&target);
-            let deep = target.join("td-native-fixture/id/debug/.fingerprint");
-            fs::create_dir_all(&deep).unwrap();
+            let unit = "debug/build/b/0123456789abcdef/fingerprint";
+            let deep = [
+                target.join(unit),
+                target.join("td-native-fixture/id/debug/.fingerprint"),
+                target.join("td-native-fixture/id").join(unit),
+            ];
+            for dir in &deep {
+                fs::create_dir_all(dir).unwrap();
+            }
             let out = target.join("debug/build/a/out");
             fs::set_permissions(&out, fs::Permissions::from_mode(0o500)).unwrap();
-            let stopped = remove(&target);
+            let stopped = remove(&allocation::Alloc::UNLIMITED, &target);
             fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
             assert!(stopped.is_err());
-            assert!(!target.join("debug/.fingerprint").exists() && !deep.exists());
+            assert!(!target.join("debug/.fingerprint").exists());
+            assert!(!deep.iter().any(|dir| dir.exists()));
             assert!(tagged(&allocation::Alloc::UNLIMITED, &target).unwrap());
-            remove(&target).unwrap();
+            remove(&allocation::Alloc::UNLIMITED, &target).unwrap();
             assert!(!target.exists());
         }
 

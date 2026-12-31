@@ -278,6 +278,8 @@ struct Library<'a> {
     link: bool,
     /// Whether Cargo waits to be told of each file written.
     announce: bool,
+    /// Whether it waits for the list of unused dependencies.
+    unused: bool,
     key: String,
 }
 
@@ -360,6 +362,7 @@ const JOINED: &[&str] = &[
     "--edition=",
     "--error-format=",
     "--forbid=",
+    "--force-warn=",
     "--warn=",
 ];
 
@@ -517,6 +520,11 @@ impl<'a> Library<'a> {
             suffix,
             link,
             announce: json.is_some_and(|kinds| kinds.split(',').any(|kind| kind == "artifacts")),
+            unused: json.is_some_and(|kinds| {
+                kinds
+                    .split(',')
+                    .any(|kind| kind.starts_with("unused-externs"))
+            }) && args.iter().any(|arg| arg == UNUSED),
             key,
         })
     }
@@ -593,6 +601,9 @@ impl<'a> Library<'a> {
             fs::copy(&stored, path).ok()?;
             (file_digest(path)? == sums.next()?).then_some(())?;
         }
+        if self.unused {
+            eprintln!("{NO_UNUSED}");
+        }
         for (_, emit, path) in outputs.iter().flatten() {
             self.announce(emit, path);
         }
@@ -659,6 +670,9 @@ impl<'a> Library<'a> {
                                 }
                             }
                         }
+                    }
+                    Ok(_) if line.strip_suffix(b"\n") == Some(NO_UNUSED.as_bytes()) => {
+                        let _ = std::io::stderr().write_all(&line);
                     }
                     Ok(_) => {
                         quiet = false;
@@ -860,6 +874,12 @@ type Outputs = [Option<(&'static str, &'static str, PathBuf)>; 3];
 
 const ARTIFACT: &str = "{\"$message_type\":\"artifact\",";
 
+/// Cargo from 1.101 on asks for this lint, and then the compiler names the
+/// dependencies a library has no use for, also where it has none to name.
+const UNUSED: &str = "--force-warn=unused_crate_dependencies";
+const NO_UNUSED: &str = "{\"$message_type\":\"unused_extern\",\"lint_level\":\"force-warn\",\
+                         \"unused_extern_names\":[]}";
+
 /// The compiler's own files, which Cargo is given its names for.
 struct Written(Outputs);
 
@@ -992,6 +1012,7 @@ while [ $# -gt 0 ]; do
             extra-filename=*) name=dep${2#extra-filename=} ;;
         esac; shift ;;
         --remap-path-prefix=*) meta="$meta ${1##*=}" ;;
+        --force-warn=unused_crate_dependencies) unused=1 ;;
         *.rs) src=$1 ;;
     esac
     shift
@@ -999,6 +1020,8 @@ done
 read -r text < "$src"
 [ "$text" = broken ] && exit 3
 [ "$text" = warned ] && echo '{"$message_type":"diagnostic"}' >&2
+[ "$text" = unused ] && names='"leaf"'
+[ "$unused" ] && printf '{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":[%s]}\n' "$names" >&2
 printf '%s %s %s' "$text" "$meta" "$name" > "$out/lib$name.rmeta"
 printf 'code %s' "$text" > "$out/lib$name.rlib"
 {
@@ -1090,6 +1113,90 @@ exit 0
         fn output(&self, root: &str, name: &str) -> String {
             fs::read_to_string(self.dir.join(root).join("out").join(name)).unwrap()
         }
+    }
+
+    /// Whatever the toolchain here has its Cargo say of a library must be
+    /// known, or each preflight compiles every library again.
+    #[test]
+    fn a_library_as_this_machines_cargo_compiles_it_is_kept() {
+        let f = Fixture::new("rustc-cache-real", "text");
+        let root = f.dir.join("one");
+        for (name, uses, rest) in [
+            (
+                "dep",
+                "leaf::f()",
+                "[dependencies]\nleaf = { path = \"../leaf\" }\n",
+            ),
+            (
+                "leaf",
+                "base::f()",
+                "[dependencies]\nbase = { path = \"../base\" }\n",
+            ),
+            ("base", "", "[lints.clippy]\npanic = \"deny\"\n"),
+        ] {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            let source = format!("pub fn f() {{ {uses} }}\n");
+            fs::write(root.join(name).join("src/lib.rs"), source).unwrap();
+            let package = "version = \"0.0.0\"\nedition = \"2021\"\n";
+            fs::write(
+                root.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\n{package}{rest}"),
+            )
+            .unwrap();
+        }
+        // One this process wrote could be busy when Cargo runs it: a sibling
+        // test's child holds the descriptor until it runs its own program.
+        let wrapper = f.dir.join("wrapper");
+        let log = f.dir.join("log");
+        let script = "#!/bin/sh\nfor arg; do printf '%s\\0' \"$arg\" >> \"$TD_LOG\"; done\n\
+                      printf '\\n\\0' >> \"$TD_LOG\"\nexec \"$@\"\n";
+        let written = Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(&wrapper)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(written.success());
+        let mut cargo = Command::new("cargo");
+        detach(&mut cargo);
+        let output = cargo
+            .args(["build", "--offline", "--jobs", "1"])
+            .current_dir(root.join("dep"))
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("TD_LOG", &log)
+            .env("CARGO_TARGET_DIR", f.dir.join("target"))
+            // The preflights compile without it as well.
+            .env("CARGO_INCREMENTAL", "0")
+            .env_remove("CARGO_BUILD_TARGET")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        let log = fs::read_to_string(log).unwrap();
+        let package = root.join("dep");
+        // The compiler itself, where a proxy stands in for it.
+        let sysroot = Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()
+            .unwrap();
+        let sysroot = String::from_utf8(sysroot.stdout).unwrap();
+        let rustc = format!("{}/bin/rustc", sysroot.trim_end());
+        let cache = f.dir.join("cache");
+        let mut libraries = 0;
+        for run in log.split("\n\0") {
+            let args: Vec<_> = run.split_terminator('\0').map(String::from).collect();
+            if args.iter().any(|arg| arg.starts_with("--emit=")) {
+                let args = args.get(1..).unwrap();
+                let library = Library::read(&rustc, args, &root, &package);
+                let library = library.unwrap_or_else(|| panic!("{args:?}"));
+                assert!(library.answer(&cache).is_some());
+                libraries += 1;
+                assert_eq!(fs::read_dir(&cache).unwrap().count(), libraries, "{args:?}");
+            }
+        }
+        assert_eq!(libraries, 3, "{log:?}");
     }
 
     #[test]
@@ -1248,6 +1355,16 @@ exit 0
             let f = Fixture::new("rustc-cache-clean", text);
             for root in ["one", "two"] {
                 assert!(f.compile(root, &f.args(root, "aaaaaaaaaaaaaaaa")).is_some());
+            }
+            assert_eq!(f.runs(), if kept { 1 } else { 2 }, "{text}");
+        }
+        // A list of unused dependencies is a warning unless it is empty.
+        for (text, kept) in [("text", true), ("unused", false)] {
+            let f = Fixture::new("rustc-cache-unused", text);
+            for root in ["one", "two"] {
+                let mut args = f.args(root, "aaaaaaaaaaaaaaaa");
+                args.push(UNUSED.into());
+                assert!(f.compile(root, &args).is_some());
             }
             assert_eq!(f.runs(), if kept { 1 } else { 2 }, "{text}");
         }

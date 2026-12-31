@@ -519,24 +519,32 @@ only `.cargo-build-lock` in the build directory. The sweep requires
 that lock and skips the fixture if its disposable `out` target exists.
 The same age and artifact checks apply.
 
+Cargo before 1.101 puts the output of every unit in one folder, `deps`,
+and what it remembers of each in `.fingerprint/PACKAGE-HASH`. Newer ones
+have a folder for each unit, `build/PACKAGE/HASH`, with `out` and
+`fingerprint` in it. The sweep knows both, and both in one target: it
+judges `deps` and the units' folders each by itself.
+
 - In `incremental` it takes the completed rustc session lock without
   waiting and leaves sessions with unfamiliar entries in place.
 - Before pruning artifacts it removes idle library and test fingerprints
-  in `.fingerprint` whose executable, rlib and rmeta are already absent.
-  Each must have matching dep-info in `deps` and exactly the four expected
-  regular files with no other hard links. This leaves newly orphaned
-  fingerprints for a later sweep and keeps dry runs consistent. Removing
-  these small files can release filesystem metadata even when the data
-  space they occupy is small.
-- When the whole `deps` directory is idle it removes hashed executables,
-  rlibs and metadata with matching compiler dep-info and file headers.
-  Symlinks and files with multiple hard links are excluded. The sweep
-  also keeps `td_crypto` test executables because a direct mail test
-  can still launch its TLS peer after the Cargo build locks drop.
+  whose executable, rlib and rmeta are already absent. Each must have
+  matching dep-info beside where those were and exactly the four expected
+  regular files with no other hard links, or a fifth with what the
+  compiler said. This leaves newly orphaned fingerprints for a later sweep
+  and keeps dry runs consistent. Removing these small files can release
+  filesystem metadata even when the data space they occupy is small.
+- When the whole `deps` directory is idle, or the `out` of every unit, it
+  removes hashed executables, rlibs and metadata there with matching
+  compiler dep-info and file headers, in a unit's folder only those with
+  its own hash. Symlinks, files with multiple hard links and what a build
+  script wrote are excluded. The sweep also keeps `td_crypto` test
+  executables because a direct mail test can still launch its TLS peer
+  after the Cargo build locks drop.
 
-Named debug binaries outside `deps`, release outputs, source files,
-Git history and review logs stay in place. The next build of an affected
-crate may need to recompile it.
+Named debug binaries, also where Cargo keeps their other name, release
+outputs, source files, Git history and review logs stay in place. The next
+build of an affected crate may need to recompile it.
 
 Use this in trusted development checkouts. The locks coordinate with
 builds. They cannot protect against a writer replacing a directory during

@@ -206,20 +206,27 @@ fn bindings<'a>(
     Ok(binds)
 }
 
+/// Cargo's folder of all that it built with the test `program`. Tests are in
+/// `deps` there, and since Cargo 1.101 in `build/PACKAGE/HASH/out`.
+fn profile(program: &Path) -> Option<&Path> {
+    let outputs = program.parent()?;
+    if outputs.ends_with("deps") {
+        return outputs.parent();
+    }
+    let build = outputs.ancestors().nth(3)?;
+    (outputs.ends_with("out") && build.ends_with("build")).then(|| build.parent())?
+}
+
 // A private /tmp can hide a separate Cargo target. Keep mail's own CLI, its
 // store server, the mail client and the TLS peer from the same build.
 fn mail_helpers(program: &Path, peer: PathBuf) -> io::Result<[PathBuf; 4]> {
-    let deps = program
-        .parent()
-        .filter(|path| path.ends_with("deps"))
-        .ok_or_else(|| io::Error::other("missing test directory"))?;
-    let profile = deps
-        .parent()
-        .and_then(Path::to_str)
-        .ok_or_else(|| io::Error::other("missing or non-UTF-8 test profile"))?;
-    if peer.parent() != Some(deps) {
+    let folder = profile(program).ok_or_else(|| io::Error::other("missing test directory"))?;
+    if profile(&peer) != Some(folder) {
         return Err(io::Error::other("unexpected mail fixture directory"));
     }
+    let profile = folder
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF-8 test profile"))?;
     let built = |name: &str| {
         td_engine::allocation::format_in(
             &td_engine::allocation::Alloc::UNLIMITED,
@@ -472,12 +479,25 @@ mod tests {
 
     #[test]
     fn mail_keeps_only_its_own_executables_in_a_separate_target() {
-        let target = crate::test_temp::TempDir::new_in(Path::new("/tmp"), "mail-helpers").unwrap();
-        let profile = target.path();
-        let deps = profile.join("deps");
-        fs::create_dir(&deps).unwrap();
-        let program = deps.join("test");
-        let peer = deps.join("crypto");
+        // As Cargo laid them out before 1.101, and since.
+        for (program, peer) in [
+            ("deps/test", "deps/crypto"),
+            (
+                "build/td-mta/0123456789abcdef/out/test",
+                "build/td-crypto/fedcba9876543210/out/crypto",
+            ),
+        ] {
+            let target =
+                crate::test_temp::TempDir::new_in(Path::new("/tmp"), "mail-helpers").unwrap();
+            mail_keeps_only_its_own_executables(target.path(), program, peer);
+        }
+    }
+
+    fn mail_keeps_only_its_own_executables(profile: &Path, program: &str, peer: &str) {
+        let (program, peer) = (profile.join(program), profile.join(peer));
+        for test in [&program, &peer] {
+            fs::create_dir_all(test.parent().unwrap()).unwrap();
+        }
         let cli = profile.join("td-mta");
         let make = |path: &Path| {
             fs::write(path, b"").unwrap();
