@@ -17,6 +17,8 @@ struct Device {
     bytes: u64,
     read_only: bool,
     partition: Option<u64>,
+    /// A partition's first byte on its disk.
+    start: Option<u64>,
     parent: Option<String>,
     disk: Option<Disk>,
     holders: Vec<String>,
@@ -97,6 +99,14 @@ fn decimal(value: &str, path: &Path) -> io::Result<u64> {
 
 fn number(path: &Path) -> io::Result<u64> {
     decimal(&required(path)?, path)
+}
+
+/// Bytes from an attribute in 512-byte units, which Linux exports on 4Kn
+/// disks too.
+fn sectors(path: &Path) -> io::Result<u64> {
+    number(path)?
+        .checked_mul(512)
+        .ok_or_else(|| invalid(format!("{}: capacity overflow", path.display())))
 }
 
 fn flag(path: &Path) -> io::Result<bool> {
@@ -199,16 +209,16 @@ fn collect(root: &Path) -> io::Result<Vec<Device>> {
         } else {
             None
         };
-        let size_path = sysfs.join("size");
-        // Linux exports size in 512-byte units, including on 4Kn disks.
-        let bytes = number(&size_path)?
-            .checked_mul(512)
-            .ok_or_else(|| invalid(format!("{}: capacity overflow", size_path.display())))?;
+        let bytes = sectors(&sysfs.join("size"))?;
         devices.push(Device {
             name,
             number: device_number(&sysfs.join("dev"))?,
             bytes,
             read_only: flag(&sysfs.join("ro"))?,
+            start: match partition {
+                Some(_) => Some(sectors(&partition_path.with_file_name("start"))?),
+                None => None,
+            },
             partition,
             parent: None,
             disk,
@@ -455,12 +465,18 @@ fn recheck_inventory(
 }
 
 fn probe(device: &Device) -> io::Result<bool> {
+    Ok(open(device)?.is_some())
+}
+
+/// The disk under a read-only claim that ends with the file, or nothing
+/// while another holds it.
+fn open(device: &Device) -> io::Result<Option<File>> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let path = Path::new("/dev").join(&device.name);
     let mut file = match paths::open_destination_claim(&path, false) {
         Ok(file) => file,
         // The path wrapper retains ErrorKind but deliberately drops raw errno.
-        Err(error) if error.kind() == io::ErrorKind::ResourceBusy => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::ResourceBusy => return Ok(None),
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
@@ -477,15 +493,14 @@ fn probe(device: &Device) -> io::Result<bool> {
             path.display()
         )));
     }
-    // The complete sysfs observations bracket this temporary claim. It is
-    // released here and cannot authorize later use of the name or device number.
-    Ok(true)
+    // It cannot authorize later use of the name or device number.
+    Ok(Some(file))
 }
 
 fn select<R>(
     mut observation: impl FnMut() -> io::Result<Vec<Device>>,
     mut available: impl FnMut(&Device) -> io::Result<bool>,
-    finish: impl FnOnce(&[&Device]) -> io::Result<R>,
+    finish: impl FnOnce(&[&Device], &[Device]) -> io::Result<R>,
 ) -> io::Result<R> {
     let devices = observation()?;
     let mut candidates = Vec::new();
@@ -499,7 +514,7 @@ fn select<R>(
             "block inventory changed during candidate discovery; retry discovery".into(),
         ));
     }
-    finish(&candidates)
+    finish(&candidates, &devices)
 }
 
 fn discover(
@@ -507,7 +522,7 @@ fn discover(
     available: impl FnMut(&Device) -> io::Result<bool>,
     output: &mut impl Write,
 ) -> io::Result<()> {
-    select(observation, available, |candidates| {
+    select(observation, available, |candidates, _| {
         write_devices(candidates, "candidate-only", output)
     })
 }
@@ -515,23 +530,73 @@ fn discover(
 fn record(
     observation: impl FnMut() -> io::Result<Vec<Device>>,
     available: impl FnMut(&Device) -> io::Result<bool>,
+    contents: impl FnMut(&Device, &[Device]) -> installation_plan::Contents,
     output: &mut impl Write,
 ) -> io::Result<()> {
-    let record = observe_candidates(observation, available)?;
+    let record = observe_candidates(observation, available, contents)?;
     output.write_all(&record.encode())
 }
 
 fn observe_candidates(
     observation: impl FnMut() -> io::Result<Vec<Device>>,
     available: impl FnMut(&Device) -> io::Result<bool>,
+    mut contents: impl FnMut(&Device, &[Device]) -> installation_plan::Contents,
 ) -> io::Result<installation_plan::Candidates> {
-    select(observation, available, |candidates| {
+    select(observation, available, |candidates, devices| {
         let disks = candidates
             .iter()
-            .map(|device| destination_value(device))
+            .map(|device| {
+                Ok(installation_plan::Candidate {
+                    disk: destination_value(device)?,
+                    contents: contents(device, devices),
+                })
+            })
             .collect::<io::Result<Vec<_>>>()?;
         installation_plan::Candidates::new(disks).map_err(invalid)
     })
+}
+
+/// What a listed disk holds. A disk that cannot be read stays listed and is
+/// said to be unread, never empty; the cause goes to standard error.
+fn contents(device: &Device, devices: &[Device]) -> installation_plan::Contents {
+    use std::os::unix::fs::FileExt;
+    let read = || {
+        let file = open(device)?.ok_or(io::ErrorKind::ResourceBusy)?;
+        named(device, devices, |at, buffer| file.read_exact_at(buffer, at))
+    };
+    read().unwrap_or_else(|error| {
+        crate::tell(format_args!("td-install: {} unread: {error}", device.name));
+        installation_plan::Contents::Unread
+    })
+}
+
+fn named(
+    device: &Device,
+    devices: &[Device],
+    read: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<installation_plan::Contents> {
+    use installation_plan::Contents;
+    use td_disks_model::contents::{disk, Found, Words, HEAD};
+    let partitions = || {
+        devices
+            .iter()
+            .filter(|part| part.parent.as_ref() == Some(&device.name))
+            .filter_map(|part| Some((part.start?, part.bytes)))
+    };
+    let mut words = Words::default();
+    let found = disk(
+        device.bytes,
+        (partitions().count(), partitions()),
+        crate::protocol::VOLUME_LABEL,
+        read,
+        &mut [0; HEAD],
+        &mut words,
+    )?;
+    match found {
+        Found::Empty => Ok(Contents::Empty),
+        Found::Unknown => Ok(Contents::Unknown),
+        Found::Named => Contents::named(words.as_str()).map_err(invalid),
+    }
 }
 
 pub fn destinations(output: &mut impl Write) -> io::Result<()> {
@@ -541,7 +606,12 @@ pub fn destinations(output: &mut impl Write) -> io::Result<()> {
 /// Write one bounded advisory record after the same two-scan discovery and
 /// temporary read-only claims as `destinations`.
 pub fn candidate_record(output: &mut impl Write) -> io::Result<()> {
-    record(|| collect(Path::new("/sys/class/block")), probe, output)
+    record(
+        || collect(Path::new("/sys/class/block")),
+        probe,
+        contents,
+        output,
+    )
 }
 
 /// The whole disk a filesystem on device `number` ("major:minor") is stored
@@ -576,7 +646,7 @@ pub fn backing_disk(dev: u64) -> io::Result<String> {
 
 /// The same discovery as `candidate_record`, as a value.
 pub fn candidates() -> io::Result<installation_plan::Candidates> {
-    observe_candidates(|| collect(Path::new("/sys/class/block")), probe)
+    observe_candidates(|| collect(Path::new("/sys/class/block")), probe, contents)
 }
 
 pub fn run(root: &Path, output: &mut impl Write) -> io::Result<()> {
@@ -641,7 +711,7 @@ fn write_devices(devices: &[&Device], scope: &str, output: &mut impl Write) -> i
 mod tests {
     use super::*;
     use crate::installation_plan::{
-        Candidates, Destination, DestinationObservation, Plan, Settings,
+        Candidates, Contents, Destination, DestinationObservation, Plan, Settings,
     };
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -685,6 +755,7 @@ mod tests {
             for (key, value) in [
                 ("dev", dev),
                 ("partition", "1"),
+                ("start", "2048"),
                 ("size", "2048"),
                 ("ro", "0"),
             ] {
@@ -693,6 +764,11 @@ mod tests {
             symlink(&path, self.class.join(name)).unwrap();
             path
         }
+    }
+
+    /// Stands for the reading, which opens `/dev`: no test does.
+    fn unread(_: &Device, _: &[Device]) -> Contents {
+        Contents::Unread
     }
 
     impl Drop for Fixture {
@@ -906,6 +982,42 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_disk_is_named_by_what_the_kernels_partitions_hold() {
+        let fixture = Fixture::new();
+        let disk = fixture.disk("vda", "252:0", 512);
+        fixture.partition(&disk, "vda1", "252:1");
+        let other = fixture.disk("vdb", "252:16", 512);
+        fs::write(other.join("diskseq"), "8\n").unwrap();
+        let devices = collect(&fixture.class).unwrap();
+        let find = |name| devices.iter().find(|d| d.name == name).unwrap();
+        let ntfs = |at: u64, buffer: &mut [u8]| {
+            buffer.fill(0);
+            if at == 1 << 20 {
+                buffer.get_mut(3..11).unwrap().copy_from_slice(b"NTFS    ");
+            }
+            Ok(())
+        };
+        assert_eq!(
+            named(find("vda"), &devices, ntfs).unwrap(),
+            Contents::named("1 partition: Windows (NTFS)").unwrap()
+        );
+        let blank = |_: u64, buffer: &mut [u8]| {
+            buffer.fill(0);
+            Ok(())
+        };
+        let unpartitioned = |read: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<()>| {
+            named(find("vdb"), &devices, read).ok()
+        };
+        assert_eq!(unpartitioned(&mut { blank }), Some(Contents::Empty));
+        let mut full = |_: u64, buffer: &mut [u8]| {
+            buffer.fill(1);
+            Ok(())
+        };
+        assert_eq!(unpartitioned(&mut full), Some(Contents::Unknown));
+        let mut broken = |_: u64, _: &mut [u8]| Err(io::ErrorKind::UnexpectedEof.into());
+        assert_eq!(unpartitioned(&mut broken), None);
+    }
+    #[test]
     fn candidate_record_uses_the_same_advisory_filter_and_publishes_one_binary_reply() {
         let fixture = Fixture::new();
         let disk = fixture.disk("vda", "252:0", 512);
@@ -922,12 +1034,15 @@ mod tests {
         record(
             || collect(&fixture.class),
             |device| Ok(device.name != "sda"),
+            unread,
             &mut output,
         )
         .unwrap();
         let decoded = Candidates::decode(&output).unwrap();
         assert_eq!(decoded.as_slice().len(), 1);
-        let observed = decoded.as_slice().first().unwrap();
+        let listed = decoded.as_slice().first().unwrap();
+        assert_eq!(listed.contents, Contents::Unread);
+        let observed = &listed.disk;
         assert_eq!(observed.name(), "vda");
         assert_eq!(observed.number(), (252, 0));
         assert_eq!(observed.sequence(), 7);
@@ -951,8 +1066,14 @@ mod tests {
         assert!(!json.contains("\"name\":\"sdb\""));
 
         let mut empty = Vec::new();
-        record(|| collect(&fixture.class), |_| Ok(false), &mut empty).unwrap();
-        assert_eq!(empty, b"TDCAND01\0");
+        record(
+            || collect(&fixture.class),
+            |_| Ok(false),
+            unread,
+            &mut empty,
+        )
+        .unwrap();
+        assert_eq!(empty, b"TDCAND02\0");
     }
 
     #[test]
@@ -966,6 +1087,7 @@ mod tests {
                 fs::write(disk.join("diskseq"), "8\n").unwrap();
                 Ok(true)
             },
+            unread,
             &mut output,
         )
         .unwrap_err();
@@ -977,7 +1099,13 @@ mod tests {
         let other = fixture.disk("sda", "8:0", 512);
         fs::write(disk.join("diskseq"), "8\n").unwrap();
         fs::write(other.join("diskseq"), "8\n").unwrap();
-        let error = record(|| collect(&fixture.class), |_| Ok(true), &mut output).unwrap_err();
+        let error = record(
+            || collect(&fixture.class),
+            |_| Ok(true),
+            unread,
+            &mut output,
+        )
+        .unwrap_err();
         assert!(error
             .to_string()
             .contains("duplicate installation candidate"));

@@ -416,14 +416,23 @@ fn candidates(marker: &str) -> Result<(), String> {
 }
 
 fn check_candidate_record(device: &str) -> Result<(), String> {
-    let mut expected = b"TDCAND01\x01".to_vec();
-    expected.extend_from_slice(&observed_destination(device)?);
+    let destination = observed_destination(device)?;
+    let (fixed, names) = destination
+        .split_at_checked(4 + 4 + 8 + 8 + 4 + 1)
+        .ok_or("observed destination is truncated")?;
     let observed = command_bytes(
         &["candidate-record"],
-        expected.len(),
+        installation_plan::MAX_CANDIDATE_BYTES,
         "binary destination candidates",
     )?;
-    if observed != expected {
+    let candidates = installation_plan::Candidates::decode(&observed)?;
+    // What the disk holds is td-install's to name: its byte stands between
+    // the fixed fields and the names, and its words follow them.
+    let expected = [b"TDCAND02\x01", fixed].concat();
+    let rest = observed
+        .strip_prefix(&*expected)
+        .and_then(|rest| rest.get(1..));
+    if candidates.as_slice().len() != 1 || !rest.is_some_and(|rest| rest.starts_with(names)) {
         return Err(
             "binary candidate record differs from the independent target observation".into(),
         );
@@ -1200,15 +1209,16 @@ fn review_installation(
     if candidates
         .as_slice()
         .iter()
-        .any(|disk| disk.name() == media)
+        .any(|listed| listed.disk.name() == media)
     {
         return Err(format!("the source disk {media} is a destination"));
     }
     let destination = candidates
         .as_slice()
         .iter()
-        .find(|disk| disk.name() == name)
+        .find(|listed| listed.disk.name() == name)
         .ok_or_else(|| format!("{name} is not a destination"))?
+        .disk
         .clone();
     let settings = installation_plan::Settings::new(USERNAME, HOSTNAME, "us", TIMEZONE_ID)?;
     let plan = match exchange(

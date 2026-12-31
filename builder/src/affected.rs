@@ -452,6 +452,8 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ),
     ("td-json/src", "recipes/src/recipes/td-install.rs"),
     ("td-json/src", "recipes/src/recipes/td-boot.rs"),
+    ("td-btrfs-format/src", "recipes/src/recipes/td-install.rs"),
+    ("td-disks-model/src", "recipes/src/recipes/td-install.rs"),
     ("td-luks/src", "recipes/src/recipes/td-install.rs"),
     ("td-luks/src", "recipes/src/recipes/td-boot.rs"),
     ("td-protector/src", "recipes/src/recipes/td-install.rs"),

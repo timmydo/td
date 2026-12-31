@@ -152,6 +152,70 @@ const TPM_AND_FIDO: &[(&str, &str)] = &[
         include_str!("../../../td-fido/src/fido_virtual_tests.rs"),
     ),
 ];
+/// What names a listed disk's contents: td-disks-model and its
+/// td-btrfs-format, each crate's whole `src`.
+const DISK_CONTENTS: &[(&str, &str)] = &[
+    (
+        "{src}/td-btrfs-format/src/crc32c.rs",
+        include_str!("../../../td-btrfs-format/src/crc32c.rs"),
+    ),
+    (
+        "{src}/td-btrfs-format/src/format.rs",
+        include_str!("../../../td-btrfs-format/src/format.rs"),
+    ),
+    (
+        "{src}/td-btrfs-format/src/fstree.rs",
+        include_str!("../../../td-btrfs-format/src/fstree.rs"),
+    ),
+    (
+        "{src}/td-btrfs-format/src/identity.rs",
+        include_str!("../../../td-btrfs-format/src/identity.rs"),
+    ),
+    (
+        "{src}/td-btrfs-format/src/layout.rs",
+        include_str!("../../../td-btrfs-format/src/layout.rs"),
+    ),
+    (
+        "{src}/td-btrfs-format/src/lib.rs",
+        include_str!("../../../td-btrfs-format/src/lib.rs"),
+    ),
+    (
+        "{src}/td-btrfs-format/src/ranges.rs",
+        include_str!("../../../td-btrfs-format/src/ranges.rs"),
+    ),
+    (
+        "{src}/td-btrfs-format/src/superblock.rs",
+        include_str!("../../../td-btrfs-format/src/superblock.rs"),
+    ),
+    (
+        "{src}/td-btrfs-format/src/tree.rs",
+        include_str!("../../../td-btrfs-format/src/tree.rs"),
+    ),
+    (
+        "{src}/td-disks-model/src/contents.rs",
+        include_str!("../../../td-disks-model/src/contents.rs"),
+    ),
+    (
+        "{src}/td-disks-model/src/disk_name.rs",
+        include_str!("../../../td-disks-model/src/disk_name.rs"),
+    ),
+    (
+        "{src}/td-disks-model/src/lib.rs",
+        include_str!("../../../td-disks-model/src/lib.rs"),
+    ),
+    (
+        "{src}/td-disks-model/src/media.rs",
+        include_str!("../../../td-disks-model/src/media.rs"),
+    ),
+    (
+        "{src}/td-disks-model/src/probe.rs",
+        include_str!("../../../td-disks-model/src/probe.rs"),
+    ),
+    (
+        "{src}/td-disks-model/src/table.rs",
+        include_str!("../../../td-disks-model/src/table.rs"),
+    ),
+];
 const JSON_ARENA_EMIT_RS: &str = include_str!("../../../td-json/src/arena_emit.rs");
 const JSON_ARENA_RS: &str = include_str!("../../../td-json/src/arena.rs");
 const JSON_RS: &str = include_str!("../../../td-json/src/lib.rs");
@@ -261,6 +325,12 @@ pub fn recipe() -> Recipe {
         },
         Step::MkDir {
             path: "{src}/td-fido/src".into(),
+        },
+        Step::MkDir {
+            path: "{src}/td-btrfs-format/src".into(),
+        },
+        Step::MkDir {
+            path: "{src}/td-disks-model/src".into(),
         },
         Step::MkDir {
             path: "{src}/td-fat-format/src".into(),
@@ -585,7 +655,7 @@ pub fn recipe() -> Recipe {
             exec: false,
         },
     ];
-    for (path, content) in TPM_AND_FIDO {
+    for (path, content) in TPM_AND_FIDO.iter().chain(DISK_CONTENTS) {
         steps.push(Step::WriteFile {
             path: (*path).into(),
             content: (*content).into(),
@@ -608,6 +678,21 @@ pub fn recipe() -> Recipe {
             &["--extern", "td_fido={root}/libtd_fido.rlib"],
         ),
         ("td_std", "{src}/td-std/src/lib.rs", &[]),
+        (
+            "td_btrfs_format",
+            "{src}/td-btrfs-format/src/lib.rs",
+            &["--extern", "td_std={root}/libtd_std.rlib"],
+        ),
+        (
+            "td_disks_model",
+            "{src}/td-disks-model/src/lib.rs",
+            &[
+                "--extern",
+                "td_btrfs_format={root}/libtd_btrfs_format.rlib",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
+            ],
+        ),
         (
             "td_encoding",
             "{src}/td-encoding/src/encoding.rs",
@@ -705,6 +790,8 @@ pub fn recipe() -> Recipe {
                 "--extern",
                 "td_fat={root}/libtd_fat.rlib",
                 "--extern",
+                "td_disks_model={root}/libtd_disks_model.rlib",
+                "--extern",
                 "td_encoding={root}/libtd_encoding.rlib",
                 "--extern",
                 "td_fido={root}/libtd_fido.rlib",
@@ -755,6 +842,8 @@ mod tests {
                 "td-protector",
                 "td-fat",
                 "td-fat-format",
+                "td-disks-model",
+                "td-btrfs-format",
             ],
         );
     }

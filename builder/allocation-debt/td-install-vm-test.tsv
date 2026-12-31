@@ -15,4 +15,4 @@ td-install-vm-test/src/encrypted_boot.rs	unchecked-growth-or-clone	3
 td-install-vm-test/src/main.rs	allocating-constructor	3
 td-install-vm-test/src/main.rs	allocating-conversion	58
 td-install-vm-test/src/main.rs	allocation-macro	156
-td-install-vm-test/src/main.rs	unchecked-growth-or-clone	29
+td-install-vm-test/src/main.rs	unchecked-growth-or-clone	28

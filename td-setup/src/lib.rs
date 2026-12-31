@@ -27,7 +27,9 @@ pub mod server_console;
 pub mod service;
 pub mod window;
 
-use td_install::installation_plan::{Basis, Destination, DestinationObservation, Plan, Settings};
+use td_install::installation_plan::{
+    Basis, Candidate, Contents, Destination, DestinationObservation, Plan, Settings,
+};
 use td_ui::raster::{Composition, Primitive, Raster, Scale, Surface};
 use welcome::Welcome;
 
@@ -101,7 +103,11 @@ fn render_check_surface(font: &td_ui::font::Font, surface: Surface) -> Result<()
         serial: Some(&"S".repeat(256)),
         wwid: Some(&"W".repeat(256)),
     })?;
-    let disks = [disk.clone()];
+    let disks = [Candidate {
+        disk: disk.clone(),
+        contents: Contents::named("Btrfs, part of a RAID of 2 disks, label \"photos\"")?,
+    }];
+    let [listed] = &disks;
     paint(
         &destination::DestinationPage::unavailable(surface)
             .ok_or("unavailable destination page did not fit")?,
@@ -167,12 +173,13 @@ fn render_check_surface(font: &td_ui::font::Font, surface: Surface) -> Result<()
         plan.settings().clone(),
     )?;
     for plan in [&plan, &bound] {
-        let review = review::ReviewPage::new(surface, plan, 0).ok_or("review page did not fit")?;
+        let review = review::ReviewPage::new(surface, plan, &listed.contents, 0)
+            .ok_or("review page did not fit")?;
         paint(&review)?;
         let (_, review_pages) = review.position();
         for index in 1..review_pages {
             paint(
-                &review::ReviewPage::new(surface, plan, index)
+                &review::ReviewPage::new(surface, plan, &listed.contents, index)
                     .ok_or("review detail page did not fit")?,
             )?;
         }

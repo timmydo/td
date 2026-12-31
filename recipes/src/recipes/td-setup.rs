@@ -37,6 +37,9 @@ pub fn recipe() -> Recipe {
             "td-std",
             "td-fat",
             "td-fat-format",
+            "td-disks",
+            "td-disks-model",
+            "td-btrfs-format",
             "engine",
             "td-test-compositor",
         ])

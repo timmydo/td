@@ -6,8 +6,8 @@
 )]
 
 use td_install::installation_plan::{
-    Basis, Candidates, Destination, DestinationObservation, Plan, Settings, Zones, MAX_CANDIDATES,
-    MAX_CANDIDATE_BYTES, MAX_ZONES,
+    Basis, Candidate, Candidates, Contents, Destination, DestinationObservation, Plan, Settings,
+    Zones, MAX_CANDIDATES, MAX_CANDIDATE_BYTES, MAX_ZONES,
 };
 use td_install::installation_protocol::{
     check_greeting, frame, payload_len, scrub, Abandon, Ending, Failure, Phase, RecoveryDigits,
@@ -36,6 +36,12 @@ fn destination() -> Destination {
         wwid: None,
     })
     .unwrap()
+}
+fn listed(disk: Destination) -> Candidate {
+    Candidate {
+        disk,
+        contents: Contents::Empty,
+    }
 }
 fn settings() -> Settings {
     Settings::new("alice", "td-laptop", "us", "Etc/UTC").unwrap()
@@ -122,7 +128,7 @@ fn states() -> Vec<State> {
 
 fn replies() -> Vec<Reply> {
     let mut replies = vec![
-        Reply::Destinations(Candidates::new(vec![destination()]).unwrap()),
+        Reply::Destinations(Candidates::new(vec![listed(destination())]).unwrap()),
         Reply::Reviewed(Box::new(plan())),
     ];
     replies.extend(states().into_iter().map(Reply::Status));
@@ -134,7 +140,7 @@ fn replies() -> Vec<Reply> {
 
 #[test]
 fn wire_bytes_are_independently_specified() {
-    assert_eq!(GREETING, b"TDINS10\n");
+    assert_eq!(GREETING, b"TDINS11\n");
     let mut propose = vec![0x02];
     propose.extend(DESTINATION);
     propose.extend(SETTINGS);
@@ -171,8 +177,9 @@ fn wire_bytes_are_independently_specified() {
         assert_eq!(Request::decode(bytes).unwrap().encode(), request.encode());
     }
 
-    let mut destinations = b"\x81TDCAND01\x01".to_vec();
-    destinations.extend(DESTINATION);
+    // The contents byte, empty, stands before the names.
+    let (fixed, names) = DESTINATION.split_at(29);
+    let destinations = [b"\x81TDCAND02\x01", fixed, b"\0", names].concat();
     let mut reviewed = vec![0x82];
     reviewed.extend(plan_bytes());
     let status = |code: u8, detail: Option<u8>| {
@@ -183,7 +190,7 @@ fn wire_bytes_are_independently_specified() {
     };
     for (reply, bytes) in [
         (
-            Reply::Destinations(Candidates::new(vec![destination()]).unwrap()),
+            Reply::Destinations(Candidates::new(vec![listed(destination())]).unwrap()),
             destinations,
         ),
         (Reply::Reviewed(Box::new(plan())), reviewed),
@@ -314,7 +321,7 @@ fn every_message_round_trips_and_codes_are_dense() {
 fn maximal_messages_fit_their_direction_bounds() {
     let label = "X".repeat(256);
     let maximal = |index: usize| {
-        Destination::new(DestinationObservation {
+        let disk = Destination::new(DestinationObservation {
             name: &format!("{:0<64}", format!("vd{index:02}")),
             major: 253,
             minor: index as u32,
@@ -326,7 +333,11 @@ fn maximal_messages_fit_their_direction_bounds() {
             serial: Some(&label),
             wwid: Some(&label),
         })
-        .unwrap()
+        .unwrap();
+        Candidate {
+            disk,
+            contents: Contents::named(&"W".repeat(160)).unwrap(),
+        }
     };
     let disks = (0..MAX_CANDIDATES).map(maximal).collect::<Vec<_>>();
     let reply = Reply::Destinations(Candidates::new(disks).unwrap());
@@ -349,7 +360,7 @@ fn maximal_messages_fit_their_direction_bounds() {
     )
     .unwrap();
     let propose = Request::Propose {
-        destination: maximal(0),
+        destination: maximal(0).disk,
         settings: settings.clone(),
         unencrypted: true,
     };
@@ -375,7 +386,7 @@ fn maximal_messages_fit_their_direction_bounds() {
     assert!(Request::decode(&choice).is_err());
     let plan = Plan::new(
         [255; 32],
-        maximal(0),
+        maximal(0).disk,
         [0; 32],
         uuid(),
         Basis::new(true, true),
@@ -585,8 +596,9 @@ fn directions_are_disjoint() {
 
 #[test]
 fn only_this_version_is_admitted() {
-    assert!(check_greeting(b"TDINS10\n").is_ok());
+    assert!(check_greeting(b"TDINS11\n").is_ok());
     for other in [
+        b"TDINS10\n",
         b"TDINS08\n",
         b"TDINS07\n",
         b"TDINS06\n",
@@ -596,7 +608,7 @@ fn only_this_version_is_admitted() {
         b"TDINS02\n",
         b"TDAT001\n",
         b"TDUPD01\n",
-        b"TDINS10\0",
+        b"TDINS11\0",
     ] {
         assert_eq!(
             check_greeting(other).unwrap_err(),
@@ -610,7 +622,7 @@ fn only_this_version_is_admitted() {
     reviewed[8] = b'1';
     assert!(Reply::decode(&reviewed).is_err());
     let mut destinations = Reply::Destinations(Candidates::new(vec![]).unwrap()).encode();
-    destinations[8] = b'2';
+    destinations[8] = b'1';
     assert!(Reply::decode(&destinations).is_err());
     let mut timezones = Reply::Timezones(zones()).encode();
     timezones[8] = b'2';

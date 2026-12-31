@@ -6,7 +6,7 @@ use td_std::prelude::*;
 /// The largest current valid encoding is 1194 bytes.
 pub const MAX_BYTES: usize = 2048;
 const MAGIC: &[u8; 8] = b"TDPLAN05";
-const CANDIDATES_MAGIC: &[u8; 8] = b"TDCAND01";
+const CANDIDATES_MAGIC: &[u8; 8] = b"TDCAND02";
 const ZONES_MAGIC: &[u8; 8] = b"TDZONE01";
 pub const MAX_CANDIDATES: usize = 64;
 /// The catalog reader's own ceiling, UTC included.
@@ -30,7 +30,10 @@ const ENCODED_BYTES: usize = 8
     + HOSTNAME_BYTES
     + KEYBOARD_BYTES
     + TIMEZONE_BYTES;
-pub const MAX_CANDIDATE_BYTES: usize = 8 + 1 + MAX_CANDIDATES * DESTINATION_BYTES;
+/// Keeps the widest catalog the widest reply.
+const CONTENTS_BYTES: usize = 160;
+pub const MAX_CANDIDATE_BYTES: usize =
+    8 + 1 + MAX_CANDIDATES * (DESTINATION_BYTES + 1 + 2 + CONTENTS_BYTES);
 pub const MAX_ZONE_BYTES: usize = 8 + 2 + MAX_ZONES * (2 + TIMEZONE_BYTES);
 
 /// Unvalidated caller observations. Construction copies admitted values.
@@ -141,25 +144,81 @@ impl Destination {
     }
 }
 
+/// What a disk was seen to hold when it was listed: words for a person,
+/// never identity, eligibility or authority.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Contents {
+    /// Nothing known, and both ends of the disk are blank.
+    Empty,
+    /// Something, of no known kind.
+    Unknown,
+    /// The disk could not be read.
+    Unread,
+    /// Named in the service's own words, which may quote a cleaned label.
+    Named(String),
+}
+
+impl Contents {
+    pub fn named(words: &str) -> Result<Self, String> {
+        text(words, CONTENTS_BYTES)?;
+        Ok(Self::Named(words.into()))
+    }
+
+    pub fn words(&self) -> &str {
+        match self {
+            Self::Empty => "looks empty",
+            Self::Unknown => "something td does not know",
+            Self::Unread => "could not be read; it may hold data",
+            Self::Named(words) => words,
+        }
+    }
+
+    fn code(&self) -> u8 {
+        match self {
+            Self::Empty => 0,
+            Self::Unknown => 1,
+            Self::Unread => 2,
+            Self::Named(_) => 3,
+        }
+    }
+
+    fn read(code: u8, reader: &mut Reader<'_>) -> Result<Self, String> {
+        match code {
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::Unknown),
+            2 => Ok(Self::Unread),
+            3 => Self::named(reader.string(CONTENTS_BYTES)?),
+            _ => Err("invalid candidates contents".into()),
+        }
+    }
+}
+
+/// One listed disk and what it was seen to hold.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Candidate {
+    pub disk: Destination,
+    pub contents: Contents,
+}
+
 /// Bounded advisory observations for the destination page. The root service
 /// must independently establish eligibility, source identity and a held disk
 /// claim before proposing or executing an installation. Decoding these bytes
 /// grants no such authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Candidates {
-    disks: Vec<Destination>,
+    disks: Vec<Candidate>,
 }
 
 impl Candidates {
-    pub fn new(disks: Vec<Destination>) -> Result<Self, String> {
+    pub fn new(disks: Vec<Candidate>) -> Result<Self, String> {
         if disks.len() > MAX_CANDIDATES {
             return Err("too many installation candidates".into());
         }
         for (index, disk) in disks.iter().enumerate() {
             if disks.iter().take(index).any(|other| {
-                other.name() == disk.name()
-                    || other.number() == disk.number()
-                    || other.sequence() == disk.sequence()
+                other.disk.name() == disk.disk.name()
+                    || other.disk.number() == disk.disk.number()
+                    || other.disk.sequence() == disk.disk.sequence()
             }) {
                 return Err("duplicate installation candidate identity".into());
             }
@@ -167,7 +226,7 @@ impl Candidates {
         Ok(Self { disks })
     }
 
-    pub fn as_slice(&self) -> &[Destination] {
+    pub fn as_slice(&self) -> &[Candidate] {
         &self.disks
     }
 
@@ -176,8 +235,12 @@ impl Candidates {
         let mut out = Vec::with_capacity(8 + 1 + self.disks.len() * DESTINATION_BYTES);
         out.extend_from_slice(CANDIDATES_MAGIC);
         out.push(self.disks.len() as u8);
-        for disk in &self.disks {
-            put_destination(&mut out, disk);
+        for candidate in &self.disks {
+            let contents = &candidate.contents;
+            put_destination_with(&mut out, &candidate.disk, &[contents.code()]);
+            if let Contents::Named(words) = contents {
+                put(&mut out, words);
+            }
         }
         out
     }
@@ -197,7 +260,13 @@ impl Candidates {
         }
         let mut disks = Vec::with_capacity(count);
         for _ in 0..count {
-            disks.push(read_destination(&mut reader)?);
+            let (disk, code) = read_destination_with(&mut reader, |reader| {
+                reader.array::<1>().map(|[code]| code)
+            })?;
+            disks.push(Candidate {
+                disk,
+                contents: Contents::read(code, &mut reader)?,
+            });
         }
         reader.finish()?;
         Self::new(disks)

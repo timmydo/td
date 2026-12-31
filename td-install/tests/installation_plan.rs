@@ -6,8 +6,8 @@
 )]
 
 use td_install::installation_plan::{
-    Basis, Candidates, Destination, DestinationObservation, Plan, Settings, Storage, Zones,
-    MAX_BYTES, MAX_CANDIDATES, MAX_CANDIDATE_BYTES, MAX_ZONES, MAX_ZONE_BYTES,
+    Basis, Candidate, Candidates, Contents, Destination, DestinationObservation, Plan, Settings,
+    Storage, Zones, MAX_BYTES, MAX_CANDIDATES, MAX_CANDIDATE_BYTES, MAX_ZONES, MAX_ZONE_BYTES,
 };
 
 fn observed_destination(
@@ -43,6 +43,12 @@ fn destination() -> Destination {
     )
     .unwrap()
 }
+fn listed(disk: Destination) -> Candidate {
+    Candidate {
+        disk,
+        contents: Contents::Empty,
+    }
+}
 fn settings() -> Settings {
     Settings::new("alice", "td-laptop", "us", "Etc/UTC").unwrap()
 }
@@ -63,7 +69,7 @@ fn plan() -> Plan {
     .unwrap()
 }
 
-fn distinct_candidates(count: usize, maximal: bool) -> Vec<Destination> {
+fn distinct_candidates(count: usize, maximal: bool) -> Vec<Candidate> {
     let label = "X".repeat(256);
     let mut disks = Vec::new();
     for index in 0..count {
@@ -82,17 +88,23 @@ fn distinct_candidates(count: usize, maximal: bool) -> Vec<Destination> {
         } else {
             (None, None, None)
         };
-        disks.push(
-            observed_destination(
-                &name,
-                (253, index as u32),
-                index as u64 + 1,
-                (6 << 30, 4096),
-                false,
-                labels,
-            )
-            .unwrap(),
-        );
+        let disk = observed_destination(
+            &name,
+            (253, index as u32),
+            index as u64 + 1,
+            (6 << 30, 4096),
+            false,
+            labels,
+        )
+        .unwrap();
+        disks.push(Candidate {
+            disk,
+            contents: if maximal {
+                Contents::named(&"W".repeat(160)).unwrap()
+            } else {
+                Contents::Unread
+            },
+        });
     }
     disks
 }
@@ -100,23 +112,29 @@ fn distinct_candidates(count: usize, maximal: bool) -> Vec<Destination> {
 #[test]
 fn candidate_wire_is_canonical_bounded_and_authority_free() {
     let disk = destination();
-    let candidates = Candidates::new(vec![disk.clone()]).unwrap();
-    let mut bytes = b"TDCAND01\x01".to_vec();
+    let candidates = Candidates::new(vec![Candidate {
+        disk: disk.clone(),
+        contents: Contents::named("Btrfs, label \"raid\"").unwrap(),
+    }])
+    .unwrap();
+    let mut bytes = b"TDCAND02\x01".to_vec();
     bytes.extend([0, 0, 1, 3, 0, 0, 0, 3]);
     bytes.extend([0, 0, 0, 0, 0, 0, 0, 27]);
     bytes.extend([0, 0, 0, 1, 128, 0, 0, 0]);
-    bytes.extend([0, 0, 16, 0, 0]);
+    // Sector size, removable, then the contents byte.
+    bytes.extend([0, 0, 16, 0, 0, 3]);
     bytes.extend(b"\0\x07nvme0n1\x01\0\x07Model A\x01\0\x09serial-42\0");
+    bytes.extend(b"\0\x13Btrfs, label \"raid\"");
     assert_eq!(candidates.encode(), bytes);
-    assert_eq!(Candidates::decode(&bytes).unwrap().as_slice(), &[disk]);
-    let mut duplicate = b"TDCAND01\x02".to_vec();
+    assert_eq!(Candidates::decode(&bytes).unwrap(), candidates);
+    let mut duplicate = b"TDCAND02\x02".to_vec();
     duplicate.extend_from_slice(&bytes[9..]);
     duplicate.extend_from_slice(&bytes[9..]);
     assert!(Candidates::decode(&duplicate).is_err());
     for prefix in 0..bytes.len() {
         assert!(Candidates::decode(&bytes[..prefix]).is_err());
     }
-    assert_eq!(Candidates::decode(b"TDCAND01\0").unwrap().as_slice(), &[]);
+    assert_eq!(Candidates::decode(b"TDCAND02\0").unwrap().as_slice(), &[]);
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(Candidates::decode(&trailing).is_err());
@@ -126,7 +144,7 @@ fn candidate_wire_is_canonical_bounded_and_authority_free() {
         Candidates::decode(&malformed),
         Err("invalid candidates flag".into())
     );
-    let mut too_many = b"TDCAND01".to_vec();
+    let mut too_many = b"TDCAND02".to_vec();
     too_many.push((MAX_CANDIDATES + 1) as u8);
     assert_eq!(
         Candidates::decode(&too_many),
@@ -136,7 +154,7 @@ fn candidate_wire_is_canonical_bounded_and_authority_free() {
 
 #[test]
 fn candidate_identity_is_unique_and_count_is_bounded() {
-    let first = destination();
+    let first = listed(destination());
     let same_number = observed_destination(
         "vda",
         (259, 3),
@@ -165,9 +183,9 @@ fn candidate_identity_is_unique_and_count_is_bounded() {
     )
     .unwrap();
     assert!(Candidates::new(vec![first.clone(), first.clone()]).is_err());
-    assert!(Candidates::new(vec![first.clone(), same_number]).is_err());
-    assert!(Candidates::new(vec![first.clone(), same_name]).is_err());
-    assert!(Candidates::new(vec![first, same_sequence]).is_err());
+    assert!(Candidates::new(vec![first.clone(), listed(same_number)]).is_err());
+    assert!(Candidates::new(vec![first.clone(), listed(same_name)]).is_err());
+    assert!(Candidates::new(vec![first, listed(same_sequence)]).is_err());
     assert!(Candidates::new(distinct_candidates(MAX_CANDIDATES + 1, false)).is_err());
 
     let full = Candidates::new(distinct_candidates(MAX_CANDIDATES, true)).unwrap();
@@ -668,4 +686,37 @@ fn preserving_is_bound_to_the_review_and_cannot_decode_as_erasure() {
     let mut unknown = keep.encode();
     unknown[88] = 2;
     assert!(Plan::decode(&unknown).is_err());
+}
+
+#[test]
+fn contents_are_named_or_said_to_be_unknown_and_never_free_text() {
+    const CODE: usize = 9 + 29;
+    for (contents, code, words) in [
+        (Contents::Empty, 0, &b""[..]),
+        (Contents::Unknown, 1, b""),
+        (Contents::Unread, 2, b""),
+        (Contents::named("FAT").unwrap(), 3, b"\0\x03FAT"),
+    ] {
+        let listed = Candidates::new(vec![Candidate {
+            disk: destination(),
+            contents,
+        }])
+        .unwrap();
+        let bytes = listed.encode();
+        assert_eq!(bytes[CODE], code);
+        assert!(bytes.ends_with(words));
+        assert_eq!(Candidates::decode(&bytes).unwrap(), listed);
+        let mut bad = bytes.clone();
+        bad[CODE] = 4;
+        assert!(Candidates::decode(&bad).is_err());
+        bad[CODE] = 3;
+        bad.truncate(bytes.len() - words.len());
+        for words in [&b""[..], b"\0\0", b"\0\x03F\x1bT"] {
+            let bad = [&bad, words].concat();
+            assert!(Candidates::decode(&bad).is_err(), "{words:?}");
+        }
+    }
+    assert!(Contents::named("").is_err());
+    assert!(Contents::named(&"W".repeat(161)).is_err());
+    assert!(Contents::named("caf\u{e9}").is_err());
 }

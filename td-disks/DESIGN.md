@@ -188,7 +188,9 @@ mount options, mount name resolution and the watcher's decisions.
 It also checks the owner's account and private group and the worker's
 privilege status from borrowed text. The host reads those records and
 owns the socket, deadlines, peer identity checks and mount operations.
-Device reads stay in the worker.
+Device reads stay in the worker. The installer names what a disk it lists
+holds with the same readers through the contents module
+(td-install/INSTALLER.md, "Named contents").
 
 Removable media are USB mass storage (`sd*` on a USB bus) and SD cards
 (`mmcblkN[pM]` whose card reports type `SD`; soldered eMMC reports

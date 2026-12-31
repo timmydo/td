@@ -29,8 +29,8 @@ the fingerprints under each role before authorizing installation.
 
 Boot the ISO on the destination machine and use the local boot console
 (serial at 115200 baud on the stock server). Enter the kernel name of
-an eligible disk and choose a hostname and time zone. Review the disk
-identity and capacity, deployment ID, storage mode and SSH fingerprints.
+an eligible disk, whose `contents` line says what it holds, and choose a
+hostname and time zone. Review the disk
 Typing `ERASE`, the displayed disk name and the fresh review code authorizes
 a fresh whole-disk installation. Return or a different answer cancels.
 The service excludes the boot medium and rechecks its retained destination
@@ -314,7 +314,7 @@ the saved settings and UUID. Preserve plans have the unencrypted storage and
 zero basis; these are existing-storage facts, not a new TPM probe decision.
 The private consent review appends a boolean preserve byte after storage,
 and its greeting is `TDINA04\n`. The ordinary service greeting is
-`TDINS10\n`. The mode is part of the reviewed plan and exact Execute bytes.
+`TDINS11\n`. The mode is part of the reviewed plan and exact Execute bytes.
 
 The private staged manifest must hash to the deployment ID bound by the
 reviewed plan, and full staged payload verification follows, so changing
@@ -557,7 +557,8 @@ within ten seconds and does the blocking exchange, one request at a time, so
 the window keeps drawing, and between requests it notices the service
 closing. A reply has no time limit. The disks show in a listbox: a paper
 ground inside a border, as the form's text fields have, each row the
-disk's kernel name, its model (`model:` and the escaped value, `model
+disk's kernel name, what it holds ("Named contents"), its model
+(`model:` and the escaped value, `model
 reported empty` or `model not reported`; an escaped value holds no
 space, so it cannot read as either) and its capacity, and the selected
 disk's row in the selection colour with paper ink. Until one is chosen
@@ -807,9 +808,9 @@ or `/tmp` first, and files squatting td-ui's predictable buffer names in
 `/tmp` can leave it unable to draw. Synthetic input is refused while trusted
 attention is enabled, so none can type into it.
 
-The destination page is a pure view over `Destination` values supplied by
-the service. It shows capacity, model, kernel name, device number, sequence,
-serial and WWID where present, and escapes untrusted labels for display,
+The destination page is a pure view over `Candidate` values supplied by
+the service. It shows contents, capacity, model, kernel name, device number,
+sequence, serial and WWID where present, and escapes untrusted labels for display,
 including spaces. Long identifiers span numbered detail pages, so the full
 escaped identity remains inspectable; excess disk counts show an explicit
 refusal. The caller retains list position separately from choice. Supplied
@@ -882,9 +883,11 @@ which is sent after that withdraw. Leaving settings before a review arrives
 drops a proposal not yet sent and releases one that arrives later.
 
 The pure review page renders one immutable `Plan` proposal. It shows the
-complete escaped disk identity, all four selected settings and the
+complete escaped disk identity, what the disk was listed as holding,
+all four selected settings and the
 plan's storage and its basis ("Storage choice") across bounded detail
-pages. The destructive-loss notice, the storage notice and the
+pages. The destructive-loss notice names those contents unless the disk
+looks empty. That notice, the storage notice and the
 automatic-login notice remain visible on every page: an unencrypted
 review's says storage is not encrypted and why, and a device-bound
 review's that storage is encrypted to this computer's TPM, which does
@@ -1067,9 +1070,12 @@ consumer must declare its source and public API reach in its own recipe
 and confinement roster. A decoded plan conveys no authority.
 
 `Candidates` carries at most 64 distinct destination observations, as the
-protocol's destinations reply. Its canonical `TDCAND01` record has an
-eight-byte magic, one-byte count, then each destination in the same field
-order and bounds as the plan's destination. It admits at most 55,817 bytes
+protocol's destinations reply. Its canonical `TDCAND02` record has an
+eight-byte magic, one-byte count, then each candidate: its destination in
+the same field order and bounds as the plan's, with one contents byte where
+the plan has its storage and basis (0 looks empty, 1 unknown, 2 unread,
+3 named), and for a named disk the words as a u16 length and 1 to 160
+printable ASCII bytes. It admits at most 66,249 bytes
 before allocation and rejects trailing bytes, duplicate kernel names or
 device numbers, repeated disk sequence numbers, invalid fields and
 truncation. An empty list is valid. Encoding and decoding preserve the
@@ -1179,7 +1185,7 @@ and an ending complete, for its nonce; any other answer ends its
 connection, and with it, until an installation starts, the review and
 claim.
 
-Both ends first send and require the eight bytes `TDINS10\n`. Any change to
+Both ends first send and require the eight bytes `TDINS11\n`. Any change to
 a message or its bytes changes this greeting; there is no negotiation. Each
 message then travels in one frame: a big-endian u32 length and that many
 payload bytes. `payload_len` admits a nonzero length within the direction's
@@ -1222,7 +1228,7 @@ Requests carry no path, executable, mount option, source or consent:
 
 Replies set the high bit, so no request decodes as a reply or the reverse:
 
-- `0x81` destinations: a `TDCAND01` record.
+- `0x81` destinations: a `TDCAND02` record.
 - `0x82` reviewed: the service's `TDPLAN05` record, made while it holds
   the destination claim. Its nonce names the review.
 - `0x83` status: a state byte, then for every state but idle the nonzero
@@ -1304,7 +1310,7 @@ retries a destructive operation after a reconnect or restart.
 
 ### Device-bound records
 
-The current service greeting is `TDINS10\n`, the private consent greeting
+The current service greeting is `TDINS11\n`, the private consent greeting
 is `TDINA04\n`, and the plan magic is `TDPLAN05`. Earlier versions are
 refused, not negotiated. Recovery fetch and acknowledgement belong only
 to fresh device-bound installs. Encrypted preserve mode uses the separate
@@ -1389,10 +1395,10 @@ The plan carries one byte after the storage byte, the storage basis: bit
 0 set when the service's TPM probe passed and bit 1 when its
 keyboard-console probe passed (ENCRYPTION.md "Activation" defines both),
 any other bit refused. The plan's magic is `TDPLAN05`, its maximal
-record 1194 bytes, and the greeting `TDINS10`, the
+record 1194 bytes, and the greeting `TDINS11`, the
 earlier versions refused rather than negotiated; a propose request
 carries no basis and no storage, only the person's choice of unencrypted
-storage (`TDINS10`). The consent channel's review report keeps its
+storage (`TDINS11`). The consent channel's review report keeps its
 storage byte alone and its `TDINA04`. `serve` runs both probes at every
 start, once each, after admission and before its greeting, writes the
 cause of each that fails to standard error, and records them in every
@@ -1417,7 +1423,7 @@ storage byte is that storage: a plan naming device-bound storage with a
 basis that does not is refused, and one naming unencrypted storage is
 admitted with any basis, which it keeps, so the review and the consent
 channel show what the probes found beside what was chosen. The encoding
-and `TDPLAN05` are unchanged; `TDINS10` admits the newly possible
+and `TDPLAN05` are unchanged; `TDINS11` admits the newly possible
 record. td-authd starts the service with no storage operand, for there
 is none, and its consent summary shows the plan's storage ("ENCRYPTED TO
 THIS COMPUTER, AUTOMATIC LOGIN" or "UNENCRYPTED STORAGE, AUTOMATIC
@@ -2269,7 +2275,7 @@ handling remain the same as inventory. Empty candidates are a successful
 observation, not permission to bypass admission.
 
 `td-install candidate-record` applies the same filter, temporary claims and
-second full inventory, then emits one canonical `TDCAND01` binary record
+second full inventory, then emits one canonical `TDCAND02` binary record
 to a pipe or file. It refuses a terminal so device-supplied control bytes
 cannot be interpreted there. The record contains no trailing newline;
 model, serial and WWID remain untrusted UTF-8 and must be escaped by any
@@ -2328,6 +2334,41 @@ Whole-image length and SHA-256 comparisons preserve both source and target
 after td-vmm is reaped. This tests the mounted-media claim and its release;
 the service must keep its source mounts and plan identity alive.
 Other media cases remain write-protected, and no operator device is used.
+
+## Named contents
+
+Two equal disks differ only by serial number, so the installer says what
+each listed disk holds: in its row, second in its identity, on the review
+and in the server console's list. The words are the service's:
+
+- `looks empty`: no known signature, no partition, and nothing but zeros in
+  the disk's first and last MiB. More is not read, so it is not a promise.
+- a volume over the whole disk, the kernel's partitions in order of name, or
+  both: `Btrfs, part of a RAID of 2 disks, label "photos"`,
+  `3 partitions: FAT, label "ESP"; unknown; Windows (NTFS)`, `td system`,
+  `td system, encrypted`, `encrypted (LUKS)`, ext4, XFS, swap, exFAT, a disc
+  image, a member of a Linux RAID or volume group, or BitLocker. "RAID" is
+  any Btrfs over several disks; its superblock does not tell the profile
+  of its data. A Btrfs superblock that fails its checksum or uses another
+  is `Btrfs td cannot read`. Words over 160 bytes end in the number of
+  partitions left out.
+- `something td does not know`: anything else.
+- `could not be read; it may hold data`: any read failed, or the disk was
+  taken since it was admitted. The disk stays listed and the cause goes to
+  standard error.
+
+`td-disks-model`'s `contents` module names them with the signature and
+superblock readers removable media use. An untrusted disk supplies these
+bytes to a root service, so it reads fixed offsets only: 68 KiB at the start
+of the disk and of each partition the kernel found, and the two ends. It
+follows no pointer or partition table, and mounts nothing. A label is cut at
+32 bytes, stands in quotes, and shows a question mark for a quote and for
+anything but printable ASCII; the wire admits printable ASCII alone.
+
+Contents are read after the disk is admitted, under a second read-only
+claim like the probe's. They are no part of a disk's identity: neither a
+proposal nor a claim compares them, and the review repeats what the list
+said. They describe the disk for a person and admit or exclude nothing.
 
 ## Plan observation
 

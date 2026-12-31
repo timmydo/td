@@ -374,8 +374,8 @@ impl<H: Host, E: Execute<H::Claim>> Service<H, E> {
         // service's own observation, labels included, and that observation
         // is what the review carries.
         let destination = match self.host.candidates() {
-            Ok(candidates) => match candidates.as_slice().iter().find(|d| **d == destination) {
-                Some(observed) => observed.clone(),
+            Ok(candidates) => match candidates.as_slice().iter().find(|c| c.disk == destination) {
+                Some(observed) => observed.disk.clone(),
                 None => return Ok(Err(Refusal::DestinationChanged)),
             },
             Err(refusal) => return Ok(Err(refusal)),
@@ -1121,7 +1121,7 @@ fn invalid(message: String) -> io::Error {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::installation_plan::DestinationObservation;
+    use crate::installation_plan::{Candidate, Contents, DestinationObservation};
     use std::sync::Mutex;
 
     fn disk(name: &str, sequence: u64, model: Option<&str>) -> Destination {
@@ -1285,6 +1285,12 @@ mod tests {
         calls: Vec<&'static str>,
         live: usize,
     }
+    fn listed(disk: Destination) -> Candidate {
+        Candidate {
+            disk,
+            contents: Contents::Unknown,
+        }
+    }
     struct Claim(Arc<Mutex<Log>>);
     impl Drop for Claim {
         fn drop(&mut self) {
@@ -1333,7 +1339,8 @@ mod tests {
         type Claim = Claim;
         fn candidates(&mut self) -> Result<Candidates, Refusal> {
             self.call("candidates");
-            Candidates::new(self.disks.clone()).map_err(|_| Refusal::DiscoveryFailed)
+            Candidates::new(self.disks.iter().cloned().map(listed).collect())
+                .map_err(|_| Refusal::DiscoveryFailed)
         }
         fn timezones(&mut self) -> Result<Zones, Refusal> {
             self.call("timezones");

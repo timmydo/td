@@ -89,7 +89,7 @@ fn check_sources(root: &Path, files: &[&str], model: bool) {
                 .replace("td_install::installation_protocol::", "")
         } else if !model && name == "lib.rs" {
             text.replacen(
-                "use td_install::installation_plan::{Basis, Destination, DestinationObservation, Plan, Settings};",
+                "use td_install::installation_plan::{\n    Basis, Candidate, Contents, Destination, DestinationObservation, Plan, Settings,\n};",
                 "",
                 1,
             )

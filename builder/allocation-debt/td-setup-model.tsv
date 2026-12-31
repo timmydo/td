@@ -7,7 +7,7 @@ td-setup-model/src/qr.rs	allocating-constructor	1
 td-setup-model/src/qr.rs	allocation-macro	4
 td-setup-model/src/qr.rs	unchecked-growth-or-clone	8
 td-setup-model/src/review.rs	allocating-conversion	1
-td-setup-model/src/review.rs	allocation-macro	6
+td-setup-model/src/review.rs	allocation-macro	4
 td-setup-model/src/review.rs	unchecked-growth-or-clone	2
 td-setup-model/src/settings.rs	allocating-conversion	2
 td-setup-model/src/settings.rs	unchecked-growth-or-clone	6

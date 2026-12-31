@@ -1823,7 +1823,7 @@ fn excluding(
         candidates
             .as_slice()
             .iter()
-            .filter(|candidate| candidate.name() != disk)
+            .filter(|candidate| candidate.disk.name() != disk)
             .cloned()
             .collect(),
     )
@@ -12059,19 +12059,24 @@ mod tests {
     #[test]
     fn the_source_disk_is_never_a_candidate() {
         let disk = |name: &'static str, minor: u32| {
-            installation_plan::Destination::new(installation_plan::DestinationObservation {
-                name,
-                major: 8,
-                minor,
-                sequence: u64::from(minor) + 1,
-                capacity: DISK,
-                sector: 512,
-                removable: false,
-                model: None,
-                serial: None,
-                wwid: None,
-            })
-            .unwrap()
+            let disk =
+                installation_plan::Destination::new(installation_plan::DestinationObservation {
+                    name,
+                    major: 8,
+                    minor,
+                    sequence: u64::from(minor) + 1,
+                    capacity: DISK,
+                    sector: 512,
+                    removable: false,
+                    model: None,
+                    serial: None,
+                    wwid: None,
+                })
+                .unwrap();
+            installation_plan::Candidate {
+                disk,
+                contents: installation_plan::Contents::Empty,
+            }
         };
         let both =
             || installation_plan::Candidates::new(vec![disk("sda", 0), disk("sdb", 16)]).unwrap();

@@ -6,7 +6,7 @@ use td_std::prelude::*;
 
 use crate::listbox::{Choice, ListBox};
 use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
-use td_install_plan::installation_plan::Destination;
+use td_install_plan::installation_plan::{Candidate, Contents, Destination};
 use td_widgets::chrome::{Block, Status, BLOCK_SCALARS, ROW};
 use td_widgets::raster::{
     text_run, Composition, Draw, GlyphStyle, Primitive, Rect, Surface, CHROME, INK,
@@ -47,7 +47,7 @@ impl DestinationPage {
     /// past the end is clamped to the last available page.
     pub fn new(
         surface: Surface,
-        disks: &[Destination],
+        disks: &[Candidate],
         selected: Option<usize>,
         detail_page: usize,
     ) -> Option<Self> {
@@ -58,7 +58,7 @@ impl DestinationPage {
     /// each turn. `selected` identifies the disk shown in detail.
     pub fn new_with_first(
         surface: Surface,
-        disks: &[Destination],
+        disks: &[Candidate],
         selected: Option<usize>,
         first: usize,
         detail_page: usize,
@@ -100,7 +100,7 @@ impl DestinationPage {
 
     fn build(
         surface: Surface,
-        disks: &[Destination],
+        disks: &[Candidate],
         selected: Option<usize>,
         first: usize,
         detail_page: usize,
@@ -132,9 +132,9 @@ impl DestinationPage {
         let rows = disks
             .iter()
             .take(if overflow { 0 } else { MAX_DISKS })
-            .map(|disk| {
+            .map(|Candidate { disk, contents }| {
                 let capacity = capacity(disk.capacity());
-                let label = format!("{}  {}", disk.name(), row_model(disk));
+                let label = format!("{}  {}  {}", disk.name(), contents.words(), row_model(disk));
                 let max_label = cells.saturating_sub(5 + capacity.chars().count());
                 Row {
                     label: shorten(&label, max_label),
@@ -159,8 +159,10 @@ impl DestinationPage {
                 "More than 64 eligible disks were reported. Installation cannot continue.",
                 columns,
             );
-        } else if let Some(disk) = selected.and_then(|index| disks.get(index)) {
-            push_identity_lines(disk, columns, &mut lines);
+        } else if let Some(Candidate { disk, contents }) =
+            selected.and_then(|index| disks.get(index))
+        {
+            push_identity_lines(disk, contents, columns, &mut lines);
             push_lines(
                 &mut lines,
                 "Selection alone does not erase this disk.",
@@ -276,7 +278,12 @@ fn row_model(disk: &Destination) -> String {
 }
 
 /// Append the complete escaped disk identity for both destination and review.
-pub(crate) fn push_identity_lines(disk: &Destination, columns: usize, lines: &mut Vec<String>) {
+pub(crate) fn push_identity_lines(
+    disk: &Destination,
+    contents: &Contents,
+    columns: usize,
+    lines: &mut Vec<String>,
+) {
     let (major, minor) = disk.number();
     let serial = disk
         .serial()
@@ -297,6 +304,7 @@ pub(crate) fn push_identity_lines(disk: &Destination, columns: usize, lines: &mu
             ),
             "| Device: ",
         ),
+        (format!("Contents: {}", contents.words()), "| Contents: "),
         (
             format!(
                 "Capacity: {} bytes; sector: {} bytes",
@@ -306,14 +314,12 @@ pub(crate) fn push_identity_lines(disk: &Destination, columns: usize, lines: &mu
             "| Capacity: ",
         ),
         (
-            format!(
-                "Media: {}",
-                if disk.removable() {
-                    "removable"
-                } else {
-                    "fixed"
-                }
-            ),
+            if disk.removable() {
+                "Media: removable"
+            } else {
+                "Media: fixed"
+            }
+            .into(),
             "| Media: ",
         ),
         (format!("Model: {}", model(disk)), "| Model: "),
@@ -360,7 +366,7 @@ fn short_label(value: &str) -> String {
     out
 }
 
-fn shorten(value: &str, cells: usize) -> String {
+pub(crate) fn shorten(value: &str, cells: usize) -> String {
     if value.chars().count() <= cells {
         return value.into();
     }
@@ -473,6 +479,13 @@ mod tests {
     use td_install_plan::installation_plan::DestinationObservation;
     use td_widgets::raster::Scale;
 
+    fn listed(disk: Destination) -> Candidate {
+        Candidate {
+            disk,
+            contents: Contents::Empty,
+        }
+    }
+
     fn surface() -> Surface {
         Surface::new(800, 600, Scale::new(1).unwrap()).unwrap()
     }
@@ -492,7 +505,7 @@ mod tests {
             wwid: None,
         })
         .unwrap();
-        let page = DestinationPage::new(surface(), &[disk], Some(0), 0).unwrap();
+        let page = DestinationPage::new(surface(), &[listed(disk)], Some(0), 0).unwrap();
         let mut glyphs = String::new();
         page.emit(surface().bounds(), &mut |draw| {
             if let Primitive::Glyph { scalar, .. } = draw.primitive {
@@ -557,7 +570,7 @@ mod tests {
             wwid: Some(&wwid),
         })
         .unwrap();
-        let disks = vec![disk];
+        let disks = vec![listed(disk)];
         let first = DestinationPage::new(surface(), &disks, Some(0), 0).unwrap();
         let (_, pages) = first.detail_position();
         assert!(pages > 1);
@@ -621,7 +634,7 @@ mod tests {
         assert_eq!(capacity(999_500), "1 MB");
         assert_eq!(capacity(999_500_000), "1.0 GB");
         assert_eq!(capacity(999_950_000_000), "1.0 TB");
-        let disks = vec![disk; 9];
+        let disks = vec![listed(disk); 9];
         let later = DestinationPage::new(surface(), &disks, Some(8), 0).unwrap();
         assert_eq!(later.first, 1);
         assert_eq!(
@@ -647,6 +660,46 @@ mod tests {
     }
 
     #[test]
+    fn a_row_and_the_first_detail_page_say_what_the_disk_holds() {
+        let disk = |name, sequence, contents| Candidate {
+            disk: Destination::new(DestinationObservation {
+                name,
+                major: 8,
+                minor: sequence as u32,
+                sequence,
+                capacity: 4_000_000_000_000,
+                sector: 512,
+                removable: false,
+                model: Some("M"),
+                serial: None,
+                wwid: None,
+            })
+            .unwrap(),
+            contents,
+        };
+        let raid = "Btrfs, part of a RAID of 2 disks, label \"photos\"";
+        let disks = [
+            disk("sda", 1, Contents::named(raid).unwrap()),
+            disk("sdb", 2, Contents::Unknown),
+            disk("sdc", 3, Contents::Unread),
+            disk("sdd", 4, Contents::Empty),
+        ];
+        for (index, words) in [
+            raid,
+            "something td does not know",
+            "could not be read; it may hold data",
+            "looks empty",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let page = DestinationPage::new(surface(), &disks, Some(index), 0).unwrap();
+            let row = &page.rows.get(index).unwrap().label;
+            assert!(row.contains(&format!("  {words}  model: M")), "{row}");
+            assert!(page.detail.contains(&format!("\nContents: {words}\n")));
+        }
+    }
+    #[test]
     fn a_hit_names_the_listed_disk_under_the_point_and_nothing_else() {
         let disk = Destination::new(DestinationObservation {
             name: "sda",
@@ -663,7 +716,7 @@ mod tests {
         .unwrap();
         let row = |index: usize| (LIST_TOP + index * ROW + 5) as i64;
         // Twelve disks scrolled to the fifth: row k is disk 4 + k.
-        let disks = vec![disk.clone(); 12];
+        let disks = vec![listed(disk.clone()); 12];
         let page = DestinationPage::new_with_first(surface(), &disks, None, 4, 0).unwrap();
         assert_eq!(page.first_visible(), 4);
         assert_eq!(page.hit(100, row(0)), Some(4));
@@ -676,7 +729,7 @@ mod tests {
         assert_eq!(few.hit(100, 30), None);
         assert_eq!(few.hit(100, (DETAIL_TOP + 5) as i64), None);
         // An overflowing list and the notices offer no disk at all.
-        let too_many = vec![disk; MAX_DISKS + 1];
+        let too_many = vec![listed(disk); MAX_DISKS + 1];
         let pages = [
             DestinationPage::new(surface(), &too_many, None, 0).unwrap(),
             DestinationPage::waiting(surface()).unwrap(),
@@ -705,7 +758,7 @@ mod tests {
         })
         .unwrap();
         let surface = Surface::new(1600, 600, Scale::new(1).unwrap()).unwrap();
-        let disks = vec![disk];
+        let disks = vec![listed(disk)];
         let first = DestinationPage::new(surface, &disks, Some(0), 0).unwrap();
         for index in 0..first.detail_pages {
             let page = DestinationPage::new(surface, &disks, Some(0), index).unwrap();
@@ -778,7 +831,7 @@ mod tests {
             wwid: None,
         })
         .unwrap();
-        let page = DestinationPage::new(surface(), &[disk], Some(0), 0).unwrap();
+        let page = DestinationPage::new(surface(), &[listed(disk)], Some(0), 0).unwrap();
         assert!(page.detail.contains("| Model: WWID:\\u{20}fake"));
         assert!(!page.detail.lines().any(|line| line == "WWID:\\u{20}fake"));
     }
@@ -800,7 +853,7 @@ mod tests {
             wwid: None,
         })
         .unwrap();
-        let page = DestinationPage::new(surface(), &[disk], Some(0), 0).unwrap();
+        let page = DestinationPage::new(surface(), &[listed(disk)], Some(0), 0).unwrap();
         assert!(page.rows.first().unwrap().label.ends_with('…'));
         let mut painted = String::new();
         page.list.emit(

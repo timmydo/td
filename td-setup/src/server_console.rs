@@ -5,7 +5,7 @@ use crate::service::{Answer, Service, Stage, Standing};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::AsFd;
-use td_install::installation_plan::{Destination, Settings, Storage};
+use td_install::installation_plan::{Candidate, Contents, Destination, Settings, Storage};
 use td_install::server_access::Access;
 
 fn line<'a>(input: &mut impl BufRead, storage: &'a mut [u8]) -> io::Result<&'a str> {
@@ -40,7 +40,7 @@ fn line<'a>(input: &mut impl BufRead, storage: &'a mut [u8]) -> io::Result<&'a s
     }
 }
 
-fn disk(out: &mut impl Write, d: &Destination) -> io::Result<()> {
+fn disk(out: &mut impl Write, d: &Destination, contents: &Contents) -> io::Result<()> {
     writeln!(
         out,
         "/dev/{}  {} bytes  device {:?}  sequence {}  sector {}  removable {}",
@@ -51,6 +51,7 @@ fn disk(out: &mut impl Write, d: &Destination) -> io::Result<()> {
         d.sector(),
         d.removable()
     )?;
+    writeln!(out, "  contents {}", contents.words())?;
     for (label, value) in [
         ("model", d.model()),
         ("serial", d.serial()),
@@ -88,14 +89,14 @@ pub fn run() -> io::Result<()> {
     let unexpected = || io::Error::other("unexpected installation service response");
     writeln!(out, "\nTD Server installation")?;
     let mut bytes = [0; 128];
-    let mut plan = loop {
+    let (mut plan, contents) = loop {
         writeln!(out, "Eligible disks")?;
         service.destinations().map_err(err)?;
         let Answer::Destinations(disks) = service.wait()? else {
             return Err(unexpected());
         };
         for d in &disks {
-            disk(&mut out, d)?;
+            disk(&mut out, &d.disk, &d.contents)?;
         }
         if disks.is_empty() {
             writeln!(out, "No eligible destination disk.")?;
@@ -111,7 +112,10 @@ pub fn run() -> io::Result<()> {
                 writeln!(out, "Installation cancelled.")?;
                 return Ok(());
             }
-            if let Some(position) = disks.iter().position(|disk| disk.name() == selected) {
+            if let Some(position) = disks
+                .iter()
+                .position(|listed| listed.disk.name() == selected)
+            {
                 break position;
             }
             writeln!(
@@ -119,7 +123,10 @@ pub fn run() -> io::Result<()> {
                 "Unknown disk. Enter a listed kernel name, or Return to cancel."
             )?;
         };
-        let destination = disks.into_iter().nth(position).ok_or_else(unexpected)?;
+        let Candidate {
+            disk: destination,
+            contents,
+        } = disks.into_iter().nth(position).ok_or_else(unexpected)?;
         service.timezones().map_err(err)?;
         let Answer::Timezones(zones) = service.wait()? else {
             return Err(unexpected());
@@ -157,14 +164,14 @@ pub fn run() -> io::Result<()> {
         };
         service.propose(destination, settings, false).map_err(err)?;
         match service.wait()? {
-            Answer::Reviewed(plan) => break plan,
+            Answer::Reviewed(plan) => break (plan, contents),
             Answer::Refused(why) => writeln!(out, "{why}. Select a disk to retry.")?,
             _ => return Err(unexpected()),
         }
     };
     let nonce = loop {
         writeln!(out, "\nErase this entire disk and install TD Server")?;
-        disk(&mut out, plan.destination())?;
+        disk(&mut out, plan.destination(), &contents)?;
         writeln!(
             out,
             "Hostname {}  time zone {}  keyboard {}  storage {:?}",

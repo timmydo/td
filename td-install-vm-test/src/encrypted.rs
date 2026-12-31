@@ -289,8 +289,9 @@ fn reinstall(
         let disk = disks
             .as_slice()
             .iter()
-            .find(|disk| Some(disk.name()) == device.strip_prefix("/dev/"))
+            .find(|disk| Some(disk.disk.name()) == device.strip_prefix("/dev/"))
             .ok_or("reinstall disk absent")?
+            .disk
             .clone();
         let Reply::Unlock(challenge, false) =
             exchange(&mut service.installer, &Request::Reinstall(disk.clone()))?

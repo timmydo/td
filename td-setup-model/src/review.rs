@@ -4,13 +4,13 @@
 use td_std::prelude::*;
 
 use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
-use td_install_plan::installation_plan::{Basis, Plan, Storage};
+use td_install_plan::installation_plan::{Basis, Contents, Plan, Storage};
 use td_widgets::chrome::{Block, Status, BLOCK_SCALARS, ROW};
 use td_widgets::raster::{
     text_run, Composition, Draw, GlyphStyle, Primitive, Rect, Surface, CHROME, INK,
 };
 
-use crate::destination::{push_identity_lines, push_lines_with, safe_label};
+use crate::destination::{push_identity_lines, push_lines_with, safe_label, shorten};
 
 const INSET: usize = CELL_WIDTH;
 const BODY_TOP: usize = 4 * ROW;
@@ -21,6 +21,8 @@ const WARNING_TOP: usize = BODY_TOP + BODY_ROWS * CELL_HEIGHT + ROW;
 /// unencrypted storage; the page says what the review carries
 /// (td-install/INSTALLER.md "Storage choice").
 const LOSS: &str = "All data on the selected disk will be lost when you confirm this review.";
+/// Before the words for a disk that does not look empty, instead of `LOSS`.
+const ERASES: &str = "Everything on this disk will be lost: ";
 const PRESERVE: &[&str] = &[
     "Personal files, account and saved settings will be kept.",
     "The system and boot files will be replaced. Storage stays unencrypted.",
@@ -220,11 +222,15 @@ pub struct ReviewPage {
     notice: Option<&'static str>,
     /// Said on the notice row while no notice is.
     offer: Option<&'static str>,
+    /// What the disk loses, in place of the first warning, unless it looks
+    /// empty.
+    loss: Option<String>,
     warnings: &'static [&'static str],
 }
 
 impl ReviewPage {
-    pub fn new(surface: Surface, plan: &Plan, page: usize) -> Option<Self> {
+    /// `contents` is what the reviewed disk was listed as holding.
+    pub fn new(surface: Surface, plan: &Plan, contents: &Contents, page: usize) -> Option<Self> {
         crate::supported_page(surface)?;
         let scale = surface.scale.value();
         let body = Block::new(surface, (BODY_TOP * scale) as i64, BODY_ROWS)?;
@@ -239,25 +245,22 @@ impl ReviewPage {
         let preserve = plan.mode() == td_install_plan::installation_plan::Mode::Preserve;
         let disclosure = Disclosure::of(plan.storage(), plan.basis());
         let mut lines = Vec::new();
-        push_identity_lines(plan.destination(), columns, &mut lines);
+        push_identity_lines(plan.destination(), contents, columns, &mut lines);
         let settings = plan.settings();
-        for (line, continuation) in [
+        for (name, value, continuation) in [
+            ("Username", settings.username(), "| Username: "),
+            ("Hostname", settings.hostname(), "| Hostname: "),
             (
-                format!("Username: {}", safe_label(settings.username())),
-                "| Username: ",
-            ),
-            (
-                format!("Hostname: {}", safe_label(settings.hostname())),
-                "| Hostname: ",
-            ),
-            (
-                format!("Keyboard layout: {}", safe_label(settings.keyboard())),
+                "Keyboard layout",
+                settings.keyboard(),
                 "| Keyboard layout: ",
             ),
-            (
-                format!("Time zone: {}", safe_label(settings.timezone())),
-                "| Time zone: ",
-            ),
+            ("Time zone", settings.timezone(), "| Time zone: "),
+        ] {
+            let line = format!("{name}: {}", safe_label(value));
+            push_lines_with(&mut lines, &line, columns, continuation);
+        }
+        for (line, continuation) in [
             (storage_line(disclosure), "| Storage: "),
             (
                 if plan.mode() == td_install_plan::installation_plan::Mode::Preserve {
@@ -319,6 +322,10 @@ impl ReviewPage {
             footer,
             notice: None,
             offer: (!preserve).then(|| disclosure.offer()).flatten(),
+            loss: (!preserve && *contents != Contents::Empty).then(|| {
+                let cells = surface.width.saturating_sub(2 * INSET * scale) / (CELL_WIDTH * scale);
+                shorten(&format!("{ERASES}{}", contents.words()), cells)
+            }),
             warnings: if preserve {
                 PRESERVE
             } else {
@@ -387,13 +394,14 @@ impl Composition for ReviewPage {
         }
         self.body.emit(&self.detail, damage, sink);
         for (index, warning) in self.warnings.iter().enumerate() {
+            let loss = self.loss.as_deref().filter(|_| index == 0);
             let rect = Rect {
                 y: ((WARNING_TOP + index * ROW) * scale.value()) as i64,
                 ..heading
             };
             text_run(
                 scale,
-                warning.chars(),
+                loss.unwrap_or(warning).chars(),
                 (inset, rect.y),
                 rect,
                 GlyphStyle::medium(INK, CHROME),
@@ -438,7 +446,7 @@ mod tests {
         .unwrap();
         let long: &'static str =
             Box::leak("trusted consent is unavailable ".repeat(6).into_boxed_str());
-        let page = ReviewPage::new(surface, &plan("SERIAL"), 0)
+        let page = ReviewPage::new(surface, &plan("SERIAL"), &Contents::Empty, 0)
             .unwrap()
             .with_notice(Some(long));
         let mut row = String::new();
@@ -451,6 +459,41 @@ mod tests {
         });
         assert!(row.starts_with("trusted consent is unavailable"));
         assert!(row.len() < long.len() && long.starts_with(&row));
+    }
+
+    #[test]
+    fn a_disk_that_does_not_look_empty_is_named_where_the_loss_is() {
+        let surface = surface(1280, 800);
+        let row = |plan: &Plan, contents: &Contents| {
+            let page = ReviewPage::new(surface, plan, contents, 0).unwrap();
+            assert!(page.detail.contains("\nContents: "));
+            let mut row = String::new();
+            page.emit(surface.bounds(), &mut |draw| {
+                if let Primitive::Glyph { y, scalar, .. } = draw.primitive {
+                    if y == WARNING_TOP as i64 {
+                        row.push(scalar);
+                    }
+                }
+            });
+            row
+        };
+        let raid = Contents::named("Btrfs, part of a RAID of 2 disks").unwrap();
+        let fresh = plan("SERIAL");
+        assert_eq!(row(&fresh, &Contents::Empty), LOSS);
+        for contents in [&raid, &Contents::Unknown, &Contents::Unread] {
+            assert_eq!(
+                row(&fresh, contents),
+                format!("{ERASES}{}", contents.words())
+            );
+        }
+        // Reinstalling keeps the disk's files and says so.
+        assert_eq!(
+            PRESERVE.first(),
+            Some(&&*row(&fresh.clone().preserving(), &raid))
+        );
+        // Words past the edge are marked as cut.
+        let long = Contents::named(&"W".repeat(160)).unwrap();
+        assert!(row(&fresh, &long).ends_with('\u{2026}'));
     }
 
     fn plan(serial: &str) -> Plan {
@@ -487,12 +530,12 @@ mod tests {
         let serial = "S".repeat(256);
         let plan = plan(&serial);
         let screen = surface(crate::MIN_PAGE_WIDTH, crate::MIN_PAGE_HEIGHT);
-        let first = ReviewPage::new(screen, &plan, 0).unwrap();
+        let first = ReviewPage::new(screen, &plan, &Contents::Empty, 0).unwrap();
         let (_, pages) = first.position();
         assert!(pages > 1);
         let mut details = String::new();
         for index in 0..pages {
-            let view = ReviewPage::new(screen, &plan, index).unwrap();
+            let view = ReviewPage::new(screen, &plan, &Contents::Empty, index).unwrap();
             assert!(view.detail.chars().count() <= BLOCK_SCALARS);
             details.push_str(&view.detail);
             details.push('\n');
@@ -543,23 +586,25 @@ mod tests {
         ] {
             assert!(details.contains(expected), "missing {expected}");
         }
-        assert!(ReviewPage::new(screen, &plan, pages).is_none());
-        assert!(ReviewPage::new(surface(752, 480), &plan, 0).is_some());
-        assert!(ReviewPage::new(surface(751, 480), &plan, 0).is_none());
-        assert!(ReviewPage::new(surface(752, 479), &plan, 0).is_none());
+        assert!(ReviewPage::new(screen, &plan, &Contents::Empty, pages).is_none());
+        assert!(ReviewPage::new(surface(752, 480), &plan, &Contents::Empty, 0).is_some());
+        assert!(ReviewPage::new(surface(751, 480), &plan, &Contents::Empty, 0).is_none());
+        assert!(ReviewPage::new(surface(752, 479), &plan, &Contents::Empty, 0).is_none());
         let scaled = Surface::new(1504, 960, Scale::new(2).unwrap()).unwrap();
-        assert!(ReviewPage::new(scaled, &plan, 0).is_some());
+        assert!(ReviewPage::new(scaled, &plan, &Contents::Empty, 0).is_some());
         let too_narrow = Surface::new(1503, 960, Scale::new(2).unwrap()).unwrap();
-        assert!(ReviewPage::new(too_narrow, &plan, 0).is_none());
+        assert!(ReviewPage::new(too_narrow, &plan, &Contents::Empty, 0).is_none());
     }
 
     /// Every page's text, and the glyphs painted for it.
     fn painted(plan: &Plan) -> (String, String) {
         let screen = surface(crate::MIN_PAGE_WIDTH, crate::MIN_PAGE_HEIGHT);
-        let (_, pages) = ReviewPage::new(screen, plan, 0).unwrap().position();
+        let (_, pages) = ReviewPage::new(screen, plan, &Contents::Empty, 0)
+            .unwrap()
+            .position();
         let (mut details, mut glyphs) = (String::new(), String::new());
         for index in 0..pages {
-            let view = ReviewPage::new(screen, plan, index).unwrap();
+            let view = ReviewPage::new(screen, plan, &Contents::Empty, index).unwrap();
             assert!(view.detail.chars().count() <= BLOCK_SCALARS);
             assert_eq!(
                 view.warnings,
@@ -601,7 +646,7 @@ mod tests {
         }
         let plan = stored("SERIAL", Basis::new(true, true));
         assert_eq!(plan.storage(), Storage::DeviceBound);
-        let view = ReviewPage::new(screen, &plan, 0)
+        let view = ReviewPage::new(screen, &plan, &Contents::Empty, 0)
             .unwrap()
             .with_notice(Some("trusted consent is unavailable"));
         let mut notice = String::new();
@@ -643,7 +688,7 @@ mod tests {
             assert!(flowed.contains(phrase), "{phrase}");
         }
         assert!(!flowed.contains(&words(KEYBOARD_CONSOLE)));
-        assert!(ReviewPage::new(surface(752, 479), &plan, 0).is_none());
+        assert!(ReviewPage::new(surface(752, 479), &plan, &Contents::Empty, 0).is_none());
     }
 
     /// Storage follows the basis: each basis names its storage and why on
@@ -727,7 +772,7 @@ mod tests {
         assert!(words(&details).contains(&words(WIFI_UNENCRYPTED)));
         assert!(!words(&details).contains(&words(DEVICE_BOUND_DETAILS.first().unwrap())));
         let screen = surface(crate::MIN_PAGE_WIDTH, crate::MIN_PAGE_HEIGHT);
-        let noticed = ReviewPage::new(screen, &plan, 0)
+        let noticed = ReviewPage::new(screen, &plan, &Contents::Empty, 0)
             .unwrap()
             .with_notice(Some("Starting the confirmed installation"));
         let mut said = String::new();
@@ -749,7 +794,7 @@ mod tests {
         }
         let preserved = stored("SERIAL", Basis::default()).preserving();
         let mut glyphs = String::new();
-        ReviewPage::new(screen, &preserved, 0)
+        ReviewPage::new(screen, &preserved, &Contents::Empty, 0)
             .unwrap()
             .emit(screen.bounds(), &mut |draw| {
                 if let Primitive::Glyph { scalar, .. } = draw.primitive {

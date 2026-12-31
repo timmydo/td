@@ -13,7 +13,7 @@
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use td_install::installation_plan::{Destination, Plan, Settings, Storage};
+use td_install::installation_plan::{Candidate, Contents, Destination, Plan, Settings, Storage};
 
 use td_ui::client::{run, App, Client, Handled, KeyboardEvent, Tag};
 use td_ui::font::Font;
@@ -296,7 +296,7 @@ struct Wizard {
     unencrypted: bool,
     reinstall: Option<Destination>,
     page: Page,
-    disks: Vec<Destination>,
+    disks: Vec<Candidate>,
     selected: Option<usize>,
     first: usize,
     detail: usize,
@@ -555,10 +555,7 @@ impl Wizard {
             (_, "Escape") => self.page = Page::Welcome,
             (Page::Destinations, "Return") if self.preserve && self.selected.is_some() => {
                 if !self.reviewing() {
-                    self.reinstall = self
-                        .selected
-                        .and_then(|index| self.disks.get(index))
-                        .cloned();
+                    self.reinstall = self.chosen().map(|listed| &listed.disk).cloned();
                 }
             }
             (Page::Destinations, "Return") if self.selected.is_some() => {
@@ -715,6 +712,23 @@ impl Wizard {
         }
     }
 
+    fn chosen(&self) -> Option<&Candidate> {
+        self.selected.and_then(|index| self.disks.get(index))
+    }
+
+    /// What the reviewed disk was listed as holding. One no longer listed is
+    /// not known to be empty.
+    fn contents(&self) -> &Contents {
+        self.plan
+            .as_ref()
+            .and_then(|plan| {
+                self.disks
+                    .iter()
+                    .find(|listed| listed.disk == *plan.destination())
+            })
+            .map_or(&Contents::Unknown, |listed| &listed.contents)
+    }
+
     /// Whether the shown review offers the other storage, `unencrypted`
     /// or encrypted, before any execute: a fresh device-bound review
     /// offers unencrypted, and one unencrypted by choice offers
@@ -766,7 +780,7 @@ impl Wizard {
             self.notice = Some(missing);
             return;
         }
-        let Some(disk) = self.selected.and_then(|index| self.disks.get(index)) else {
+        let Some(disk) = self.chosen().map(|listed| &listed.disk) else {
             return;
         };
         let [username, hostname, keyboard, zone] = self.draft.values();
@@ -848,8 +862,7 @@ impl Wizard {
                             && self.preserve))
                 {
                     if self.preserve
-                        && self.selected.and_then(|index| self.disks.get(index))
-                            != Some(plan.destination())
+                        && self.chosen().map(|listed| &listed.disk) != Some(plan.destination())
                     {
                         self.withdraw = Some(*plan.nonce());
                         self.unlock_entry = None;
@@ -1150,7 +1163,7 @@ impl Wizard {
                 let selected = self
                     .selected
                     .and_then(|index| self.disks.get(index))
-                    .map_or("-", Destination::name);
+                    .map_or("-", |listed| listed.disk.name());
                 field(&mut state, "selected", selected);
             }
             Page::Settings => {
@@ -1838,10 +1851,11 @@ impl Window {
         // the last and is kept.
         let review = match (&wizard.page, &wizard.plan) {
             (Page::Review, Some(plan)) => {
-                let view = ReviewPage::new(surface, plan, wizard.review_page)
+                let view = ReviewPage::new(surface, plan, wizard.contents(), wizard.review_page)
                     .or_else(|| {
-                        let (_, pages) = ReviewPage::new(surface, plan, 0)?.position();
-                        ReviewPage::new(surface, plan, pages.checked_sub(1)?)
+                        let (_, pages) =
+                            ReviewPage::new(surface, plan, wizard.contents(), 0)?.position();
+                        ReviewPage::new(surface, plan, wizard.contents(), pages.checked_sub(1)?)
                     })
                     .map(|view| view.with_notice(wizard.review_notice));
                 if let Some(view) = &view {
@@ -2124,8 +2138,8 @@ mod tests {
     use std::time::{Duration, Instant};
     use td_install::installation_plan::DestinationObservation;
 
-    fn disk(name: &str) -> Destination {
-        Destination::new(DestinationObservation {
+    fn disk(name: &str) -> Candidate {
+        let disk = Destination::new(DestinationObservation {
             name,
             major: 254,
             minor: 0,
@@ -2137,7 +2151,11 @@ mod tests {
             serial: None,
             wwid: None,
         })
-        .unwrap()
+        .unwrap();
+        Candidate {
+            disk,
+            contents: Contents::Empty,
+        }
     }
 
     /// Takes answers, as the turn loop's ends do, until `page`.
@@ -2223,8 +2241,8 @@ mod tests {
             wizard.selected = Some(0);
             wizard.key("Escape");
             let settings = Settings::new("alice", "tdhost", "us", "Etc/UTC").unwrap();
-            let plan =
-                crate::service::tests::plan(wizard.disks.first().unwrap(), &settings).preserving();
+            let plan = crate::service::tests::plan(&wizard.disks.first().unwrap().disk, &settings)
+                .preserving();
             let nonce = if reviewed { *plan.nonce() } else { [4; 32] };
             wizard.answered(Ok(if reviewed {
                 Answer::Reviewed(Box::new(plan))
@@ -2495,7 +2513,7 @@ mod tests {
         assert_eq!(wizard.notice, Some(REVIEWING));
         assert_eq!(wizard.wanted(), Some(Asked::Review));
         let (disk, settings) = wizard.proposal.clone().unwrap();
-        assert_eq!(Some(&disk), wizard.disks.get(1));
+        assert_eq!(disk, wizard.disks.get(1).unwrap().disk);
         assert_eq!(settings, Settings::new("al", "h", "us", "Etc/UTC").unwrap());
         let plan = reviewed(&wizard);
         wizard.proposal = None;
@@ -2599,7 +2617,7 @@ mod tests {
         }
         assert_eq!(wizard.notice, Some(REVIEWING));
         let (disk, _) = wizard.proposal.clone().unwrap();
-        assert_eq!(Some(&disk), wizard.disks.first());
+        assert_eq!(disk, wizard.disks.first().unwrap().disk);
         assert_eq!(wizard.wanted(), None);
         // The first review is released, not shown, and the second
         // proposal goes after the release.
@@ -3143,7 +3161,7 @@ mod tests {
         front.key("Return", &intake);
         assert_eq!(front.wizard.page, Page::Waiting);
         settle(&mut front, Page::Destinations);
-        assert_eq!(front.wizard.disks, [crate::service::tests::disk()]);
+        assert_eq!(front.wizard.disks, [crate::service::tests::listed()]);
         // Escape keeps the connection; Enter asks it again.
         front.key("Escape", &intake);
         assert!(front.service.is_some());

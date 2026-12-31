@@ -7,6 +7,7 @@ pub mod setting {
     use td_std::prelude::*;
     include!("../../td-disks/src/setting.rs");
 }
+pub mod contents;
 mod disk_name;
 pub mod media;
 pub mod probe;

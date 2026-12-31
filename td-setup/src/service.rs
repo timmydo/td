@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use td_install::installation_plan::{Destination, Plan, Settings, Storage};
+use td_install::installation_plan::{Candidate, Destination, Plan, Settings, Storage};
 use td_install::installation_protocol::{
     self as protocol, Abandon, Failure, Phase, Refusal, Reply, Request, ReviewNonce, State,
 };
@@ -56,7 +56,7 @@ const IDLE_CHECK: Duration = Duration::from_millis(250);
 pub enum Answer {
     Unlock([u8; 32], bool),
     /// Its eligible disks, freshly observed.
-    Destinations(Vec<Destination>),
+    Destinations(Vec<Candidate>),
     /// The time zones it would admit, in ascending order.
     Timezones(Vec<String>),
     /// Its review of a proposal, made while it holds the disk's claim; it
@@ -643,7 +643,9 @@ pub(crate) mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::time::Instant;
-    use td_install::installation_plan::{Basis, Candidates, DestinationObservation, Zones};
+    use td_install::installation_plan::{
+        Basis, Candidates, Contents, DestinationObservation, Zones,
+    };
     use td_install::installation_protocol::RecoveryDigits;
 
     pub(crate) fn disk() -> Destination {
@@ -660,6 +662,13 @@ pub(crate) mod tests {
             wwid: None,
         })
         .unwrap()
+    }
+
+    pub(crate) fn listed() -> Candidate {
+        Candidate {
+            disk: disk(),
+            contents: Contents::Empty,
+        }
     }
 
     pub(crate) fn framed(reply: &Reply) -> Option<Vec<u8>> {
@@ -773,9 +782,9 @@ pub(crate) mod tests {
                 )
                 .preserving(),
             ))),
-            Request::Destinations => {
-                framed(&Reply::Destinations(Candidates::new(vec![disk()]).unwrap()))
-            }
+            Request::Destinations => framed(&Reply::Destinations(
+                Candidates::new(vec![listed()]).unwrap(),
+            )),
             Request::Timezones => framed(&Reply::Timezones(Zones::new(zones()).unwrap())),
             Request::Propose {
                 destination,
@@ -1007,11 +1016,17 @@ pub(crate) mod tests {
         service.destinations().unwrap();
         assert!(service.pending());
         assert!(service.destinations().is_err());
-        assert_eq!(answer(&mut service), Ok(Answer::Destinations(vec![disk()])));
+        assert_eq!(
+            answer(&mut service),
+            Ok(Answer::Destinations(vec![listed()]))
+        );
         assert!(!service.pending());
         // The connection serves again, and other requests too.
         service.destinations().unwrap();
-        assert_eq!(answer(&mut service), Ok(Answer::Destinations(vec![disk()])));
+        assert_eq!(
+            answer(&mut service),
+            Ok(Answer::Destinations(vec![listed()]))
+        );
         service.timezones().unwrap();
         assert!(service.destinations().is_err());
         assert_eq!(answer(&mut service), Ok(Answer::Timezones(zones())));
@@ -1132,7 +1147,10 @@ pub(crate) mod tests {
         let socket = fake("idle", protocol::GREETING, 1, listing);
         let mut service = Service::connect(&socket).unwrap();
         service.destinations().unwrap();
-        assert_eq!(answer(&mut service), Ok(Answer::Destinations(vec![disk()])));
+        assert_eq!(
+            answer(&mut service),
+            Ok(Answer::Destinations(vec![listed()]))
+        );
         // Nothing is asked, yet the close arrives.
         assert!(answer(&mut service).is_err());
     }
