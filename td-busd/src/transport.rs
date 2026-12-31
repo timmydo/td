@@ -30,8 +30,8 @@ use crate::lineage::{
 use crate::message;
 use crate::policy;
 use crate::registry::{
-    Bus, Credentials, DescriptorCharge, Descriptors, Outbox, Overflow, PortalActivation,
-    PortalRequested, QueuedFrame, Rejected, Released, Routing,
+    Bus, Credentials, DescriptorCharge, DescriptorError, Descriptors, Outbox, Overflow,
+    PortalActivation, PortalRequested, QueuedFrame, Rejected, Released, Routing,
 };
 use crate::sys::{self, PeerCredential};
 use crate::wire::{WireError, Writer};
@@ -889,6 +889,7 @@ pub struct Connection<'a> {
     /// earned the right to send anything else.
     unique: Option<String>,
     admission: Alloc,
+    owners: allocation::Budget,
     /// Bytes read and not yet consumed — by the handshake before BEGIN, by the
     /// framer after it.
     inbox: Vec<u8>,
@@ -1214,6 +1215,8 @@ impl<'a> Connection<'a> {
         let shares = quota
             .try_share_of(&key)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let owners = allocation::Budget::root_in(&quota.storage, usize::MAX, usize::MAX)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         let outbox = bus.outbox_for(stream, Arc::clone(&shares.queued));
         Ok(Connection {
             shake: Handshake::new(identified.authentication, guid),
@@ -1226,6 +1229,7 @@ impl<'a> Connection<'a> {
             outbox,
             unique: None,
             admission: Alloc::UNLIMITED,
+            owners,
             chunk: [0; READ_CHUNK],
             inbox: Vec::new(),
             freight: Vec::new(),
@@ -1641,7 +1645,12 @@ impl<'a> Connection<'a> {
             None
         } else {
             let claimed = std::mem::take(&mut self.freight);
-            Some(Descriptors::new(claimed, charge).ok_or(Ended::InvalidFreight)?)
+            Some(
+                Descriptors::new(&self.owners, claimed, charge).map_err(|error| match error {
+                    DescriptorError::InvalidCharge => Ended::InvalidFreight,
+                    DescriptorError::NoMemory => Ended::NoInboxMemory,
+                })?,
+            )
         };
 
         // A message type this version does not know is IGNORED, which the
@@ -3410,7 +3419,13 @@ impl<'a> Connection<'a> {
                 bytes
             };
             let frame = match descriptors.as_ref() {
-                Some(descriptors) => QueuedFrame::carrying(bytes, descriptors.clone()),
+                Some(descriptors) => {
+                    let Ok(copy) = descriptors.try_clone() else {
+                        missed = missed.saturating_add(1);
+                        continue;
+                    };
+                    QueuedFrame::carrying(bytes, copy)
+                }
                 None => QueuedFrame::plain(bytes),
             };
             let _ = self.deliver_frame(&subscriber.outbox, frame);
@@ -6690,7 +6705,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_freight_or_argument_growth_allows_the_next_sender() {
+    fn refused_freight_arguments_or_owner_allow_the_next_sender() {
         use std::sync::atomic::Ordering;
 
         let quota = Quota::new();
@@ -6720,7 +6735,7 @@ mod tests {
         .encode()
         .unwrap();
 
-        for attempts in [0, 2, usize::MAX] {
+        for (attempts, owners) in [(0, 1), (2, 1), (usize::MAX, 0), (usize::MAX, 1)] {
             let (mut client, server) = UnixStream::pair().unwrap();
             let mut sender =
                 Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances)
@@ -6735,8 +6750,11 @@ mod tests {
                 call.len()
             );
             drop(attached);
-            // The bytes fit. Refuse the descriptor vector, then refuse
-            // argument growth after charging the admitted descriptor.
+            // The bytes fit. Refuse the descriptor vector, argument
+            // growth, then shared ownership after decoding the call.
+            sender.owners = allocation::Budget::with_reservation_limit(usize::MAX, owners).unwrap();
+            let storage = sender.owners.try_clone().unwrap();
+            let baseline = storage.used();
             sender.inbox = Vec::with_capacity(call.len());
             sender.freight = Vec::new();
             sender.admission = Alloc::new(attempts);
@@ -6746,10 +6764,11 @@ mod tests {
                     result => break result,
                 }
             };
-            if attempts != usize::MAX {
+            if attempts != usize::MAX || owners == 0 {
                 assert_eq!(recipient.frames_pending(), 0, "{result:?}");
                 assert!(matches!(result, Err(Ended::NoInboxMemory)), "{result:?}");
-                let held = usize::from(attempts != 0);
+                // A refused owner already consumed and closed the freight.
+                let held = usize::from(attempts == 2);
                 assert_eq!(sender.freight.len(), held);
                 assert_eq!(share.load(Ordering::Acquire), held);
                 assert_eq!(quota.queued_fds.load(Ordering::Acquire), held);
@@ -6758,6 +6777,7 @@ mod tests {
                 assert!(result.unwrap());
                 assert_eq!(recipient.frames_pending(), 1);
                 let frame = recipient.take().unwrap();
+                assert!(storage.used() > baseline);
                 let (forwarded, _) = message::decode(&frame.bytes, 1).unwrap();
                 assert_eq!(forwarded.fields.sender, sender.unique.as_deref());
                 assert_eq!(forwarded.args().len(), 8);
@@ -6768,6 +6788,7 @@ mod tests {
                 drop(frame);
                 recipient.finished(size, 1);
             }
+            assert_eq!(storage.used(), baseline);
             drop(sender);
             assert_eq!(quota.queued_fds.load(Ordering::Acquire), 0);
             assert_eq!(share.load(Ordering::Acquire), 0);
@@ -6919,9 +6940,12 @@ mod tests {
             assert_eq!(bus.pending_replies(), 1);
             caller.outbox.push(vec![42]).unwrap();
             let (charge, _) = quota.take_fds(&callee.key, 1).unwrap().into_halves();
-            let descriptors =
-                Descriptors::new(vec![fs::File::open("/dev/null").unwrap().into()], charge)
-                    .unwrap();
+            let descriptors = Descriptors::new(
+                &callee.owners,
+                vec![fs::File::open("/dev/null").unwrap().into()],
+                charge,
+            )
+            .unwrap();
             let frame = descriptor_return(&first, 7, 8);
             let (reply, _) = message::decode(&frame, 1).unwrap();
             callee.admission = Alloc::new(attempts);
@@ -7623,9 +7647,12 @@ mod tests {
             caller.outbox.push(vec![42]).unwrap();
             if reply_with_fd {
                 let (charge, _) = quota.take_fds(&callee.key, 1).unwrap().into_halves();
-                let descriptors =
-                    Descriptors::new(vec![fs::File::open("/dev/null").unwrap().into()], charge)
-                        .unwrap();
+                let descriptors = Descriptors::new(
+                    &allocation::Budget::new(usize::MAX).unwrap(),
+                    vec![fs::File::open("/dev/null").unwrap().into()],
+                    charge,
+                )
+                .unwrap();
                 let frame = descriptor_return(&first, 7, 8);
                 let (reply, _) = message::decode(&frame, 1).unwrap();
                 callee.admission = Alloc::new(1);
@@ -14990,8 +15017,10 @@ mod tests {
                 let fd: OwnedFd = file.into();
                 fds.push(fd);
             }
-            let descriptors = Descriptors::new(fds, charge).expect("matching descriptor charge");
-            let copies = [descriptors.clone(), descriptors];
+            let descriptors =
+                Descriptors::new(&allocation::Budget::new(usize::MAX).unwrap(), fds, charge)
+                    .expect("matching descriptor charge");
+            let copies = [descriptors.try_clone().unwrap(), descriptors];
             for (copy, descriptors) in copies.into_iter().enumerate() {
                 let (client, server) = UnixStream::pair().expect("socketpair");
                 clients.push(client);
@@ -15204,7 +15233,9 @@ mod tests {
             let fd: OwnedFd = file.into();
             fds.push(fd);
         }
-        let descriptors = Descriptors::new(fds, charge).expect("matching descriptor charge");
+        let descriptors =
+            Descriptors::new(&allocation::Budget::new(usize::MAX).unwrap(), fds, charge)
+                .expect("matching descriptor charge");
         let (client, server) = UnixStream::pair().expect("socketpair");
         let outbox = bus.outbox_for(server, quota.try_share_of(key).unwrap().queued);
         bus.join(&outbox, this_uid(), pid).expect("join the holder");

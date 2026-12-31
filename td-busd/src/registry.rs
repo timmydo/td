@@ -231,19 +231,40 @@ struct DescriptorOwner {
 /// One message's ordered descriptor array. Cloning shares ownership; it does
 /// not call `dup`, and each `sendmsg` still installs a distinct array in its
 /// recipient as SCM_RIGHTS requires.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Descriptors {
-    owner: Arc<DescriptorOwner>,
+    owner: allocation::BudgetShared<DescriptorOwner>,
+}
+
+#[derive(Debug)]
+pub(crate) enum DescriptorError {
+    InvalidCharge,
+    NoMemory,
 }
 
 impl Descriptors {
-    pub(crate) fn new(fds: Vec<OwnedFd>, charge: DescriptorCharge) -> Option<Self> {
+    pub(crate) fn new(
+        storage: &allocation::Budget,
+        fds: Vec<OwnedFd>,
+        charge: DescriptorCharge,
+    ) -> Result<Self, DescriptorError> {
         let owner = DescriptorOwner { fds, charge };
         if owner.fds.len() != owner.charge.count() || owner.fds.len() > MAX_OUTGOING_FDS {
-            return None;
+            return Err(DescriptorError::InvalidCharge);
         }
-        Some(Self {
-            owner: Arc::new(owner),
+        let retained = owner
+            .fds
+            .capacity()
+            .checked_mul(std::mem::size_of::<OwnedFd>())
+            .ok_or(DescriptorError::NoMemory)?;
+        allocation::BudgetShared::with_retained_bytes(storage, owner, retained)
+            .map(|owner| Self { owner })
+            .map_err(|_| DescriptorError::NoMemory)
+    }
+
+    pub fn try_clone(&self) -> Result<Self, allocation::BudgetError> {
+        Ok(Self {
+            owner: self.owner.try_clone()?,
         })
     }
 
@@ -3008,6 +3029,41 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_storage_counts_capacity_until_the_last_recipient() {
+        let total = Arc::new(AtomicUsize::new(0));
+        let make = |storage: &allocation::Budget, capacity| {
+            let mut fds = Vec::with_capacity(capacity);
+            fds.push(std::fs::File::open("/dev/null").unwrap().into());
+            let charge = DescriptorCharge::take(&total, 1, MAX_OUTGOING_FDS).unwrap();
+            Descriptors::new(storage, fds, charge)
+        };
+        let probe = allocation::Budget::new(usize::MAX).unwrap();
+        let single = make(&probe, 1).unwrap();
+        let one = probe.used();
+        drop(single);
+        let storage = allocation::Budget::new(one).unwrap();
+        let baseline = storage.used();
+        // Identical descriptor count, but a second slot cannot fit.
+        assert!(matches!(make(&storage, 2), Err(DescriptorError::NoMemory)));
+        assert_eq!(total.load(Ordering::Acquire), 0);
+        assert_eq!(storage.used(), baseline);
+
+        let first = make(&storage, 1).unwrap();
+        let second = first.try_clone().unwrap();
+        drop(first);
+        assert_eq!(storage.used(), one);
+        assert!(matches!(make(&storage, 1), Err(DescriptorError::NoMemory)));
+        assert_eq!(total.load(Ordering::Acquire), 1);
+        let mut numbers = [0; MAX_OUTGOING_FDS];
+        assert_eq!(second.raw(&mut numbers).len(), 1);
+        drop(second);
+        assert_eq!(storage.used(), baseline);
+        drop(make(&storage, 1).unwrap());
+        assert_eq!(total.load(Ordering::Acquire), 0);
+        assert_eq!(storage.used(), baseline);
+    }
+
+    #[test]
     fn descriptor_owner_must_fit_the_writer_and_release_its_charge() {
         let total = Arc::new(AtomicUsize::new(0));
         let mut numbers = [0; MAX_OUTGOING_FDS];
@@ -3020,12 +3076,16 @@ mod tests {
             }
             let charge = DescriptorCharge::take(&total, count, MAX_OUTGOING_FDS + 1).unwrap();
             let expected: Vec<_> = fds.iter().map(AsRawFd::as_raw_fd).collect();
-            let result = Descriptors::new(fds, charge);
+            let result =
+                Descriptors::new(&allocation::Budget::new(usize::MAX).unwrap(), fds, charge);
             if count > MAX_OUTGOING_FDS {
-                assert!(result.is_none(), "accepted {count} attachments");
+                assert!(
+                    matches!(result, Err(DescriptorError::InvalidCharge)),
+                    "accepted {count} attachments"
+                );
             } else {
                 let descriptors = result.unwrap();
-                let last = descriptors.clone();
+                let last = descriptors.try_clone().unwrap();
                 drop(descriptors);
                 assert_eq!(total.load(Ordering::Acquire), count);
                 let used = last.raw(&mut numbers);
@@ -3049,8 +3109,12 @@ mod tests {
             let file = std::fs::File::open("/dev/null").expect("/dev/null");
             let fd: OwnedFd = file.into();
             let total = Arc::new(AtomicUsize::new(1));
-            let descriptors = Descriptors::new(vec![fd], DescriptorCharge::new(total, 1))
-                .expect("one descriptor and one charge");
+            let descriptors = Descriptors::new(
+                &allocation::Budget::new(usize::MAX).unwrap(),
+                vec![fd],
+                DescriptorCharge::new(total, 1),
+            )
+            .expect("one descriptor and one charge");
             if let Err(rejected) = outbox.push_frame(QueuedFrame::carrying(vec![0], descriptors)) {
                 panic!("descriptor frame {which} refused: {:?}", rejected.why);
             }
@@ -3058,6 +3122,7 @@ mod tests {
         let file = std::fs::File::open("/dev/null").expect("/dev/null");
         let fd: OwnedFd = file.into();
         let descriptors = Descriptors::new(
+            &allocation::Budget::new(usize::MAX).unwrap(),
             vec![fd],
             DescriptorCharge::new(Arc::new(AtomicUsize::new(1)), 1),
         )
@@ -3096,6 +3161,7 @@ mod tests {
         }
         let received = Arc::new(AtomicUsize::new(1));
         let descriptors = Descriptors::new(
+            &allocation::Budget::new(usize::MAX).unwrap(),
             vec![std::fs::File::open("/dev/null").unwrap().into()],
             DescriptorCharge::new(Arc::clone(&received), 1),
         )
@@ -3148,6 +3214,7 @@ mod tests {
         let file = std::fs::File::open("/dev/null").expect("/dev/null");
         let fd: OwnedFd = file.into();
         let descriptors = Descriptors::new(
+            &allocation::Budget::new(usize::MAX).unwrap(),
             vec![fd],
             DescriptorCharge::new(Arc::new(AtomicUsize::new(1)), 1),
         )

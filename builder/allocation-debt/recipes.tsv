@@ -218,8 +218,8 @@ recipes/src/recipes/td-btrfs.rs	allocating-conversion	1
 recipes/src/recipes/td-btrfs.rs	allocation-macro	2
 recipes/src/recipes/td-btrfs.rs	unchecked-growth-or-clone	7
 recipes/src/recipes/td-busd-test.rs	allocation-macro	4
-recipes/src/recipes/td-busd.rs	allocation-macro	3
-recipes/src/recipes/td-busd.rs	unchecked-growth-or-clone	6
+recipes/src/recipes/td-busd.rs	allocation-macro	2
+recipes/src/recipes/td-busd.rs	unchecked-growth-or-clone	5
 recipes/src/recipes/td-charset-notice.rs	allocation-macro	1
 recipes/src/recipes/td-compositor.rs	allocation-macro	4
 recipes/src/recipes/td-compositor.rs	unchecked-growth-or-clone	5

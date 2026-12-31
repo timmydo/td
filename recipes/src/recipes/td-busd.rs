@@ -3,7 +3,6 @@ use crate::types::{Recipe, Step};
 
 const MAIN_RS: &str = include_str!("../../../td-busd/src/main.rs");
 const MODULES: &[(&str, &str)] = &[
-    ("allocation", include_str!("../../../td-alloc/src/lib.rs")),
     (
         "app_policy",
         include_str!("../../../td-busd/src/app_policy.rs"),
@@ -67,11 +66,8 @@ fn declared_modules() -> Vec<&'static str> {
 pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
-    let [directory, facade, compile_facade] = crate::shared::direct_td_std(rustc);
-    let mut steps = vec![
-        directory,
-        facade,
-        compile_facade,
+    let mut steps = crate::shared::allocation_sources();
+    steps.extend([
         Step::WriteFile {
             path: "{src}/org.tdlinux.tabs.json".into(),
             content: include_str!("../../../td-busd/src/org.tdlinux.tabs.json").into(),
@@ -85,7 +81,7 @@ pub fn recipe() -> Recipe {
             content: MAIN_RS.into(),
             exec: false,
         },
-    ];
+    ]);
     for (name, source) in MODULES {
         steps.push(Step::WriteFile {
             path: format!("{{src}}/{name}.rs"),
@@ -93,40 +89,85 @@ pub fn recipe() -> Recipe {
             exec: false,
         });
     }
-    steps.push(
-        target_rustc(
-            "{src}",
-            rustc,
-            &[
-                "--extern",
-                "td_std={root}/libtd_std.rlib",
-                "--edition",
-                "2021",
-                "--cfg",
-                "feature=\"target-recipe\"",
-                "-C",
-                "opt-level=s",
-                "--target",
-                "x86_64-unknown-linux-gnu",
-                "-C",
-                "target-feature=+crt-static",
-                "-C",
-                "relocation-model=static",
-                "-C",
-                "panic=abort",
-                "-o",
-                "{out}/bin/td-busd",
-                "{src}/main.rs",
-            ],
-        )
-        .env("SOURCE_DATE_EPOCH", "1"),
-    );
-    steps.push(Step::Require {
-        paths: vec!["{out}/bin/td-busd".into()],
-        exec: true,
-    });
-    steps.push(split_target_debug("{out}"));
-    steps.push(Step::assert_static(&["{out}/bin/td-busd"]));
+    for args in [
+        &[
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=s",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "panic=abort",
+            "--crate-type",
+            "rlib",
+            "--crate-name",
+            "td_std",
+            "-o",
+            "{root}/libtd_std.rlib",
+            "{src}/td-std/src/lib.rs",
+        ][..],
+        &[
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=s",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "panic=abort",
+            "--crate-type",
+            "rlib",
+            "--crate-name",
+            "td_alloc",
+            "--extern",
+            "td_std={root}/libtd_std.rlib",
+            "-o",
+            "{root}/libtd_alloc.rlib",
+            "{src}/td-alloc/src/owned.rs",
+        ],
+        &[
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=s",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "panic=abort",
+            "--extern",
+            "td_alloc={root}/libtd_alloc.rlib",
+            "-L",
+            "dependency={root}",
+            "--cfg",
+            "feature=\"target-recipe\"",
+            "-o",
+            "{out}/bin/td-busd",
+            "{src}/main.rs",
+        ],
+    ] {
+        steps.push(target_rustc("{src}", rustc, args).env("SOURCE_DATE_EPOCH", "1"));
+    }
+    steps.extend([
+        Step::Require {
+            paths: vec!["{out}/bin/td-busd".into()],
+            exec: true,
+        },
+        split_target_debug("{out}"),
+        Step::assert_static(&["{out}/bin/td-busd"]),
+    ]);
 
     Recipe::mesboot("td-busd", "0.1")
         .build_root()

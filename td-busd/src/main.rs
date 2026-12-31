@@ -30,12 +30,8 @@
 //! registration methods still do their work, because the flag withdraws the
 //! answer and not the request.
 
-#[allow(
-    dead_code,
-    reason = "only the shared allocation helpers the broker uses are needed"
-)]
-#[cfg_attr(not(feature = "target-recipe"), path = "../../td-alloc/src/lib.rs")]
-mod allocation;
+use td_alloc as allocation;
+
 #[allow(
     dead_code,
     reason = "the shared application policy's other includers read the parts the broker does not"
@@ -436,7 +432,6 @@ fn main() {
 
 #[cfg(test)]
 const SOURCES: &[(&str, &str)] = &[
-    ("allocation", include_str!("../../td-alloc/src/lib.rs")),
     ("app_policy", include_str!("app_policy.rs")),
     ("main", include_str!("main.rs")),
     ("auth", include_str!("auth.rs")),

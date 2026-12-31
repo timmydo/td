@@ -3,11 +3,18 @@
 version = 4
 
 [[package]]
+name = "td-alloc"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
 name = "td-busd"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
  "td-source-scan",
- "td-std",
 ]
 
 [[package]]

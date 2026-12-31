@@ -676,11 +676,15 @@ An unexpected method before Hello keeps its name only if a checked
 copy succeeds. Otherwise the log still identifies a message before
 Hello. A complete message claims the accumulated freight according
 to its `UNIX_FDS`.
-The shared owner keeps this ordered array of `OwnedFd` values. Its
-length must fit the existing 64-descriptor limit and match the bus
-charge. Each writer borrows the numbers into a reusable 64-slot buffer
-for `sendmsg`. The last owner closes the descriptors before releasing
-the charge.
+The ordered array of `OwnedFd` values must fit the existing
+64-descriptor limit and match the bus charge. Before routing, the
+connection's budget admits the shared owner and the full capacity of
+that array. A refusal closes the descriptors, releases both charges and
+disconnects the sender without queuing a frame or recording a call.
+Broadcast recipients share that owner without allocating another array.
+Each writer borrows the numbers into a reusable 64-slot buffer for
+`sendmsg`. The last owner closes the descriptors before releasing the
+bus charge and returning the reserved storage.
 The `h`-index bounds check is in the codec. `wire.rs` refuses
 an index at or past the count `decode` was given, so a body value naming a
 descriptor that did not arrive is a decode failure rather than a lookup.

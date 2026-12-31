@@ -10,7 +10,7 @@ license = "MIT"
 clippy-all-targets = true
 
 [dependencies]
-td-std = { path = "../td-std" }
+td-alloc = { path = "../td-alloc" }
 
 # The source-pinning tests strip comments through td-source-scan.
 # Dev-only: the recipe compiles src/main.rs with a direct rustc and no
