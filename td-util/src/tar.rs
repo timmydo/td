@@ -23,11 +23,14 @@ Extract or create a tar or gzip-compressed tar archive. Combined flags (-xzf, -c
 are supported; unsupported options are errors.\n\
 \n\
 Extraction:\n\
+-f - reads standard input, so a folder goes to another machine with\n\
+  tar -cf - DIR | ssh HOST 'tar -xf -'\n\
 Each MEMBER selects a relative name and its descendants. Missing names and\n\
 selected hard links fail. New implicit parents are private with MEMBER.\n\
 An archive may be of any size and count, as far as the disk holds it; a name may\n\
 be 1 MiB long. -z checks the whole archive before it extracts any of it, except\n\
-from a pipe, which can be read only once.\n\
+from a pipe, standard input's included, which can be read only once. One cut off\n\
+is an error all the same, after what came before the cut was extracted.\n\
 Modes honor the process umask; special permission bits are stripped.\n\
 Directory modes and mtimes are restored after extraction.\n\
 Paths may not escape the destination or traverse symlink ancestors.\n\
@@ -117,8 +120,14 @@ fn extract(
     members: &[&str],
 ) -> Result<u8, String> {
     let archive = archive
-        .filter(|s| !s.is_empty() && *s != "-")
-        .ok_or_else(|| "-f requires an archive filename (stdin is unsupported)".to_string())?;
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "-x needs -f ARCHIVE, or -f - for standard input".to_string())?;
+    let from_stdin = archive == "-";
+    let archive = if from_stdin {
+        "standard input"
+    } else {
+        archive
+    };
     let dest = Path::new(directory.unwrap_or("."));
     if !dest.is_dir() {
         return Err(format!(
@@ -152,12 +161,17 @@ fn extract(
             select,
         )
     };
+    let file = if from_stdin {
+        io::stdin().as_fd().try_clone_to_owned().map(File::from)
+    } else {
+        crate::gz::open(archive)
+    }
+    .map_err(|e| format!("read {archive}: {e}"))?;
     if gzip {
-        // Before anything is written: a damaged archive leaves nothing.
-        let file = crate::gz::verified(archive)?;
+        // Before anything is written: a damaged file leaves nothing.
+        let file = crate::gz::verified(file, archive)?;
         crate::gz::read_through(file, archive, extract)?;
     } else {
-        let file = File::open(archive).map_err(|e| format!("open {archive}: {e}"))?;
         extract(&mut BufReader::new(file))?;
     }
     for (member, seen) in members.iter().zip(found) {

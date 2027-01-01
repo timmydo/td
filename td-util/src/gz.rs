@@ -180,27 +180,20 @@ fn expand(input: &mut dyn Read, out: &mut dyn Write) -> Result<(), String> {
     }
 }
 
-/// The gzip file `path`, found whole: every member's checksum holds. The
-/// file is opened once, so what was checked is what is read. A pipe, which
-/// gives its bytes once, is not checked here.
-pub fn verified(path: &str) -> Result<std::fs::File, String> {
-    let mut file = open(path).map_err(|e| format!("read {path}: {e}"))?;
-    verify(&mut file, path)?;
-    Ok(file)
-}
-
-/// Checks `file` from where it stands, and leaves it there.
-fn verify(file: &mut std::fs::File, path: &str) -> Result<(), String> {
+/// The gzip `file`, called `path` in errors, found whole from where it stands
+/// and left there: every member's checksum holds, and what was checked is what
+/// is read. A pipe, which gives its bytes once, is not checked here.
+pub fn verified(mut file: std::fs::File, path: &str) -> Result<std::fs::File, String> {
     if let Ok(start) = file.stream_position() {
-        expand(file, &mut std::io::sink()).map_err(|e| format!("decompress {path}: {e}"))?;
+        expand(&mut file, &mut std::io::sink()).map_err(|e| format!("decompress {path}: {e}"))?;
         file.seek(std::io::SeekFrom::Start(start))
             .map_err(|e| format!("read {path}: {e}"))?;
     }
-    Ok(())
+    Ok(file)
 }
 
 /// `path` for reading; a directory is refused here, not at its first read.
-fn open(path: &str) -> std::io::Result<std::fs::File> {
+pub fn open(path: &str) -> std::io::Result<std::fs::File> {
     let file = std::fs::File::open(path)?;
     if file.metadata()?.is_dir() {
         return Err(std::io::ErrorKind::IsADirectory.into());
@@ -426,7 +419,7 @@ mod tests {
         let path = root.join("a.gz");
         let path = path.to_str().unwrap();
         std::fs::write(path, crate::deflate::gzip(b"checked", 6)).unwrap();
-        let file = verified(path).unwrap();
+        let file = verified(open(path).unwrap(), path).unwrap();
         std::fs::write(root.join("b"), crate::deflate::gzip(b"another", 6)).unwrap();
         std::fs::rename(root.join("b"), path).unwrap();
         let mut read = Vec::new();
@@ -446,7 +439,7 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
         let mut file = open(path).unwrap();
         file.seek(std::io::SeekFrom::Start(6)).unwrap();
-        verify(&mut file, path).unwrap();
+        let mut file = verified(file, path).unwrap();
         assert_eq!(file.stream_position().unwrap(), 6);
     }
 }

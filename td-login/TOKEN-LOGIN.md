@@ -755,9 +755,18 @@ attention, hardware approval and session unlock retain their local input
 requirements.
 
 td-sshd has no subsystem, so no SFTP and no modern `scp`. A file moves
-through a command's stdin or stdout (`td-ssh/DESIGN.md` §6), as the
-authenticated account with its ordinary filesystem permissions, under the
-same key admission as a shell session.
+through a command's stdin or stdout, as the authenticated account with its
+ordinary filesystem permissions, under the same key admission as a shell
+session. To copy a folder to the account's home on a td machine, and from
+it:
+
+```text
+tar -cf - DIR | ssh HOST 'tar -xf -'
+ssh HOST 'tar -cf - DIR' | tar -xf -
+```
+
+Files already there are replaced. `td-ssh/DESIGN.md` §6, "Moving files",
+says what the status proves, and how to copy a single file.
 
 On a desktop, the primary account can authorize
 remote Ed25519 keys in its own `~/.ssh/authorized_keys`. td-sshd resolves

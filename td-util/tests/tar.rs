@@ -149,7 +149,6 @@ fn rejects_unsupported_or_ambiguous_arguments() {
         vec!["tar"],
         vec!["tar", "-cf", "new.tar"],
         vec!["tar", "-xf"],
-        vec!["tar", "-xf", "-"],
         vec!["tar", "-xxf", "a"],
         vec!["tar", "-xf", "a", "-f", "b"],
         vec!["tar", "-xf", "a", "-C", "missing"],
@@ -319,6 +318,111 @@ fn creates_archives_its_own_extraction_restores() {
             fs::metadata(d.join(&into).join("plain")).unwrap().ino()
         );
     }
+}
+
+/// Runs `args` in `dir` with `bytes` on a pipe as its standard input.
+fn fed(dir: &Path, args: &[&str], bytes: &[u8]) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_td-util"))
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // One that refuses early closes the pipe: its status tells.
+    let _ = child.stdin.take().unwrap().write_all(bytes);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_folder_goes_from_one_tar_to_another_through_a_pipe() {
+    let d = TempDir::new("td-util-tar-pipeline").unwrap();
+    let long = tree(&d);
+    for (out, pack, unpack) in [("plain", "-cf", "-xf"), ("compressed", "-czf", "-xzf")] {
+        fs::create_dir(d.join(out)).unwrap();
+        let mut sender = Command::new(env!("CARGO_BIN_EXE_td-util"))
+            .current_dir(&*d)
+            .args(["tar", pack, "-", "src"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let received = Command::new(env!("CARGO_BIN_EXE_td-util"))
+            .current_dir(&*d)
+            .args(["tar", unpack, "-", "-C", out])
+            .stdin(sender.stdout.take().unwrap())
+            .output()
+            .unwrap();
+        assert!(sender.wait().unwrap().success());
+        assert!(received.status.success(), "{received:?}");
+        for name in ["plain", "tool", "near", "far", "empty"] {
+            same(&d.join("src"), &d.join(out).join("src"), name);
+        }
+        let deep = format!("nested/{long}/inner");
+        same(&d.join("src"), &d.join(out).join("src"), &deep);
+    }
+}
+
+#[test]
+fn an_archive_cut_off_on_standard_input_is_status_2() {
+    let d = TempDir::new("td-util-tar-cut").unwrap();
+    fs::create_dir(d.join("t")).unwrap();
+    fs::write(d.join("t/a"), vec![b'a'; 700]).unwrap();
+    fs::write(d.join("t/b"), b"b").unwrap();
+    for (out, pack, unpack) in [("plain", "-cf", "-xf"), ("compressed", "-czf", "-xzf")] {
+        fs::create_dir(d.join(out)).unwrap();
+        let packed = run(&d, &["tar", pack, "-", "t"]);
+        assert!(packed.status.success(), "{packed:?}");
+        let whole = packed.stdout;
+        let args = ["tar", unpack, "-", "-C", out];
+        // Each block boundary of the plain one, where a cut looks tidiest, and
+        // between them; each byte of the compressed one, its checksum included.
+        let step = if unpack == "-xf" { 256 } else { 1 };
+        for cut in (0..whole.len()).step_by(step) {
+            let result = fed(&d, &args, &whole[..cut]);
+            assert_eq!(result.status.code(), Some(2), "{out} at {cut}: {result:?}");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.starts_with("tar: "), "{out} at {cut}: {stderr}");
+        }
+        let result = fed(&d, &args, &whole);
+        assert!(result.status.success(), "{result:?}");
+    }
+}
+
+#[test]
+fn a_compressed_file_on_standard_input_is_checked_before_it_is_extracted() {
+    let d = TempDir::new("td-util-tar-redirected").unwrap();
+    fs::write(d.join("input.tar"), archive("bin/tool")).unwrap();
+    assert!(run(&d, &["gzip", "input.tar"]).status.success());
+    let mut bytes = fs::read(d.join("input.tar.gz")).unwrap();
+    let crc = bytes.len() - 8;
+    bytes[crc] ^= 1;
+    fs::write(d.join("bad.tar.gz"), bytes).unwrap();
+    for (name, whole) in [("bad.tar.gz", false), ("input.tar.gz", true)] {
+        fs::create_dir(d.join("out")).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_td-util"))
+            .current_dir(&*d)
+            .args(["tar", "-xzf", "-", "-C", "out"])
+            .stdin(fs::File::open(d.join(name)).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(if whole { 0 } else { 2 }));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(stderr.contains("decompress standard input: "), !whole);
+        assert_eq!(d.join("out/bin/tool").exists(), whole);
+        fs::remove_dir_all(d.join("out")).unwrap();
+    }
+}
+
+#[test]
+fn extraction_without_an_archive_names_the_way_to_standard_input() {
+    let d = TempDir::new("td-util-tar-no-archive").unwrap();
+    let result = fed(&d, &["tar", "-x"], &archive("bin/tool"));
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("-f - "), "{stderr}");
+    assert!(!d.join("bin").exists());
 }
 
 #[test]

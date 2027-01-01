@@ -527,17 +527,25 @@ the image ships neither client, and it was the largest parser of an authenticate
 input. A file moves through a command, with its status the answer: `ssh h 'cat > f' < f`
 and `ssh h cat f > f`, one file at a time, bounded by nothing but the disk. Only the near
 side's status says the bytes all arrived: a link that drops gives the far `cat` an end of
-input and status 0. So a tree goes up as an archive made on the sending side, copied as
-one step and unpacked as a second once the first said 0, `ssh h 'cat > a.tar'` then
-`ssh h tar -xf a.tar`, within `td-util tar`'s limits. A tree comes down as one step,
-`ssh h tar -cf - -C dir . > a.tar`, whole only once `ssh` said 0, since the far `tar`'s
-status is its own and a dropped link is the near side's failure, and then only if the
-near side could write `a.tar`: a full disk there leaves the status the far side's, as
-OpenSSH's does. `tar -xf a.tar` then refuses an archive without its end, so extracting
-with td's `tar` checks that too.
-`tar -c` stores files, directories and symlinks, and `tar --help` says what else. Git over
-`ssh` is the same `exec`. A stock `scp`, `sftp` or `rsync` from another machine fails,
-by a refused subsystem or a program not found.
+input and status 0. A folder moves as an archive through a pipe, up with
+
+    tar -cf - DIR | ssh h 'tar -xf -'
+
+and down with `ssh h 'tar -cf - DIR' | tar -xf -`. An archive carries its own end and
+td's `tar -x` refuses one without it, with status 2, so the pipeline's status, which is
+its last command's, is 0 only for an archive that arrived whole: not after a dropped link,
+nor after an error of a sending td `tar`, which then writes no end. A sender's status 1,
+for a file that changed while it was stored, is lost to the pipe and only its note is
+seen; another system's `tar` may also end an archive that leaves out a file it could not
+read, so look at what the sender wrote or set the shell's `pipefail`. What came before a
+failure is already extracted, and existing files were replaced: give `-C` a new directory
+where that matters. Where nothing may be extracted from an incomplete archive, copy it as a
+file first and run `tar -xf` once that said 0. Down into a file,
+`ssh h 'tar -cf - DIR' > a.tar`, needs that second step to be believed: a full disk on the
+near side leaves the status the far side's, as OpenSSH's does.
+`tar -c` stores files, directories and symlinks, and `tar --help` says what else and the
+limits. Git over `ssh` is the same `exec`. A stock `scp`, `sftp` or `rsync` from another
+machine fails, by a refused subsystem or a program not found.
 
 **`ssh` command line.** `ssh [options] [user@]host [command...]` and
 `ssh://[user@]host[:port]`. Options: `-F -G -i -l -n -N -o -p -q -t -T -v -V`; `-4` and

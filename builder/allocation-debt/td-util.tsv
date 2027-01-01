@@ -21,7 +21,7 @@ td-util/src/gen_init_cpio.rs	allocating-conversion	3
 td-util/src/gen_init_cpio.rs	allocation-macro	25
 td-util/src/gen_init_cpio.rs	unchecked-growth-or-clone	2
 td-util/src/gz.rs	allocating-conversion	14
-td-util/src/gz.rs	allocation-macro	20
+td-util/src/gz.rs	allocation-macro	19
 td-util/src/gz.rs	unchecked-growth-or-clone	3
 td-util/src/hwcheck.rs	allocating-conversion	14
 td-util/src/hwcheck.rs	allocation-macro	21
