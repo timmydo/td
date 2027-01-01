@@ -201,6 +201,7 @@ use counted::{hash, tally};
 pub(crate) mod counted {
     use std::cell::Cell;
     std::thread_local! {
+        pub static CALLS: Cell<u64> = const { Cell::new(0) };
         /// Slots probed.
         pub static PROBED: Cell<u64> = const { Cell::new(0) };
         /// Every hash starts at one slot.

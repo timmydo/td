@@ -987,11 +987,7 @@
         return s.id;
     }
     function contains(id,child) {
-        while(child!==null) {
-            if(child===id) return true;
-            child=native("parent",child);
-        }
-        return false;
+        return child!==null && native("contains",child,id);
     }
     const shadowHosts=new WeakTable(), shadowRoots=new WeakTable();
     function shadowHost(id) {
@@ -1000,13 +996,10 @@
     }
     function treeRoot(id,composed) {
         for(;;) {
-            let parent=native("parent",id);
-            if(parent===null) {
-                const host=composed && shadowHost(id);
-                if(!host)return id;
-                parent=receiver(host);
-            }
-            id=parent;
+            const top=native("treeRoot",id);
+            const host=composed && shadowHost(top);
+            if(!host)return top;
+            id=receiver(host);
         }
     }
     function connectedNode(id) {return treeRoot(id,true)===root;}
@@ -1456,8 +1449,7 @@
             }]);
         }
         observe(target,options=undefined) {
-            const s=observer(this);
-            nodeId(target);
+            const s=observer(this), id=nodeId(target);
             const o=options ?? create(null);
             if(typeof o!=="object" && typeof o!=="function")
                 throw new BadReceiver("Expected observer options");
@@ -1475,6 +1467,7 @@
             const characterData=chars===undefined ? charOld!==undefined : !!chars;
             if(!(attributes || characterData || children) || (!attributes && (filter || attrOld))
                 || (!characterData && charOld)) throw new BadReceiver("Invalid observer options");
+            native("observed",id);
             const table=bucket(registrations,target), prior=apply(get,table,[s]);
             if(prior) prior.active=false;
             else {
@@ -1518,8 +1511,9 @@
         apply(weakSet,listLengths,[list,length]);
         return list;
     }
-    function visitRegistrations(id,visit) {
-        for(let at=id;at!==null;at=native("parent",at)) {
+    function visitRegistrations(id,path,visit) {
+        for(let i=0;i<path.length/2;i++) {
+            const at=tagId(path,i);
             const node=apply(get,wrappers,[at]);
             if(!node) continue;
             function check(r) {
@@ -1533,12 +1527,17 @@
     function queueRecord(i) {
         const id=native("record",i,"target");
         if(id===null) return;
+        const path=native("ancestors",id);
+        if(!path.length)return;
         const type=native("record",i,"type"), name=native("record",i,"name");
         const interested=new MapType();
         let removed=null, matched=false;
-        visitRegistrations(id,r=>{
+        visitRegistrations(id,path,r=>{
             if(r.subtree && type==="childList") {
-                removed ??= recordNodes(i,"removed");
+                if(!removed) {
+                    removed=recordNodes(i,"removed");
+                    for(let j=0;j<lengthOf(removed);j++)native("observed",nodeId(removed[j]));
+                }
                 for(let j=0;j<lengthOf(removed);j++)
                     apply(put,bucket(transient,removed[j]),[r,r]);
             }
@@ -1613,7 +1612,7 @@
         // A sole text child becomes observable through removedNodes.
         if(args[0]==="setText") {
             let observable=false, replace=false;
-            visitRegistrations(args[1],r=>{
+            visitRegistrations(args[1],native("ancestors",args[1]),r=>{
                 if(r.children || r.subtree) replace=true;
                 if(r.characterData) observable=true;
             });
@@ -2053,35 +2052,32 @@
         return node;
     }
     function candidates(id,kind,list,only) {
-        const stack=nullArray([id],null);
+        const slots=native("candidates",id);
+        if(!slots.length)return;
+        const stack=nullArray([{__proto__:null,slots,index:0}],null);
         while(stack.length) {
-            const at=stack[stack.length-1];
-            stack.length--;
-            const type=native("kind",at);
-            if(type===1 && native("namespaceURI",at)===htmlURI) {
-                const name=native("localName",at);
-                if(hasScripts && kind==="added" && name==="script")
-                    addedScript(at,apply(get,wrappers,[at]));
-                const def=apply(get,registry,[name]);
-                if(def && (!only || def===only)) {
-                    const node=wrap(at), instance=apply(weakGet,instances,[node]);
-                    if(!instance && kind!=="removed") list[list.length]={__proto__:null,node,def};
-                    else if(instance===def && kind!=="upgrade") {
-                        const active=kind==="added";
-                        if(active!==!!apply(weakGet,attached,[node])) {
-                            apply(weakSet,attached,[node,active]);
-                            const fn=active?def.connected:def.disconnected;
-                            if(fn) list[list.length]={__proto__:null,node,fn,args:[]};
-                        }
+            const frame=stack[stack.length-1];
+            const at=tagId(frame.slots,frame.index++);
+            if(at===null) {stack.length--;continue;}
+            const name=native("localName",at);
+            if(hasScripts && kind==="added" && name==="script")
+                addedScript(at,apply(get,wrappers,[at]));
+            const def=apply(get,registry,[name]);
+            if(def && (!only || def===only)) {
+                const node=wrap(at), instance=apply(weakGet,instances,[node]);
+                if(!instance && kind!=="removed") list[list.length]={__proto__:null,node,def};
+                else if(instance===def && kind!=="upgrade") {
+                    const active=kind==="added";
+                    if(active!==!!apply(weakGet,attached,[node])) {
+                        apply(weakSet,attached,[node,active]);
+                        const fn=active?def.connected:def.disconnected;
+                        if(fn) list[list.length]={__proto__:null,node,fn,args:[]};
                     }
                 }
             }
-            if(type===1 || type===9 || type===11)
-                for(let child=native("lastChild",at,1);child!==null;child=native("previous",child,1))
-                    stack[stack.length]=child;
             const wrapper=apply(get,wrappers,[at]);
             const shadow=wrapper && apply(weakGet,shadowRoots,[wrapper]);
-            if(shadow) stack[stack.length]=nodeId(shadow);
+            if(shadow)stack[stack.length]={__proto__:null,slots:native("candidates",nodeId(shadow)),index:0};
         }
     }
     function flushCustom(list) {

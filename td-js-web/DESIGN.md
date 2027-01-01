@@ -1963,7 +1963,10 @@ record limits. An overflow triggers a full snapshot and drops
 observer records and transient registrations for edits beyond the
 limit until publication clears the queue.
 
-A weak map keyed by wrapper owns registrations. Observers keep
+A 1024-bit per-page filter marks ordinary and transient registration
+slots before publication. The native ancestor walk skips unmarked
+slots. Collisions, disconnection, expiry and slot reuse can only
+add candidates. A weak map keyed by wrapper owns registrations. Observers keep
 weak references to their targets for disconnect, pruning dead
 references as their lists grow. A queued record retains its target,
 sibling and node list wrappers through the checkpoint. Subtree
@@ -1994,6 +1997,14 @@ hold 64 live roots. A root has its own fragment children, selectors,
 innerHTML, host and mode. Ordinary selectors, contains and parent
 links stop at the root. Connectivity and getRootNode with composed
 set follow the host. A shadow root itself cannot be inserted.
+The binding walks one tree at a time for containment and root
+queries. It returns packed slots for inclusive observer ancestry
+and for the possible custom elements, scripts and hosts in tree
+order. The private setup closure enters a host's shadow tree before
+its light children when gathering reactions. No author callback
+runs during the walk. Each visit checks cancellation and costs
+fuel, including the name bytes and host checks for candidates.
+
 A host and its root share a collection group and the native ancestry
 check prevents cycles even in a compound insertion.
 

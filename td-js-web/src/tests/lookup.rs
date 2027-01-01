@@ -1,4 +1,74 @@
 use super::*;
+
+#[test]
+fn dom_walks_do_not_cross_the_binding_per_node() {
+    use crate::dom::counted::CALLS;
+    let mut p = page(
+        &format!(
+            "<main>{}{}<i id=leaf></i>",
+            "<p>plain</p>".repeat(1000),
+            "<div>".repeat(150)
+        ),
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const leaf=document.getElementById("leaf");
+        const changes=new MutationObserver(()=>{});
+        changes.observe(document.body,{attributes:true,subtree:true});
+    "#,
+    );
+    CALLS.set(0);
+    run(
+        &mut p,
+        r#"
+        customElements.define("x-missing",class extends HTMLElement {});
+        if(!document.body.contains(leaf) || leaf.getRootNode()!==document || !leaf.isConnected)throw 1;
+        leaf.id="changed";
+        if(changes.takeRecords()[0].target!==leaf)throw 2;
+    "#,
+    );
+    let calls = CALLS.get();
+    println!("registration, roots, containment and one observed mutation: {calls} binding calls");
+    assert!(calls < 120, "{calls}");
+}
+
+#[test]
+fn dom_walks_preserve_shadow_order_and_light_tree_observation() {
+    let mut p = page(
+        "<div id=host><x-test id=light></x-test></div><x-test id=after></x-test>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        let log="";
+        const host=document.getElementById("host"), shadow=host.attachShadow({mode:"open"});
+        shadow.innerHTML="<section><x-test id=shadow></x-test></section>";
+        const inner=shadow.firstChild.attachShadow({mode:"open"});
+        inner.innerHTML="<x-test id=nested></x-test>";
+        const child=inner.firstChild;
+        const changes=new MutationObserver(()=>{});
+        changes.observe(host,{subtree:true,attributes:true});
+        class Item extends HTMLElement {
+            connectedCallback(){log+="+"+this.id}
+            disconnectedCallback(){log+="-"+this.id}
+        }
+        customElements.define("x-test",Item);
+        if(log!=="+nested+shadow+light+after")throw 1;
+        child.setAttribute("title","hidden");
+        if(host.contains(child) || shadow.contains(child) || !inner.contains(child) ||
+           changes.takeRecords().length || child.getRootNode()!==inner ||
+           child.getRootNode({composed:true})!==document)throw 2;
+        host.remove();
+        if(log!=="+nested+shadow+light+after-nested-shadow-light" ||
+           child.getRootNode({composed:true})!==host || child.isConnected)throw 3;
+        document.body.appendChild(host);
+        if(log!=="+nested+shadow+light+after-nested-shadow-light+nested+shadow+light")throw 4;
+    "#,
+    );
+}
 use crate::dom::counted::{COLLIDE, PROBED};
 
 #[test]

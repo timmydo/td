@@ -35,6 +35,9 @@ pub(super) struct Dom {
     pub tree: MutableDocument,
     pub epoch: u64,
     shadows: BudgetVec<(NodeId, NodeId)>,
+    /// Slots ever named by an observer, modulo 1024. A possible hit
+    /// still needs the live registration on the wrapper.
+    observed: [u64; 16],
     pub shadow_dirty: bool,
     geometry: crate::Geometry,
     collect_at: usize,
@@ -218,6 +221,10 @@ enum Query {
     Closest,
 }
 
+fn observation(id: NodeId) -> (usize, u64) {
+    ((id.index() / 64) % 16, 1u64 << (id.index() % 64))
+}
+
 // A parsed slot fits in two nine-bit UTF-16 units.
 fn pack_slot(out: &mut BudgetString, id: NodeId) -> Result<(), Termination> {
     let slot = id.index();
@@ -268,6 +275,7 @@ impl Dom {
             class_edits: 0,
             name_edits: 0,
             shadows: BudgetVec::new(tree.budget())?,
+            observed: [0; 16],
             shadow_dirty: false,
             geometry: crate::Geometry::default(),
             collect_at: sweep::threshold(&tree),
@@ -937,6 +945,10 @@ impl Host for Environment<'_> {
         let jobs = call.in_jobs();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        #[cfg(test)]
+        if !is(b"sweep") {
+            counted::CALLS.set(counted::CALLS.get() + 1);
+        }
         if dom.swept || dom.sweeping != is(b"sweep") {
             return Err(Termination::Fault(Fault::Corrupt).into());
         }
@@ -1363,6 +1375,71 @@ impl Host for Environment<'_> {
             let elements = is(b"children");
             let parent = dom.resolve(call.number(1)?)?;
             return dom.child_list(parent, elements, self.host, call);
+        }
+        if is(b"observed") {
+            let id = dom.resolve(call.number(1)?)?;
+            let (word, bit) = observation(id);
+            *dom.observed
+                .get_mut(word)
+                .ok_or(Termination::Fault(Fault::Corrupt))? |= bit;
+            return Ok(Reply::Undefined);
+        }
+        if is(b"treeRoot") || is(b"contains") || is(b"ancestors") {
+            let collect = is(b"ancestors");
+            let contains = is(b"contains");
+            let mut id = dom.resolve(call.number(1)?)?;
+            let sought = if contains {
+                Some(dom.resolve(call.number(2)?)?)
+            } else {
+                None
+            };
+            dom.scratch.clear();
+            loop {
+                call.charge(1);
+                check(self.host)?;
+                if collect {
+                    let (word, bit) = observation(id);
+                    if dom.observed.get(word).is_none_or(|seen| seen & bit != 0) {
+                        pack_slot(&mut dom.scratch, id)?;
+                    }
+                } else if sought == Some(id) {
+                    return Ok(Reply::Bool(true));
+                }
+                let Some(parent) = dom.tree.node(id).and_then(|node| node.parent()) else {
+                    break;
+                };
+                id = parent;
+            }
+            if collect {
+                return Ok(Reply::Text(dom.scratch.as_str()));
+            }
+            if contains {
+                return Ok(Reply::Bool(false));
+            }
+            return dom.expose(id);
+        }
+        if is(b"candidates") {
+            let root = dom.resolve(call.number(1)?)?;
+            let doc = dom.tree.document();
+            dom.scratch.clear();
+            let first = doc.node(root).map(|node| (root, node));
+            for (id, node) in first.into_iter().chain(descendants(doc, root)) {
+                check(self.host)?;
+                call.charge(1);
+                let Some(e) = node.element().filter(|e| html(e)) else {
+                    continue;
+                };
+                call.charge(e.name.len() as u32);
+                // Valid custom names contain a dash. Visit ordinary shadow
+                // hosts too so the caller can enter their roots in order.
+                if e.name.as_str() == "script" || e.name.as_str().contains('-') || {
+                    call.charge(dom.shadows.len() as u32);
+                    dom.shadows.iter().any(|&(host, _)| host == id)
+                } {
+                    pack_slot(&mut dom.scratch, id)?;
+                }
+            }
+            return Ok(Reply::Text(dom.scratch.as_str()));
         }
         if is(b"tags") {
             let root = dom.resolve(call.number(1)?)?;
