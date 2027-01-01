@@ -148,8 +148,49 @@ fn valid_attribute(name: &str) -> bool {
         })
 }
 
-fn writable(e: &td_html::document::Element, name: &str, public_input: bool) -> bool {
+fn policy_name(name: &str) -> bool {
+    let name = name.trim_ascii();
+    name.eq_ignore_ascii_case("referrer") || name.eq_ignore_ascii_case("viewport")
+}
+
+fn icon_link(rel: &str) -> bool {
+    if rel.len() > 128 {
+        return false;
+    }
+    let mut icon = false;
+    for token in rel.split_ascii_whitespace() {
+        if token.eq_ignore_ascii_case("icon") {
+            icon = true;
+        } else if !token.eq_ignore_ascii_case("shortcut")
+            && !token.eq_ignore_ascii_case("alternate")
+        {
+            return false;
+        }
+    }
+    icon
+}
+
+fn writable(
+    e: &td_html::document::Element,
+    name: &str,
+    public_input: bool,
+    call: &mut Binding<'_>,
+) -> bool {
     if e.namespace == Namespace::Html {
+        if e.name.as_str() == "meta" && matches!(name, "name" | "content") {
+            return lookup(e, "http-equiv", call).is_none()
+                && lookup(e, "charset", call).is_none()
+                && lookup(e, "name", call).is_none_or(|s| {
+                    call.charge(s.len() as u32);
+                    !policy_name(s)
+                });
+        }
+        if e.name.as_str() == "link" && name == "href" {
+            return lookup(e, "rel", call).is_some_and(|rel| {
+                call.charge(rel.len().min(128) as u32);
+                icon_link(rel)
+            });
+        }
         if super::markup::anchor(e, name) {
             return true;
         }
@@ -171,14 +212,13 @@ fn writable(e: &td_html::document::Element, name: &str, public_input: bool) -> b
             | "charset" | "sandbox" | "allow" | "allowfullscreen" => false,
             "as" | "media" | "sizes" | "imagesizes" | "blocking" | "fetchpriority" | "loading"
             | "decoding" | "preload" | "ismap" | "autoplay" => false,
-            "content" => tag != "meta",
             "type" => !matches!(
                 tag,
                 "input" | "link" | "style" | "source" | "object" | "embed"
             ),
             "name" => match tag {
                 "input" => public_input,
-                "textarea" | "select" | "meta" | "iframe" => false,
+                "textarea" | "select" | "iframe" => false,
                 _ => true,
             },
             // Controls and canvas have their own mutation paths.
@@ -631,7 +671,7 @@ impl Dom {
                         name,
                         "src" | "type" | "async" | "defer" | "integrity" | "crossorigin"
                     );
-                if !writable(e, name, public_input)
+                if !writable(e, name, public_input, call)
                     && !canvas_size
                     && !drawing
                     && !disabled
@@ -694,6 +734,9 @@ impl Dom {
                         return Err(BindingError::Range("Attribute value byte limit exceeded"));
                     }
                     call.charge(self.scratch.len() as u32);
+                    if html("meta") && name == "name" && policy_name(&self.scratch) {
+                        return Err(BindingError::Type("Unsupported metadata name"));
+                    }
                     self.tree
                         .set_attribute(id, name, self.scratch.as_str(), fuel)
                         .map_err(edit)?;

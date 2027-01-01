@@ -54,6 +54,7 @@
                     if(name==="label")proto=HTMLLabelElement.prototype;
                     if(name==="img")proto=HTMLImageElement.prototype;
                     if(name==="source")proto=HTMLSourceElement.prototype;
+                    if(htmlTypes[name])proto=htmlTypes[name].prototype;
                     if(forms && name==="form")proto=forms.form;
                     if(forms && name==="button")proto=forms.button;
                 }
@@ -2451,6 +2452,39 @@
         get alt(){return native("getAttribute",htmlTagId(this,"img"),"alt")??"";}
         set alt(value){edit("setAttribute",htmlTagId(this,"img"),"alt",string(value));}
     }
+    class HTMLSelectElement extends HTMLElement {}
+    class HTMLTextAreaElement extends HTMLElement {}
+    class HTMLOptionElement extends HTMLElement {}
+    class HTMLDivElement extends HTMLElement {}
+    class HTMLBodyElement extends HTMLElement {}
+    class HTMLDialogElement extends HTMLElement {}
+    class HTMLOListElement extends HTMLElement {}
+    class HTMLStyleElement extends HTMLElement {}
+    class HTMLSpanElement extends HTMLElement {}
+    class HTMLHeadElement extends HTMLElement {}
+    class HTMLHtmlElement extends HTMLElement {}
+    class HTMLLinkElement extends HTMLElement {
+        get href(){return reflectedURL(this,"link","href");}
+        set href(value){edit("setAttribute",htmlTagId(this,"link"),"href",string(value));}
+        get rel(){return native("getAttribute",htmlTagId(this,"link"),"rel")??"";}
+    }
+    class HTMLMetaElement extends HTMLElement {
+        get content(){return native("getAttribute",htmlTagId(this,"meta"),"content")??"";}
+        set content(value){edit("setAttribute",htmlTagId(this,"meta"),"content",string(value));}
+        get name(){return native("getAttribute",htmlTagId(this,"meta"),"name")??"";}
+        set name(value){edit("setAttribute",htmlTagId(this,"meta"),"name",string(value));}
+        get httpEquiv(){return native("getAttribute",htmlTagId(this,"meta"),"http-equiv")??"";}
+    }
+    const htmlTypes={__proto__:null,
+        select:HTMLSelectElement,textarea:HTMLTextAreaElement,option:HTMLOptionElement,
+        div:HTMLDivElement,body:HTMLBodyElement,dialog:HTMLDialogElement,ol:HTMLOListElement,
+        style:HTMLStyleElement,span:HTMLSpanElement,head:HTMLHeadElement,html:HTMLHtmlElement,
+        link:HTMLLinkElement,meta:HTMLMetaElement
+    };
+    for(const tag in htmlTypes) {
+        const type=htmlTypes[tag];
+        define(window,type.name,{value:type,configurable:true,writable:true});
+    }
     class HTMLIFrameElement extends HTMLElement {}
     class HTMLInputElement extends HTMLElement {
         get alt(){return native("getAttribute",inputId(this),"alt")??"";}
@@ -2955,7 +2989,11 @@
     apply(put,wrappers,[root,document]);
     const address=native("documentURL");
     if(address!==null) {
-        const location=window.location;
+        const location=window.location, domain=location.hostname;
+        define(Document.prototype,"domain",{__proto__:null,enumerable:true,configurable:true,get(){
+            state(this,Document);
+            return domain;
+        }});
         const exposed={__proto__:null,enumerable:true,get(){
             state(this,Document);
             return location;

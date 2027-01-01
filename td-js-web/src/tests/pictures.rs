@@ -91,6 +91,64 @@ fn images_reflect_live_references_and_source_sets() {
 }
 
 #[test]
+fn favicon_references_use_the_live_base_and_domain_stays_with_the_document() {
+    let baseline = super::isolate::empty_site_bytes();
+    for isolated in [false, true] {
+        let markup = r#"<base href="https://other.test/icons/">
+            <link rel="icon$PAD" id=limit><link rel="icon$PAD " id=over>
+            <link rel="shortcut ICON" href="first.png" id=icon>
+            <link rel="alternate icon" id=alternate>
+            <link rel=stylesheet id=style href="old.css"><link rel="icon stylesheet" id=mixed>
+            <script>
+            const icon=document.getElementById("icon"), alt=document.getElementById("alternate");
+            if(document.domain!=="app.test"||icon.rel!=="shortcut ICON"||
+               icon.href!=="https://other.test/icons/first.png")throw 1;
+            icon.href="icon 2.png";alt.href="/dark.png";
+            const limit=document.getElementById("limit");
+            if(limit.rel.length!==128)throw 6;
+            limit.href="exact.png";
+            for(const [proto,name] of [[HTMLLinkElement.prototype,"href"],[HTMLLinkElement.prototype,"rel"],
+                                      [Document.prototype,"domain"]]){
+                const descriptor=Object.getOwnPropertyDescriptor(proto,name);
+                try{descriptor.get.call(document.body);throw 7}catch(e){if(!(e instanceof TypeError))throw e}
+                if(descriptor.set)try{descriptor.set.call(document.body,"/no");throw 8}catch(e){if(!(e instanceof TypeError))throw e}
+            }
+            if(icon.href!=="https://other.test/icons/icon%202.png")throw 2;
+            document.querySelector("base").remove();
+            if(icon.href!=="https://app.test/path/icon%202.png"||document.domain!=="app.test")throw 3;
+            for(const node of [document.getElementById("style"),document.getElementById("mixed"),
+                               document.getElementById("over"),document.createElement("link")]) {
+                try{node.href="/changed";throw 4}catch(e){if(!(e instanceof TypeError))throw e}
+            }
+            if(Reflect.set(document,"domain","test")||document.domain!=="app.test")throw 5;
+            </script>"#.replace("$PAD",&" ".repeat(124));
+        let (_, _, mut page) = start(&markup, isolated);
+        assert_eq!(page.errors(), 0, "{isolated}");
+        let snap = page.snapshot(&Budget::new(8 << 20).unwrap()).unwrap();
+        for (id, expected) in [
+            ("icon", "icon 2.png"),
+            ("alternate", "/dark.png"),
+            ("limit", "exact.png"),
+            ("style", "old.css"),
+        ] {
+            assert_eq!(
+                snap.node(by_id(&snap, id))
+                    .unwrap()
+                    .element()
+                    .unwrap()
+                    .attribute("href"),
+                Some(expected)
+            );
+        }
+        drop(page);
+        if isolated {
+            super::isolate::release(KEY);
+        }
+        assert_eq!(super::isolate::site_bytes(), baseline);
+    }
+}
+
+#[test]
 fn public_form_edits_update_an_already_cached_collection() {
     for isolated in [false, true] {
         let (_, _, mut page) = start(

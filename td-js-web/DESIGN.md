@@ -755,6 +755,8 @@ document.documentURI and the Location shared by window and document.
 Location exposes the string, origin, protocol, host, hostname,
 port, pathname, query and hash. Without the history grant it is
 read-only with an empty hash. The document referrer is empty.
+Document.domain reads the original hostname. There is no setter or
+origin relaxation.
 
 Node.baseURI, including on the document and detached nodes, uses
 the current document tree. As for td-web links, take the first HTML
@@ -1457,6 +1459,15 @@ follows a reference. The HTML tree keeps the edit for the browser's
 navigation decision, even when the address goes back to its old value.
 Moving or replacing the governing base marks all links as edited.
 
+HTMLMetaElement reads httpEquiv and reflects name and content.
+Those two attributes can change only on ordinary metadata. The
+host preserves declarations with http-equiv or charset and forbids
+changes to or from referrer and viewport names. HTMLLinkElement
+reads rel and resolves href like an anchor. Only an icon link can
+change href, with up to 128 bytes of rel and no tokens beyond icon,
+alternate and shortcut. Picture admission still checks the published
+tree and every icon request.
+
 The exclusions in `dom/nodes.rs` and `dom/markup.rs` throw TypeError.
 They cover resource and routing attributes, nonces and policy inputs.
 Input type, autocomplete, private input names and input value attributes
@@ -1532,6 +1543,9 @@ and mutation limits as classList and id.
 The window exposes self and the node interface constructors for
 instance checks, including HTMLElement, HTMLInputElement and the
 inert HTMLIFrameElement. No child browsing context is created.
+Selects, textareas, options, divs, spans, ordered lists, dialogs,
+style, link, meta, html, head and body elements have their own HTML
+interfaces. An interface check grants no access to control values.
 Node.ownerDocument and Document.defaultView refer to this realm.
 getRootNode follows the live parent chain. Document creates HTML
 elements, text, comments and fragments with createElement,

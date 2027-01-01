@@ -423,6 +423,81 @@ fn inert_tab_index_tracks_the_attribute_and_focusable_defaults() {
 }
 
 #[test]
+fn html_tag_interfaces_follow_the_namespace_on_each_wrapper_path() {
+    let mut p = page(
+        "<select><option>one</option></select><textarea></textarea><svg></svg>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        for (const [name,type] of [
+            ["select",HTMLSelectElement],["textarea",HTMLTextAreaElement],
+            ["option",HTMLOptionElement],["div",HTMLDivElement],["body",HTMLBodyElement],
+            ["dialog",HTMLDialogElement],["link",HTMLLinkElement],["meta",HTMLMetaElement],
+            ["ol",HTMLOListElement],["style",HTMLStyleElement],["span",HTMLSpanElement],
+            ["head",HTMLHeadElement],["html",HTMLHtmlElement]
+        ]) {
+            const node=document.createElement(name.toUpperCase());
+            if(!(node instanceof type)||!(node instanceof HTMLElement)||
+               !(node.cloneNode() instanceof type)||node.constructor!==type)throw name;
+            try{new type();throw 1}catch(e){if(!(e instanceof TypeError))throw e}
+            const parsed=document.querySelector(name);
+            if(parsed && !(parsed instanceof type))throw 2;
+        }
+        const svg=document.createElementNS("http://www.w3.org/2000/svg","style");
+        if(svg instanceof HTMLStyleElement||!(svg instanceof SVGElement))throw 3;
+        const Selected=HTMLSelectElement;
+        window.HTMLSelectElement=function(){};
+        if(!(document.createElement("select") instanceof Selected))throw 4;
+        if(!((document.createElement("constructor")) instanceof HTMLElement))throw 5;
+        if("value" in document.querySelector("textarea"))throw 6;
+    "#,
+    );
+}
+
+#[test]
+fn metadata_reflects_observed_edits_and_keeps_policy_attributes_fixed() {
+    let mut p = page(
+        r#"<meta http-equiv=refresh content=1><meta charset=utf-8><meta name=Referrer content=origin><meta name=viewport content="width=device-width">"#,
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const meta=document.createElement("meta");
+        const obs=new MutationObserver(()=>{});
+        obs.observe(meta,{attributes:true});
+        meta.name="route-name";
+        meta.setAttribute("data-transient","");
+        document.head.append(meta);
+        meta.content="main";
+        const records=obs.takeRecords();
+        if(meta.getAttribute("name")!=="route-name"||meta.content!=="main"||
+           records.length!==3||records[2].attributeName!=="content")throw 1;
+        meta.setAttribute("CONTENT","next");
+        if(document.head.querySelector('meta[name="route-name"]').content!=="next")throw 2;
+        function denied(f){try{f();throw 3}catch(e){if(!(e instanceof TypeError))throw e}}
+        for(const node of document.querySelectorAll('meta')) {
+            if(node===meta)continue;
+            denied(()=>node.name="route");
+            denied(()=>node.content="changed");
+            denied(()=>node.removeAttribute("name"));
+            denied(()=>node.toggleAttribute("content"));
+        }
+        if(document.querySelector("meta").httpEquiv!=="refresh"||meta.httpEquiv!==""||
+           "domain" in document)throw 5;
+        denied(()=>Object.getOwnPropertyDescriptor(HTMLMetaElement.prototype,"httpEquiv").get.call(document.body));
+        denied(()=>meta.name=" ReFeRrEr ");
+        denied(()=>meta.setAttribute("name","viewport"));
+        denied(()=>meta.setAttribute("http-equiv","refresh"));
+        denied(()=>Object.getOwnPropertyDescriptor(HTMLMetaElement.prototype,"content").get.call(document.body));
+        if(meta.name!=="route-name")throw 4;
+    "#,
+    );
+}
+
+#[test]
 fn inert_storage_keeps_navigation_fetches_and_private_fields_fixed() {
     let mut p = page(
         "<input type=password value=hidden autocomplete=current-password>",
