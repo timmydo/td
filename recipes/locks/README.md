@@ -1,9 +1,8 @@
-# Upstream Cargo locks
+# Cargo locks for recipes
 
-Keep this directory in Git even when no recipe uses an upstream crate.
-`td-net feed outdated cargo` scans it, and `auto-land.policy` reserves
-changes here for the owner.
+Every Cargo recipe uses its local crate's `Cargo.lock`. The
+[crate policy](../../DEVELOPMENT.md#crate-manifests-and-locks) rejects
+any Cargo lock or manifest tracked here.
 
-See [Crate pins](../../UPDATING.md#crate-pins) for the lock format and
-[Rust dependency closures](../../UPDATING.md#rust-dependency-closures)
-for the approval rules.
+Keep this directory in Git. `td-net feed outdated cargo` scans it and
+`auto-land.policy` reserves changes here for the owner.

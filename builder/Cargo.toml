@@ -9,11 +9,7 @@ license = "MIT"
 name = "td-builder"
 path = "src/main.rs"
 
-# S1 is the toolchain probe: no dependencies, so the crate compiles OFFLINE in
-# the loop sandbox with nothing fetched. The one dependency is the in-repo,
-# std-only td-engine (path member of this workspace; carries no external crates
-# of its own). Any real dependency still arrives later (S2+) and must be a free
-# crate vendored through the pinned channel (FSDG).
+# The host builder bootstraps offline from this workspace.
 [dependencies]
 td-engine = { path = "../engine" }
 

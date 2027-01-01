@@ -941,8 +941,8 @@ td's fetch service for this launch alone, runs td-mail under your
 Wayland session and stops the service when td-mail exits
 (`applications/host-mode.md#an-unjailed-installed-launch`). It is not
 the jail: td-mail runs as you, with your whole privilege, and nothing
-confines it. It needs cargo and a C compiler (`cc`, `gcc`, or
-`TD_CC_HOME`), and crates.io the first time, for td-net's dependencies:
+confines it. Building it needs Cargo and a C compiler (`cc`, `gcc`, or
+`TD_CC_HOME`). All Cargo dependencies, including td-net's, are local.
 
 ```bash
 ./install-apps

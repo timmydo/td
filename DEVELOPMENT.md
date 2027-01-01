@@ -621,23 +621,25 @@ runs the network suite.
 to more than a roster crate is: their manifests, root Cargo configuration and
 selected graph are pinned in `builder/src/crypto_policy.rs`.
 `td-crypto/DESIGN.md`, "Status and ownership",
-says which crates those are and what each may use. Any new external
-dependency needs principle-2 sign-off (`AGENTS.md`).
+says which crates those are and what each may use.
 
 A new standalone crate joins the gate by EXISTING: `builder/src/crate_policy.rs`
 discovers every `td-*/Cargo.toml` at the repo root and derives the
 dependency-free lock roster from it, and `builder/src/affected.rs` the cargo
 test/clippy commands. The manifest guard permits only local dependencies.
 `crypto_policy.rs` also checks the precise TLS graph.
-Commit the crate's `Cargo.lock` or the gate reds. Besides a
-crate's own directory only the root, the workspace members, `net` and, for a
-recipe's lock, `recipes/locks/NAME/` may hold a `Cargo.toml` or `Cargo.lock`,
-since each of those has a policy that reads it. One that git tracks anywhere
-else is refused, also deeper inside a crate's directory. A test that needs a
-manifest writes it into a temporary directory. A crate wanting
-non-default gating declares it in its own `[package.metadata.td-gate]`; a
-crate that cannot wear the `td-` prefix is an amendment to that discovery
-rule. `td-builder gate-crates cargo-cmds` prints the full host command
+Commit the crate's `Cargo.lock`. Only the workspace root, `net` and
+standalone roster crates may have locks. Workspace members have their
+own manifests and share the root lock. A Cargo recipe must use its
+local crate's lock. The `cargo-test` preflight rejects any other tracked
+`Cargo.toml` or `Cargo.lock`, including one under `recipes/locks/`. Run
+`td-builder gate-crates locks` to check this directly. Tests create any
+manifest or lock fixtures in a temporary directory.
+
+A crate wanting non-default gating declares it in its own
+`[package.metadata.td-gate]`. A crate that cannot wear the `td-` prefix
+requires an amendment to the discovery rule.
+`td-builder gate-crates cargo-cmds` prints the full host command
 list. `test-args` supplies libtest arguments after `--`. A crate may
 also declare `gate-test-args` as a complete additional Cargo test suffix,
 including its own `--` before any libtest arguments. Identical commands

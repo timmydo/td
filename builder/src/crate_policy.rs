@@ -50,8 +50,7 @@ fn dependency_free(lock: &str, text: &str, expected: &LockMembers) -> Result<(),
             if found != *expected {
                 return Err(format!(
                     "{lock} lists {found} packages, expected exactly {expected} (its own path \
-                     members) — it must carry ZERO external crates (AGENTS.md 'Rust code'); \
-                     adding one is a reviewed decision"
+                     members) — it must carry ZERO external crates (AGENTS.md 'Rust code')"
                 ));
             }
         }
@@ -64,8 +63,7 @@ fn dependency_free(lock: &str, text: &str, expected: &LockMembers) -> Result<(),
                     return Err(format!(
                         "{lock} lists package `{name}`, which is neither `{own}` nor a `td-*` \
                          roster crate its manifest depends on by path — it must carry ZERO \
-                         external crates (AGENTS.md 'Rust code'); a dependency outside the \
-                         roster is a reviewed decision"
+                         external crates (AGENTS.md 'Rust code')"
                     ));
                 }
             }
@@ -135,7 +133,7 @@ pub(crate) fn lock_package_names(lock: &str, text: &str) -> Result<Vec<String>, 
         if key == "source" {
             return Err(format!(
                 "{lock} carries an external `source = ` — it must carry ZERO external crates \
-                 (AGENTS.md 'Rust code'); adding one is a reviewed decision"
+                 (AGENTS.md 'Rust code')"
             ));
         }
         if !open || key != "name" {
@@ -495,7 +493,7 @@ fn manifest_path_dependencies(
             return Err(format!(
                 "{name}: dependency line `{line}` is not `NAME = {{ path = \"../NAME\" }}` — \
                  a roster crate may depend only on a sibling roster crate, by that exact \
-                 spelling; anything else is a reviewed decision (AGENTS.md 'Rust code')"
+                 spelling (AGENTS.md 'Rust code')"
             ));
         };
         if dep == name || (name == "net" && dep == "td-engine") {
@@ -946,10 +944,9 @@ pub(crate) fn workspace_members(root: &Path) -> Result<Vec<String>, String> {
     Err("root Cargo.toml has no `members =` line".to_string())
 }
 
-/// A manifest or lock stands only where something holds it to a policy: at
-/// the root, in a roster crate's or workspace member's own directory, in
-/// `net`, and a recipe's lock in `recipes/locks/NAME`. One anywhere else, a
-/// directory inside a crate's included, could list any crate unseen.
+/// Only the workspace root, roster crates and `net` have locks the guard
+/// checks. Workspace members share the root lock. A recipe uses its local
+/// crate's lock so it cannot introduce a second dependency graph.
 fn refuse_stray_manifests(root: &Path, roster: &[GateCrate]) -> Result<(), String> {
     let members = workspace_members(root)?;
     each_manifest(root, &mut |path| {
@@ -957,20 +954,15 @@ fn refuse_stray_manifests(root: &Path, roster: &[GateCrate]) -> Result<(), Strin
             dir == "net"
                 || roster.iter().any(|krate| krate.name == dir)
                 || (file == "Cargo.toml" && members.iter().any(|member| member == dir))
-                || (file == "Cargo.lock"
-                    && dir
-                        .strip_prefix("recipes/locks/")
-                        .is_some_and(|name| !name.contains('/')))
         });
         if held {
             return Ok(());
         }
         Err(format!(
-            "{path}: no rule reads a crate here, so it could bring in code from outside \
-             unseen. Give the crate a `td-*` directory of its own at the root; let a \
-             test write the manifest it needs into a temporary directory; put a recipe's \
-             lock at recipes/locks/NAME/Cargo.lock (DEVELOPMENT.md, \"Crate manifests \
-             and locks\")"
+            "{path}: no rule reads a crate here. Put a td crate in its own top-level \
+             `td-*` directory. Recipes must use the local crate's Cargo.lock. Tests \
+             can create fixtures in a temporary directory (DEVELOPMENT.md, \"Crate \
+             manifests and locks\")"
         ))
     })
 }
@@ -1099,7 +1091,7 @@ pub(crate) fn dependency_free_locks(root: &Path) -> Result<Vec<(String, LockMemb
                 return Err(format!(
                     "{}/Cargo.toml depends on `{dep}`, which is not a `td-*` roster crate — \
                      a roster crate may depend only on a sibling roster crate by path \
-                     (AGENTS.md 'Rust code'); anything else is a reviewed decision",
+                     (AGENTS.md 'Rust code')",
                     krate.name
                 ));
             }
@@ -1455,7 +1447,6 @@ mod tests {
                 "net/Cargo.lock",
                 "version = 4\n[[package]]\nname = \"td-net\"\nversion = \"0.1.0\"\n",
             ),
-            ("recipes/locks/tool/Cargo.lock", ""),
             ("td-a/Cargo.toml", "[package]\nname = \"td-a\"\n"),
             ("td-a/Cargo.lock", ""),
         ] {
@@ -1513,6 +1504,7 @@ mod tests {
             "net/x/Cargo.toml",
             "builder/Cargo.lock",
             "recipes/locks/Cargo.lock",
+            "recipes/locks/tool/Cargo.lock",
             "recipes/locks/tool/Cargo.toml",
             "recipes/locks/tool/x/Cargo.lock",
             // No crate: a lock alone puts nothing on the roster.
@@ -1547,6 +1539,7 @@ mod tests {
         git(&["add", "."]);
         for stray in [
             "outside/Cargo.toml",
+            "recipes/locks/tool/Cargo.lock",
             "td-a/target/x/Cargo.lock",
             ".x/Cargo.toml",
         ] {
@@ -1638,15 +1631,18 @@ mod tests {
         let engine = "[[package]]\nname = \"td-engine\"\n\n[[package]]\nname = \"td-review\"\n";
         assert!(dependency_free(lock, engine, &own(&["td-vm"]))
             .is_err_and(|e| e.contains("`td-engine`")));
-        let sourced = dependency_free(
-            lock,
-            "[[package]]\nname = \"ureq\"\nsource = \"registry+https://example.invalid\"\n",
-            &own(&[]),
-        );
-        assert!(
-            sourced.is_err_and(|e| e.contains("external `source = `")),
-            "a registry crate must red on its source line, before any name check"
-        );
+        // Check sources even when a package has an expected name and count.
+        for (name, source) in [
+            ("ureq", "registry+https://example.invalid"),
+            ("td-review", "registry+https://example.invalid"),
+            ("td-review", "git+https://example.invalid/tool"),
+        ] {
+            let text = format!("[[package]]\nname = \"{name}\"\nsource = \"{source}\"\n");
+            for policy in [own(&[]), LockMembers::Count(1)] {
+                let err = dependency_free(lock, &text, &policy).unwrap_err();
+                assert!(err.contains("external `source = `"), "{err}");
+            }
+        }
         assert!(
             dependency_free(lock, "", &own(&[])).is_err(),
             "an empty lock is not a pass"

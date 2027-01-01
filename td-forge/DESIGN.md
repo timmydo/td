@@ -2148,9 +2148,11 @@ it is. The adapter copies them over the guest's private `/sources` before
 the job starts, and the job finds the crates in `$HOME/.td/crates`, where
 td-feed looks before any registry.
 
-The current recipes use local crates. If a commit pins a crates.io program,
-its lock lives in `recipes/locks/NAME` and its recipe requires exactly the
-locked set of crates. When the snapshot's set is of another lock, the worker
+td's [crate policy](../DEVELOPMENT.md#crate-manifests-and-locks) requires
+local crates. The worker can also prepare a commit that pins a crates.io
+program with a lock at `recipes/locks/NAME/Cargo.lock` before the guest
+checks that policy.
+When the snapshot's set is of another lock, the worker
 lays out the whole of `crate-vendor/NAME` as td-feed leaves it: the crates,
 the package's archive, its lock and the mark that it is complete. The
 adapter puts it in place of the old set, and the kit's td-feed, which has

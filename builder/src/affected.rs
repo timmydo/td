@@ -2795,6 +2795,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("recipes/src/recipes/zlib-x86-64.rs", "recipe-checks");
     assert_target!("recipes/build.rs", "recipe-rs");
     assert_target!("recipes/Cargo.toml", "recipe-rs");
+    // Even a recipe lock added by itself must reach the crate policy.
+    assert_preflight!("recipes/locks/tool/Cargo.lock", "cargo-test");
     // A recipe file can add, remove, or rename a `local_source`/
     // `local_source_trees` declaration, which moves a
     // seed/local-source-roster.txt row (re #469 local-source-roster split) —

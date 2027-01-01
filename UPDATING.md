@@ -62,27 +62,18 @@ It prints three sections, all of them by default:
   updates a re-resolve would take. Packages the image layer already carries
   are not compared: their updates arrive with a newer image tag, which the
   first line reports.
-- `cargo`: every committed Cargo.lock's registry crates against the crates.io
-  index. It lists by name each direct dependency with something newer and
-  each yanked locked version. It shows both the newest semver-compatible
-  release and, marked `(major)`, the newest overall. Transitive crates are
-  counted, not listed: with a semver-compatible release, or only past a
-  major. `--transitive` lists them. A candidate must be a semver release
-  whose `rust_version` the pinned Rust toolchain meets. Semver-compatible is
-  not a promise that `cargo update` takes it: a dependent's own requirement
-  can hold it back. The current locks contain only local packages. If
-  `recipes/locks/*` holds published locks, the check reports only counts
-  and yanks for them because they move with their pins.
+- `cargo` checks registry packages in standalone and recipe locks against
+  the crates.io index. A conforming td tree lists no crates here. If any
+  appear, check the [Rust dependency closures](#rust-dependency-closures).
+  On trees with registry packages the report names outdated direct
+  dependencies and yanked versions. It counts transitive updates and
+  lists them under `--transitive`. A candidate must be a semver release
+  compatible with the pinned Rust toolchain.
 
 It exits 0 when everything is current, 3 when something is behind, and 1
-when a watch could not be answered (1 wins over 3). What no edit to that
-lock alone can move is reported but does not count. That is a transitive
-crate whose only newer release is a new major, and anything in
-`recipes/locks/*` except a yank. A yank counts even there, as a reason to
-look at the pinned crate's newer releases. With none, the yank stays and the
-exit stays 3 until upstream releases: the lock is verbatim, so report it
-rather than editing it. A direct dependency behind a major counts until it
-is ported.
+when a watch could not be answered (1 wins over 3). On trees with external
+crates, a transitive update available only past a major version does
+not count. For published locks under `recipes/locks/` only yanks count.
 
 Read a `-> NEW` as "upstream has released NEW", then decide:
 
@@ -140,7 +131,6 @@ and its licences, Noto's eight faces and their licence), per commit.
    | curl's CA extract | `cacert-DATE.pem.sha256` beside the file |
    | OpenSSH (test-only: td-ssh-test's peer, in no image) | the release notes, `txt/release-X.Y`, in base64 |
    | zlib | zlib.net's release line, and the GitHub release asset's digest |
-   | crates.io | the version's `cksum` in the sparse index |
    | Rust | `xz_hash` in that date's `channel-rust-stable.toml` |
    | GitHub release assets (Nerd Fonts) | the asset's digest |
 
@@ -240,14 +230,6 @@ a driver needs no entry there, only its `CONFIG` line and the lock's diff; a
 test refuses an `=` line the lock did not take, so a symbol under a parent
 that is off, or one this kernel renamed, fails.
 
-## Crate pins
-
-There are no crates.io pins. If one is approved, its recipe must build
-against the published `Cargo.lock`, committed verbatim at
-`recipes/locks/<name>/Cargo.lock`. On a bump, replace that lock with the
-one inside the new `.crate`. Check the new release's MSRV against the
-pinned Rust toolchain.
-
 ## Rust toolchain
 
 A new toolchain can change which syscalls `mail`, `news` and `web` reach: derive
@@ -327,9 +309,8 @@ commit which IDs the kernel would still refuse.
 
 A new `PinDef` names its `version`. Give it exactly one row in
 `recipes/src/source_watches.rs`, or a hold with its reason; the join refuses
-a pin without a watch and a watch without a pin. Choose an index that
-upstream owns: a release directory, a release feed, the crates.io sparse
-index, or the project's Git ref advertisement
+a pin without a watch and a watch without a pin. Choose a release
+directory, a release feed or a Git ref advertisement owned by upstream
 (`https://HOST/OWNER/REPO.git/info/refs?service=git-upload-pack`, pattern
 `refs/tags/v{}`). Then confirm `td-feed outdated pins` reads it as
 `current`. A watch-only edit moves no pinned byte, which is why the table
@@ -386,15 +367,13 @@ ships, and is a reviewed decision of its own.
 
 # Rust dependency closures
 
-Every new upstream crate a lock gains is an external dependency under
-`AGENTS.md` principle 2: the commit calls it out and carries the owner's
-sign-off. That includes any future `recipes/locks/*`. Compare each lock's
-crate names before and after a bump and ask before pushing. A crate that
-landed without sign-off gets it in a later commit naming the crate and
-the commit that added it.
-
-All current Cargo targets, including the build tools and td-net, have
-only local dependencies.
+td builds no external Rust crates. The [Rust toolchain](#rust-toolchain)
+has its own pins. Every Cargo recipe uses the local package's lock.
+If a lock gains a registry or Git source, remove the external dependency
+and regenerate the affected lock offline. Check the result with
+`td-builder gate-crates locks`. The
+[manifest and lock rules](DEVELOPMENT.md#crate-manifests-and-locks)
+apply to build tools, tests and target packages alike.
 
 # Filter lists
 

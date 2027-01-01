@@ -1018,11 +1018,13 @@ Engine edits still select net-test, check-engine, recipe-rs and unscoped
 recipe-checks.
 
 Recipe sources scope the same way, beside crate paths or alone. A recipe
-file reaches its own recipe and the recipes whose code names its module,
-a file a recipe embeds (a `.mk`, a patch, a fixture) reaches that recipe,
-and `recipes/locks/<dir>/` reaches the recipes whose cargo lock lies
-there; each reached recipe then reaches the recipes naming its module, in
-turn. The gate runs the checks whose closure, including the builds their
+file reaches its own recipe and the recipes whose code names its module.
+A file a recipe embeds (a `.mk`, a patch, a fixture) reaches that recipe.
+Each reached recipe in turn reaches the recipes naming its module.
+The Cargo preflight rejects a tracked lock under `recipes/locks/` even
+when no recipe reads it.
+
+The gate runs the checks whose closure, including the builds their
 runner declares, holds a reached recipe. A `td-awk` recipe edit therefore
 runs only the checks that build `td-awk`. Anything else under `recipes/` —
 the shared modules, the evaluator, `build.rs` — is

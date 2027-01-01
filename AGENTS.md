@@ -107,14 +107,14 @@ keeps these invariants:
    sandbox or adding an undeclared input.
 2. **Avoid external dependencies.** An external dependency is code from
    outside this repository. Get explicit sign-off before adding one and call
-   it out in the landing commit. The dependency-free Rust surfaces should
-   remain pure `std` plus td's own crates: a sibling `td-*` crate in this
-   repository, depended on by path as td-ui is, is not external and needs no
-   sign-off. Code two crates need lives in one such crate, not in a copy per
-   consumer. Cryptography is not exempt: td may write its own primitives, and
-   a crypto library is an external dependency like any other. New ones live
-   in `td-primitives`, small enough to audit, under the rules its design
-   states.
+   it out in the landing commit. **No external Rust crates.** Rust code
+   in host tools, recipes and tests may depend only on the pinned
+   toolchain's libraries and td-owned crates from this repository.
+   Changing this rule requires an owner-approved crate policy amendment.
+   A sibling `td-*` path dependency needs no sign-off. Put code two
+   crates need in one such crate. The same rules apply to cryptography.
+   New primitives live in `td-primitives`, small enough to audit, under
+   the rules its design states.
 3. **Avoid shell.** Prefer dependency-free Rust. Existing recipe shell is not
    precedent for new control-plane or target logic.
 4. **Migrations are atomic.** Cut over completely and delete the old mechanism

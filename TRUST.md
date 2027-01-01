@@ -431,19 +431,21 @@ Every other recipe that runs rustc directly builds there too, but
 td-link-test, which builds outside it to prove td-link needs no GCC or
 binutils, and the root's `objcopy` splits its companions.
 
-Every current Cargo recipe builds from this checkout and its local path
-dependencies. Builds run offline. Registry sources would require fixed
-outputs selected by committed `Cargo.lock` checksums. Git dependencies
-require explicit sign-off and a fixed-output representation pinned by commit
-and archive hash. Build scripts, proc macros, C, and assembly may use only
+In both build graphs, Rust dependencies are limited to td-owned crates
+from this checkout and the pinned toolchain's libraries. This covers
+transitive, build and test dependencies. Registry, Git and vendored
+third-party crates are forbidden. Every Cargo recipe builds offline
+using its local crate's lock. `DEVELOPMENT.md`, "Crate manifests and
+locks", specifies the checks.
+
+Build scripts, proc macros, C, and assembly may use only
 td-built tools, the pinned Rust toolchain and, for C and assembly, the
 Debian build root's compiler and archiver. New td-owned shipped userland
 should be Rust built with that toolchain.
 
 The static `td-https` and `td-mta` recipes each stage their own source and
 the local crates in their standalone lock. Their server, HTTP, ACME and
-transport code uses td-crypto over td-tls. All td-owned crates, including
-td-net, have only local Cargo dependencies.
+transport code uses td-crypto over td-tls.
 The gateway target has no mail service or database client input.
 `td-crypto/DESIGN.md` specifies the host and portable checks.
 
