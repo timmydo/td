@@ -1011,26 +1011,32 @@
     }
     function connectedNode(id) {return treeRoot(id,true)===root;}
     function childId(node) {
-        if(apply(weakGet,shadowHosts,[node])) throw new Failure("Cannot insert a shadow root","HierarchyRequestError");
-        return nodeId(node);
+        const s=nodeState(node);
+        if(s.kind===Document || apply(weakGet,shadowHosts,[node]))
+            throw new Failure("Cannot insert a document or shadow root","HierarchyRequestError");
+        return s.id;
     }
     function detach(id) {
         const parent=native("parent",id);
         if(parent!==null) edit("remove",parent,id);
     }
-    function copyNode(source,deep){
-        const id=nodeId(source);
-        if(id===root||apply(weakGet,shadowHosts,[source]))
+    function copyNode(source,deep,target){
+        const s=nodeState(source), id=s.id;
+        if(s.kind===Document||apply(weakGet,shadowHosts,[source]))
             throw new Failure("Unsupported node copy","NotSupportedError");
-        const copy=native("copyNode",id,deep?1:0), node=wrap(copy);
-        if(defined)upgradeTree(copy);
+        const doc=target||nodeDocument(id);
+        const copy=native("copyNode",id,deep?1:0), node=createdIn(doc,copy);
+        if(defined && doc===document)upgradeTree(copy);
         return node;
     }
     class Node extends EventTarget {
         constructor() {throw new BadReceiver("Illegal constructor");}
-        get ownerDocument() {return nodeId(this)===root?null:document;}
+        get ownerDocument() {
+            const s=nodeState(this);
+            return s.kind===Document?null:nodeDocument(s.id);
+        }
         cloneNode(deep=false){return copyNode(this,deep);}
-        get nodeType() {return native("kind",nodeId(this));}
+        get nodeType() {const s=nodeState(this);return s.kind===Document?9:native("kind",s.id);}
         getRootNode(options=undefined) {
             const id=nodeId(this);
             let composed=false;
@@ -1041,7 +1047,7 @@
             }
             return wrap(treeRoot(id,composed));
         }
-        get nodeName() {return native("name",nodeId(this));}
+        get nodeName() {const s=nodeState(this);return s.kind===Document?"#document":native("name",s.id);}
         get nodeValue() {
             const s=nodeState(this);
             return character(s) ? native("text",s.id) : null;
@@ -1050,8 +1056,14 @@
             const s=nodeState(this), data=value==null?"":string(value);
             if(character(s)) edit("setText",s.id,data);
         }
-        get textContent() {return native("text",nodeId(this));}
-        set textContent(value) {edit("setText",nodeId(this),value==null?"":string(value));}
+        get textContent() {
+            const s=nodeState(this);
+            return s.kind===Document?null:native("text",s.id);
+        }
+        set textContent(value) {
+            const s=nodeState(this), text=value==null?"":string(value);
+            if(s.kind!==Document)edit("setText",s.id,text);
+        }
         get childNodes(){return childList(this,"childNodes");}
         get parentNode() {return wrap(native("parent",nodeId(this)));}
         get parentElement() {return wrap(native("parentElement",nodeId(this)));}
@@ -1059,7 +1071,12 @@
         get lastChild() {return wrap(native("lastChild",nodeId(this),0));}
         get previousSibling() {return wrap(native("previous",nodeId(this),0));}
         get nextSibling() {return wrap(native("next",nodeId(this),0));}
-        get isConnected() {return connectedNode(nodeId(this));}
+        get isConnected() {
+            const top=treeRoot(nodeId(this),true);
+            if(top===root)return true;
+            const wrapper=hasInert && apply(get,wrappers,[top]);
+            return !!wrapper && nodeState(wrapper).kind===Document;
+        }
         contains(node) {
             const id=nodeId(this);
             if(!arguments.length) throw new BadReceiver("Expected a node");
@@ -1591,7 +1608,8 @@
         return result;
     }
     function edit(...args) {
-        if(!watching && !defined && !hasScripts) return mutate(args);
+        if(args[0]==="setHTML" && nodeDocument(args[1])!==document)args[0]="parseHTML";
+        if(!watching && !defined && !hasScripts && !hasInert) return mutate(args);
         // A sole text child becomes observable through removedNodes.
         if(args[0]==="setText") {
             let observable=false, replace=false;
@@ -1600,13 +1618,14 @@
                 if(r.characterData) observable=true;
             });
             if(replace) native("firstChild",args[1],0);
-            else if(!observable && (!defined || native("firstChild",args[1],1)===null))
+            else if(!observable && !hasInert && (!defined || native("firstChild",args[1],1)===null))
                 return mutate(args);
         }
         const start=native("recordCount");
         try {return mutate(args);}
         finally {
             const end=native("recordCount");
+            if(hasInert) maintainOwners(start,end);
             if(watching) for(let i=start;i<end;i++) queueRecord(i);
             if(defined || hasScripts) elementRecords(start,end,args[0]==="setHTML");
         }
@@ -2908,6 +2927,90 @@
             define(window,type.name,{value:type,configurable:true,writable:true});
         }
     }
+    let hasInert=false;
+    function nodeDocument(id) {
+        if(!hasInert)return document;
+        const top=apply(get,wrappers,[treeRoot(id,true)]);
+        if(!top)return document;
+        const s=nodeState(top);
+        return s.kind===Document?top:s.owner||document;
+    }
+    // A subtree inherits its document from its root. Only its detached
+    // root needs a remembered owner. Moving it releases that reference.
+    function maintainOwners(start,end) {
+        for(let i=start;i<end;i++) {
+            const target=native("record",i,"ownerTarget");
+            if(target===-1)continue;
+            const owner=target===null?document:nodeDocument(target);
+            if(owner!==document)for(let j=0;;j++) {
+                const id=native("record",i,"removed",j);
+                if(id===null)break;
+                if(native("parent",id)===null)nodeState(wrap(id)).owner=owner;
+            }
+            for(let j=0;;j++) {
+                const id=native("record",i,"knownAdded",j);
+                if(id===null)break;
+                const node=id!==-1 && apply(get,wrappers,[id]);
+                if(node && native("parent",id)!==null)nodeState(node).owner=null;
+            }
+        }
+    }
+    function createdIn(doc,id) {
+        const node=wrap(id);
+        if(doc!==document)nodeState(node).owner=doc;
+        return node;
+    }
+    function inertDocument(markup) {
+        // No observer can see this tree yet. Avoid custom element reactions.
+        const html=nodeResult(native("element",root,"html"));
+        nodeResult(native("parseHTML",html,"innerHTML",markup));
+        const id=native("newFragment",root);
+        nodeResult(native("insert",id,html,-1));
+        const doc=create(Document.prototype);
+        register(doc,id,Document);
+        apply(put,wrappers,[id,doc]);
+        hasInert=true;
+        return doc;
+    }
+    function setTitle(scope,text) {
+        let id=native("titleTarget",scope);
+        if(id===undefined)return;
+        if(id===null) {
+            const head=native("head",scope);
+            if(head===null)return;
+            id=nodeResult(native("element",scope,"title"));
+            edit("insert",head,id,-1);
+        } else if(id===false) {
+            const svg=native("firstChild",scope,1);
+            const first=native("firstChild",svg,0);
+            id=nodeResult(native("elementNS",scope,"title",svgURI));
+            edit("insert",svg,id,first===null?-1:first);
+        }
+        edit("setText",id,text);
+    }
+    const parsers=new WeakTable();
+    class DOMParser {
+        constructor(){apply(weakSet,parsers,[this,DOMParser]);}
+        parseFromString(markup,type) {
+            if(apply(weakGet,parsers,[this])!==DOMParser)throw new BadReceiver("Illegal invocation");
+            if(arguments.length<2)throw new BadReceiver("Expected markup and type");
+            const text=string(markup);
+            if(string(type)!=="text/html")throw new BadReceiver("Expected text/html");
+            return inertDocument(text);
+        }
+    }
+    class DOMImplementation {
+        constructor(){throw new BadReceiver("Illegal constructor");}
+        createHTMLDocument(title) {
+            if(apply(weakGet,parsers,[this])!==DOMImplementation)throw new BadReceiver("Illegal invocation");
+            const text=title===undefined?undefined:string(title);
+            const doc=inertDocument("");
+            if(text!==undefined)setTitle(nodeId(doc),text);
+            return doc;
+        }
+    }
+    for(const type of [DOMParser,DOMImplementation])
+        define(window,type.name,{value:type,configurable:true,writable:true});
     let readyState="interactive";
     function createdHTML(node) {
         const local=native("localName",nodeId(node));
@@ -2919,82 +3022,76 @@
         return def?upgradeOne(node,def,true):node;
     }
     class Document extends ParentNode {
+        get implementation() {
+            const s=state(this,Document);
+            if(!s.owner) {
+                s.owner=create(DOMImplementation.prototype);
+                apply(weakSet,parsers,[s.owner,DOMImplementation]);
+            }
+            return s.owner;
+        }
         get activeElement() {
             const id=state(this,Document).id;
+            if(id!==root)return wrap(native("body",id)??native("firstChild",id,1));
             const active=native("window","active");
             if(active!==null && !forms.blocked(active))return wrap(active);
-            return wrap(native("body")??native("firstChild",id,1));
+            return wrap(native("body",id)??native("firstChild",id,1));
         }
         get currentScript() {
-            state(this,Document);
-            return wrap(native("currentScript"));
+            return state(this,Document).id===root?wrap(native("currentScript")):null;
         }
-        get defaultView() {state(this,Document);return window;}
-        get readyState() {state(this,Document);return readyState;}
+        get defaultView() {return state(this,Document).id===root?window:null;}
+        get readyState() {return state(this,Document).id===root?readyState:"complete";}
         createComment(data) {
             const id=state(this,Document).id;
             if(!arguments.length) throw new BadReceiver("Expected comment text");
-            return wrap(native("newComment",id,string(data)));
+            return createdIn(this,native("newComment",id,string(data)));
         }
         importNode(node,deep=false){
             state(this,Document);
-            return copyNode(node,deep);
+            return copyNode(node,deep,this);
         }
         createDocumentFragment() {
-            return wrap(native("newFragment",state(this,Document).id));
+            return createdIn(this,native("newFragment",state(this,Document).id));
         }
         constructor() {throw new BadReceiver("Illegal constructor");}
         createElement(name) {
             const id=state(this,Document).id;
             if(!arguments.length) throw new BadReceiver("Expected an element name");
-            return createdHTML(wrap(nodeResult(native("element",id,string(name)))));
+            const node=createdIn(this,nodeResult(native("element",id,string(name))));
+            return id===root?createdHTML(node):node;
         }
         createElementNS(namespace,name) {
             const id=state(this,Document).id;
             if(arguments.length<2) throw new BadReceiver("Expected namespace and name");
             const uri=namespace==null?"":string(namespace), qualified=string(name);
-            const node=wrap(nodeResult(native("elementNS",id,qualified,uri)));
-            return uri===htmlURI?createdHTML(node):node;
+            const node=createdIn(this,nodeResult(native("elementNS",id,qualified,uri)));
+            return uri===htmlURI && id===root?createdHTML(node):node;
         }
         createTextNode(data) {
             const id=state(this,Document).id;
             if(!arguments.length) throw new BadReceiver("Expected text");
-            return wrap(native("newText",id,string(data)));
+            return createdIn(this,native("newText",id,string(data)));
         }
         querySelector(selector) {return select("first",state(this,Document).id,arguments);}
         querySelectorAll(selector) {return select("all",state(this,Document).id,arguments);}
         getElementsByClassName(name){state(this,Document);return tags(this,arguments,"class");}
         getElementsByName(name){state(this,Document);return tags(this,arguments,"name");}
         getElementsByTagName(name) {state(this,Document);return tags(this,arguments);}
-        getElementById(id) {state(this,Document);return wrap(native("id",string(id)));}
-        get documentElement() {return wrap(native("firstChild",state(this,Document).id,1));}
-        get head() {state(this,Document);return wrap(native("head"));}
-        get body() {state(this,Document);return wrap(native("body"));}
-        get title() {state(this,Document);return native("title");}
-        set title(value) {
-            state(this,Document);
-            const text=string(value);
-            let id=native("titleTarget");
-            if(id===undefined) return;
-            if(id===null) {
-                const head=native("head");
-                if(head===null) return;
-                id=native("element",root,"title");
-                edit("insert",head,id,-1);
-            } else if(id===false) {
-                const svg=native("firstChild",root,1);
-                const first=native("firstChild",svg,0);
-                id=native("elementNS",root,"title",svgURI);
-                edit("insert",svg,id,first===null?-1:first);
-            }
-            edit("setText",id,text);
+        getElementById(id) {
+            return wrap(native("id",state(this,Document).id,string(id)));
         }
+        get documentElement() {return wrap(native("firstChild",state(this,Document).id,1));}
+        get head() {return wrap(native("head",state(this,Document).id));}
+        get body() {return wrap(native("body",state(this,Document).id));}
+        get title() {return native("title",state(this,Document).id);}
+        set title(value) {setTitle(state(this,Document).id,string(value));}
     }
     if(native("cookieEnabled")) {
         define(Document.prototype,"cookie",{
             configurable:true, enumerable:true,
-            get(){state(this,Document);return native("cookie",0);},
-            set(value){state(this,Document);native("cookie",1,string(value));}
+            get(){return state(this,Document).id===root?native("cookie",0):"";},
+            set(value){if(state(this,Document).id===root)native("cookie",1,string(value));}
         });
     }
     const document=create(Document.prototype);

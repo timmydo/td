@@ -575,18 +575,19 @@ impl Dom {
         }
     }
     fn section(
-        &self,
+        &mut self,
+        scope: NodeId,
         head: bool,
         host: &mut dyn Host,
         call: &mut Binding<'_>,
     ) -> Result<Reply<'static>, BindingError> {
         let doc = self.tree.document();
-        for (id, n) in doc.children(doc.root()) {
+        let mut found = None;
+        for (id, n) in doc.children(scope) {
             call.charge(1);
             check(host)?;
-            if n.element()
-                .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "html")
-            {
+            let Some(e) = n.element() else { continue };
+            if e.namespace == Namespace::Html && e.name.as_str() == "html" {
                 for (child, n) in doc.children(id) {
                     call.charge(1);
                     check(host)?;
@@ -598,23 +599,28 @@ impl Dom {
                                 matches!(e.name.as_str(), "body" | "frameset")
                             }
                     }) {
-                        return Ok(Reply::Number(child.index() as f64));
+                        found = Some(child);
+                        break;
                     }
                 }
-                break;
             }
+            break;
         }
-        Ok(Reply::Null)
+        match found {
+            Some(id) => self.expose(id),
+            None => Ok(Reply::Null),
+        }
     }
     fn title(
         &mut self,
+        scope: NodeId,
         host: &mut dyn Host,
         call: &mut Binding<'_>,
         target: bool,
     ) -> Result<Reply<'_>, BindingError> {
         let doc = self.tree.document();
         let mut root = None;
-        for (id, n) in doc.children(doc.root()) {
+        for (id, n) in doc.children(scope) {
             call.charge(1);
             check(host)?;
             if let Some(e) = n.element() {
@@ -642,7 +648,7 @@ impl Dom {
             if target && !matches!(root, Some((_, Namespace::Html, _))) {
                 return Ok(Reply::Undefined);
             }
-            for (id, n) in descendants(doc, doc.root()) {
+            for (id, n) in descendants(doc, scope) {
                 call.charge(1);
                 check(host)?;
                 if n.element()
@@ -689,13 +695,17 @@ impl Dom {
 
     fn find(
         &mut self,
+        scope: NodeId,
         host: &mut dyn Host,
         call: &mut Binding<'_>,
     ) -> Result<Reply<'static>, BindingError> {
         let found = self
             .lookups
-            .by_id(&self.tree, self.scratch.as_str(), host, call)?;
-        Ok(found.map_or(Reply::Null, |id| Reply::Number(id.index() as f64)))
+            .by_id(&self.tree, scope, self.scratch.as_str(), host, call)?;
+        match found {
+            Some(id) => self.expose(id),
+            None => Ok(Reply::Null),
+        }
     }
 
     fn select(
@@ -1259,13 +1269,14 @@ impl Host for Environment<'_> {
             let id = dom.resolve(call.number(1)?)?;
             return dom.style(self.host, call, id);
         }
-        if is(b"html") || is(b"setHTML") {
+        let parsing = is(b"parseHTML");
+        if is(b"html") || is(b"setHTML") || parsing {
             let read = is(b"html");
             let id = dom.resolve(call.number(1)?)?;
             return if read {
                 dom.html(self.host, call, id)
             } else {
-                edit_reply(dom.set_html(self.host, call, id))
+                edit_reply(dom.set_html(self.host, call, id, !parsing))
             };
         }
         if is(b"recordCount") {
@@ -1305,15 +1316,19 @@ impl Host for Environment<'_> {
             return Ok(Reply::Undefined);
         }
         if is(b"body") || is(b"head") {
-            return dom.section(is(b"head"), self.host, call);
+            let head = is(b"head");
+            let scope = dom.resolve(call.number(1)?)?;
+            return dom.section(scope, head, self.host, call);
         }
         if is(b"title") || is(b"titleTarget") {
             let target = is(b"titleTarget");
-            return dom.title(self.host, call, target);
+            let scope = dom.resolve(call.number(1)?)?;
+            return dom.title(scope, self.host, call, target);
         }
         if is(b"id") {
-            string(self.host, &mut dom.scratch, call.text(1)?)?;
-            let found = dom.find(self.host, call);
+            let scope = dom.resolve(call.number(1)?)?;
+            string(self.host, &mut dom.scratch, call.text(2)?)?;
+            let found = dom.find(scope, self.host, call);
             dom.trim();
             return found;
         }

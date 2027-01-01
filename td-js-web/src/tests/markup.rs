@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "copies.rs"]
 mod copies;
+#[path = "parser.rs"]
+mod parser;
 
 #[test]
 fn markup_context_and_escaping() {

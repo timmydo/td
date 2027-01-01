@@ -301,10 +301,11 @@ impl Lookups {
         self.form = None;
     }
 
-    /// The document's first element with the id `key`.
+    /// Only the active document can consult or populate the id index.
     pub fn by_id(
         &mut self,
         tree: &MutableDocument,
+        scope: NodeId,
         key: &str,
         host: &mut dyn Host,
         call: &mut Binding<'_>,
@@ -313,19 +314,20 @@ impl Lookups {
             return Ok(None);
         }
         let doc = tree.document();
-        if self.walked >= doc.len() && !self.crowded {
+        let active = scope == doc.root();
+        if active && self.walked >= doc.len() && !self.crowded {
             self.walked = 0;
             self.ids = Ids::new(tree, self.seed, host, call)?;
             self.crowded = self.ids.is_none();
         }
-        if let Some(ids) = &self.ids {
+        if let Some(ids) = self.ids.as_ref().filter(|_| active) {
             if let Ok(found) = ids.find(tree, self.seed, key, call) {
                 return Ok(found);
             }
         }
-        for (id, node) in descendants(doc, doc.root()) {
+        for (id, node) in descendants(doc, scope) {
             call.charge(1);
-            self.walked += usize::from(self.ids.is_none());
+            self.walked += usize::from(active && self.ids.is_none());
             check(host)?;
             if let Some(e) = node.element() {
                 call.charge(e.attributes.len() as u32);
@@ -385,7 +387,7 @@ impl Lookups {
         let name = Ids::of(tree, form, call);
         // Controls elsewhere name the form by its id, in the document only.
         let named = match name {
-            Some(name) => self.by_id(tree, name, host, call)? == Some(form),
+            Some(name) => self.by_id(tree, tree.document().root(), name, host, call)? == Some(form),
             None => false,
         };
         let mut scope = form;

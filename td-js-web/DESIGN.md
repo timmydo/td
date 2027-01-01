@@ -1584,7 +1584,8 @@ inert HTMLIFrameElement. No child browsing context is created.
 Selects, textareas, options, divs, spans, ordered lists, dialogs,
 style, link, meta, html, head and body elements have their own HTML
 interfaces. An interface check grants no access to control values.
-Node.ownerDocument and Document.defaultView refer to this realm.
+For the active tree Node.ownerDocument and Document.defaultView
+refer to this realm.
 getRootNode follows the live parent chain. Document creates HTML
 elements, text, comments and fragments with createElement,
 createTextNode, createComment and createDocumentFragment. Element names follow the DOM Standard's
@@ -1595,17 +1596,16 @@ check and ASCII lowercasing.
 exposes the template's existing DocumentFragment through the same
 wrapper table. Its children stay outside the template's ordinary
 child list and document searches. Replacing the template's innerHTML
-keeps the fragment's identity. As elsewhere in this binding, these
-nodes belong to the page's one document. No separate inert owner
-document is created.
+keeps the fragment's identity. Template contents still use the page
+document as owner. No dedicated template document is created.
 
-Node.cloneNode and Document.importNode copy within this document.
+Node.cloneNode and Document.importNode copy within the page's tree.
 The default is shallow. A deep copy includes template contents.
 A fresh identity gets its own attributes and children. It inherits
 no registered listeners, shadow tree, canvas pixels, files, private
 editor state or script start authority. The copy is detached and
-sends no mutation records. Defined custom elements upgrade before
-return as for detached parsed nodes. Copies of documents and shadow
+sends no mutation records. Defined custom elements in the active
+document upgrade before return as for detached parsed nodes. Copies of documents and shadow
 roots raise NotSupportedError.
 
 Each element must pass the HTML fragment policy, including its
@@ -1800,6 +1800,34 @@ of it is live: no script sees an older tree through it.
   an index charge a step where it is kept. Making it costs a query,
   one lookup of the form's id and, for each control in the tree, its
   attributes and depth.
+
+## Inert HTML documents
+
+[DOMParser.parseFromString](https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-domparser-parsefromstring)
+accepts text/html. Document.implementation.createHTMLDocument
+uses an empty parse, setting the optional title as text. A Document
+wrapper over a detached fragment holds an html element. Parsing
+in that element's context with scripting disabled supplies head and
+body. This subset omits doctypes, attributes on the outer html
+element, XML parsing and a separate document mode or URL base.
+It shares the page's tree limits and the fragment restrictions
+below. No parser script, custom element constructor or fetch runs
+when building the document. Moving a parsed script cannot start it.
+
+A parsed document has no window, active script or cookie access.
+Its title, head, body, queries and element creation stay local.
+The document accessors share the active tree's rules with the
+parsed root as their scope. Only the active tree uses the id index.
+Cloning preserves the owner. Importing into the active document
+can run custom element upgrades.
+A descendant follows the live root for ownerDocument. A removed
+subtree keeps its owner until insertion, with the reference on the
+detached root so the same detached-tree collector can reclaim both.
+isConnected includes inert document roots. Only the active root
+counts for loading resources, rendering and custom element reactions.
+The fragment backing does not implement document child constraints
+on edits to the root. The document itself cannot be inserted or
+copied.
 
 ## HTML fragments
 

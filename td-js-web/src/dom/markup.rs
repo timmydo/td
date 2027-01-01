@@ -133,6 +133,7 @@ impl Dom {
         host: &mut dyn Host,
         call: &mut Binding<'_>,
         id: NodeId,
+        scripting: bool,
     ) -> Result<Reply<'static>, BindingError> {
         let location = call.text(2)?;
         let place =
@@ -160,7 +161,7 @@ impl Dom {
             return Err(LIMIT);
         }
         let mut fuel = Fuel::new(MAX_WORK);
-        let result = self.fragment(host, call, place, &mut fuel);
+        let result = self.fragment(host, call, place, scripting, &mut fuel);
         call.charge((MAX_WORK - fuel.left()) as u32);
         self.trim();
         result?;
@@ -172,6 +173,7 @@ impl Dom {
         host: &mut dyn Host,
         call: &mut Binding<'_>,
         place: Placement,
+        scripting: bool,
         fuel: &mut Fuel,
     ) -> Result<(), BindingError> {
         check(host)?;
@@ -186,7 +188,7 @@ impl Dom {
         let parsed = self.tree.parse_fragment(
             context,
             self.scratch.as_str(),
-            ParseOptions { scripting: true },
+            ParseOptions { scripting },
             fuel,
         );
         if place.context.is_none() {

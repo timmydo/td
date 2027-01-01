@@ -308,7 +308,12 @@ impl Dom {
             .ok_or(Termination::Fault(Fault::Corrupt))?;
         let field = call.text(2)?;
         let is = |s: &[u8]| field.same(StrView::Latin1(s));
-        let node = if is(b"target") {
+        let node = if is(b"ownerTarget") {
+            if !matches!(r.kind, RecordKind::ChildList) {
+                return Ok(Reply::Number(-1.0));
+            }
+            (!r.removed.is_empty()).then_some(r.target)
+        } else if is(b"target") {
             Some(r.target)
         } else if is(b"previous") {
             r.previous_sibling
@@ -328,6 +333,17 @@ impl Dom {
                 return Ok(Reply::Number(-1.0));
             }
             Some(child)
+        } else if is(b"knownAdded") {
+            // Looking up an owner must not make fresh text slots observable.
+            let Some(&child) = r.added.get(call.number(3)? as usize) else {
+                return Ok(Reply::Null);
+            };
+            let known = self.ids.get(child.index()).copied().flatten() == Some(child);
+            return Ok(Reply::Number(if known {
+                child.index() as f64
+            } else {
+                -1.0
+            }));
         } else if is(b"added") || is(b"removed") {
             let nodes = if is(b"added") { r.added } else { r.removed };
             nodes.get(call.number(3)? as usize).copied()

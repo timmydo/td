@@ -30,7 +30,7 @@
     function owner(id){
         const name=attr(id,"form");
         if(name!==null){
-            const found=name==="" || !contains(root,id)?null:native("id",name);
+            const found=name==="" || !contains(root,id)?null:native("id",root,name);
             return tag(found)==="form"?found:null;
         }
         for(let p=parent(id);p!==null;p=parent(p))if(tag(p)==="form")return p;

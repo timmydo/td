@@ -613,6 +613,9 @@ fn cookie_grant_forwards_only_checked_reads_and_writes() {
             try{prop.get.call({});}catch(e){if(e instanceof TypeError)n++;}
             try{prop.set.call(document.body,'bad');}catch(e){if(e instanceof TypeError)n++;}
             if(n!==2||document.cookie!=='a=one')throw 1;
+            const inert=new DOMParser().parseFromString("","text/html");
+            inert.cookie="no=write";
+            if(inert.cookie!=="")throw 2;
             document.cookie={toString(){return 'a=two';}};
         </script>"#,
             &b,
