@@ -148,10 +148,14 @@ impl<'a> Layout<'a> {
                 Termination::OutOfMemory
             }
         })?;
-        let same = self
+        let preserved = self
             .previous
-            .is_some_and(|old| Sheets::same_sources(old, &tree));
-        let sheets = self.sheets.filter(|_| same).map(|s| s.as_ref());
+            .is_some_and(|old| Sheets::preserves_sources(old, &tree));
+        let same = preserved
+            && self
+                .previous
+                .is_some_and(|old| old.sheets().len() == tree.sheets().len());
+        let sheets = self.sheets.filter(|_| preserved).map(|s| s.as_ref());
         let same_images = self.previous.is_some_and(|old| old.same_images(&tree));
         let pictures = self.pictures.filter(|_| same_images);
         let mut measure = measure_for(self.fonts, self.want, self.page);

@@ -1361,6 +1361,25 @@ impl Session {
         node: NodeId,
         loaded: bool,
     ) -> Result<(), Termination> {
+        self.resource_event(host, node, loaded, "img")
+    }
+
+    pub(crate) fn sheet_event(
+        &mut self,
+        host: &mut dyn PageHost,
+        node: NodeId,
+        loaded: bool,
+    ) -> Result<(), Termination> {
+        self.resource_event(host, node, loaded, "link")
+    }
+
+    fn resource_event(
+        &mut self,
+        host: &mut dyn PageHost,
+        node: NodeId,
+        loaded: bool,
+        tag: &str,
+    ) -> Result<(), Termination> {
         if !self.attached(host, node)?
             || !self.observes_images()
             || !self
@@ -1368,7 +1387,15 @@ impl Session {
                 .document()
                 .node(node)
                 .and_then(|n| n.element())
-                .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "img")
+                .is_some_and(|e| {
+                    e.namespace == Namespace::Html
+                        && e.name.as_str() == tag
+                        && (tag != "link"
+                            || (e
+                                .attribute("rel")
+                                .is_some_and(|r| r.eq_ignore_ascii_case("stylesheet"))
+                                && e.attribute("href").is_some()))
+                })
         {
             return Ok(());
         }

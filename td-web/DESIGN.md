@@ -3155,8 +3155,8 @@ publication also keep immutable pictures for scaling and clipping.
 There is no network or file access through this surface. Pages
 without a script session keep the element's fallback content.
 
-A scripted HTTPS page may gather stylesheets once. After synchronous
-startup and before any later task, the first snapshot supplies the
+A scripted HTTPS page gathers initial stylesheets after synchronous
+startup and before any later task. The first snapshot supplies the
 base and the sheet list. Each linked or imported sheet requires the
 page's style permission (td-js-web/DESIGN.md, "Policy-aware
 admission"), judged again at each redirect. Imports from inline style
@@ -3176,12 +3176,33 @@ another origin's answer only when CORS grants the page's origin:
 whether a digest fits would tell a script of bytes it cannot read.
 "Other sites on a page with script", below, holds for the rest.
 
-An edit reuses the collected sheets only while the base as judged and all
-sheet inputs remain unchanged (`Sheets::same_sources`). A change
-to the list or those inputs drops the collected set for the rest
-of the document's lifetime. Suppressing author styles with F9 keeps
-an unchanged set across edits. Embedded styles still update. There are
-no further sheet requests.
+An edit preserves the collected sheets when the judged base and every
+earlier sheet input remain unchanged and in relative order
+(`Sheets::preserves_sources`). A removal, reordering or change of any of
+these inputs cancels pending additions and drops the collected set for
+the rest of the document's lifetime. F9 preserves the set while hiding
+author styles. Embedded styles update without starting new imports.
+
+For links inserted into that list, the render thread continues the
+settled collection one link at a time. When history is disabled,
+resolve links against the original document URL. Decide whether
+an empty collection is valid at startup, before new embedded
+styles can appear. Queue at most the preserved tree's links. The
+original fetch count, address and byte budgets apply across all
+edits. Links beyond the fetch count still receive an error event. A link and its
+imports share one STYLE_WAIT from the first poll, one outstanding
+sheet slot at a time and the usual sheet worker, blocking, redirect,
+policy, MIME and integrity checks. A link without a CORS request or
+digest stays on the page's origin, including its redirects and
+imports. Otherwise require a grant for every other origin, including
+for imports. These links have no passive cross-origin mode.
+
+An answer takes a background turn beside timers, images and script
+requests. Only the render thread decodes it. After settlement install
+the continuation before delivering a trusted load or error event to
+the attached link. A failed or omitted import counts as an error.
+Measurements in a handler use the updated cascade. Stopping the
+script or leaving the document cancels the request.
 
 Each displayed snapshot may load raster img elements including
 srcset and picture candidates, and page fonts. Every hop must be
@@ -3220,7 +3241,9 @@ expected type is dropped, so no page, JSON or script passes as a sheet
 or a picture. `drawImage` and `createPattern` take only a canvas;
 there is no `createImageBitmap`, `naturalWidth`, `complete`,
 `currentSrc`, `document.styleSheets` or `sheet`. No `load` or
-`error` event tells of another origin's image or of a style sheet.
+`error` event reports another origin's image or the result of a
+passive stylesheet request. Only appended links can report sheet
+results under the same-origin or CORS checks above.
 Performance entries cover only the page's own marks and give no
 resource timings. Before exposing any such foreign results, mark
 other origins' pictures and sheets, taint the canvas and hold the

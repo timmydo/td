@@ -262,6 +262,37 @@ fn resource_events_target_live_images_only_and_grant_no_activation() {
 }
 
 #[test]
+fn only_detached_stylesheet_links_accept_the_loader_inputs() {
+    for isolated in [false, true] {
+        let (_, _, page) = start(
+            r#"<link id=old rel=stylesheet href="original.css">
+            <script>
+            const link = document.createElement("link");
+            link.rel="StyleSheet"; link.href="chunk.css"; link.crossOrigin="anonymous";
+            if(link.href!=="https://app.test/path/chunk.css" || link.rel!=="StyleSheet"
+               || link.crossOrigin!=="anonymous")throw 1;
+            document.head.appendChild(link);
+            const old = document.getElementById("old");
+            old.remove();
+            for (const [target,name,value] of [
+                [old,"href","other.css"], [link,"href","other.css"],
+                [link,"rel","icon"], [link,"crossOrigin",null],
+                [document.createElement("link"),"rel","preload"],
+                [document.createElement("link"),"rel","stylesheet icon"]]){
+                try{target[name]=value;throw 2}catch(e){if(!(e instanceof TypeError))throw e}
+            }
+            </script>"#,
+            isolated,
+        );
+        assert_eq!(page.errors(), 0, "{isolated}");
+        drop(page);
+        if isolated {
+            super::isolate::release(KEY);
+        }
+    }
+}
+
+#[test]
 fn slot_reuse_cannot_retarget_an_image_event() {
     for isolated in [false, true] {
         let (mut host, mut store, mut page) = start(

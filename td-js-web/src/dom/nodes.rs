@@ -732,7 +732,22 @@ impl Dom {
                         name,
                         "src" | "type" | "async" | "defer" | "integrity" | "crossorigin"
                     );
+                // Complete each field once, before publishing the link.
+                let sheet = html("link")
+                    && matches!(action, Write)
+                    && matches!(name, "rel" | "href" | "crossorigin")
+                    && self
+                        .tree
+                        .node(id)
+                        .is_some_and(|node| node.parent().is_none())
+                    && lookup(e, name, call).is_none()
+                    && if name == "rel" {
+                        lookup(e, "href", call).is_none()
+                    } else {
+                        lookup(e, "rel", call).is_some_and(|v| v.eq_ignore_ascii_case("stylesheet"))
+                    };
                 if !writable(e, name, public_input, call)
+                    && !sheet
                     && !canvas_size
                     && !drawing
                     && !disabled
@@ -795,6 +810,14 @@ impl Dom {
                         return Err(BindingError::Range("Attribute value byte limit exceeded"));
                     }
                     call.charge(self.scratch.len() as u32);
+                    if sheet
+                        && ((name == "rel" && !self.scratch.eq_ignore_ascii_case("stylesheet"))
+                            || (name == "crossorigin"
+                                && !self.scratch.is_empty()
+                                && !self.scratch.eq_ignore_ascii_case("anonymous")))
+                    {
+                        return Err(BindingError::Type("Unsupported stylesheet attribute"));
+                    }
                     if html("meta") && name == "name" && policy_name(&self.scratch) {
                         return Err(BindingError::Type("Unsupported metadata name"));
                     }

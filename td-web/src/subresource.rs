@@ -24,6 +24,7 @@ use td_url::{Reference, Url};
 pub mod assets;
 pub mod download;
 mod integrity;
+pub mod late;
 pub mod request;
 mod scripts;
 pub mod socket;
@@ -173,6 +174,23 @@ pub struct Arrived {
     pub loaded: Loaded,
     _address: td_alloc::Charge,
     _slot: Slot,
+}
+
+impl Arrived {
+    pub(crate) fn decode(self, sheets: &mut Sheets) {
+        let reply = &self.loaded.reply;
+        let content_type = reply
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.as_str());
+        if sheets
+            .arrived(self.at, &self.loaded.url, content_type, &reply.body)
+            .is_err()
+        {
+            sheets.refused(self.at, Refused::Skipped);
+        }
+    }
 }
 
 /// The sheets a page hands the render thread at once: one a slot.
@@ -383,6 +401,9 @@ struct Grant {
     /// Another origin must grant the page's: its link asks for CORS, or
     /// names a digest, and whether that one fits would tell of the bytes.
     shared: bool,
+    // A late link reports its result, so a passive foreign answer
+    // without an explicit grant is never eligible.
+    local: bool,
     integrity: Option<BudgetString>,
 }
 
@@ -398,6 +419,7 @@ impl Grant {
             origin: BudgetString::copy(b, styling.url().origin())?,
             resources: resources.try_clone()?,
             shared: integrity.is_some() || styling.sheet_attribute(at, "crossorigin").is_some(),
+            local: false,
             integrity: integrity
                 .map(|value| BudgetString::copy(b, value))
                 .transpose()?,
@@ -429,7 +451,7 @@ struct Asked {
     tally: Tally,
     cookies: cookies::Shared,
     deadline: Instant,
-    stopped: Stop,
+    stopped: Option<Stop>,
     mailbox: BudgetShared<Mailbox>,
 }
 
@@ -470,7 +492,9 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             };
             // The page let go, or its navigation stopped or overtaken,
             // which the window says at once.
-            let gone = || mailbox.gone.load(Ordering::SeqCst) || stopped.is_set();
+            let gone = || {
+                mailbox.gone.load(Ordering::SeqCst) || stopped.as_ref().is_some_and(Stop::is_set)
+            };
             let screen = Screen::subresource(
                 &blocking,
                 Some(&tally),
@@ -496,9 +520,12 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                         ask,
                         &gone,
                         grant.as_ref().map(|g| {
-                            let policy = match g.shared {
-                                true => RequestPolicy::granted(&g.origin, &judge),
-                                false => RequestPolicy::passive(&g.origin, &judge),
+                            let policy = match (g.shared, g.local) {
+                                (true, _) => RequestPolicy::granted(&g.origin, &judge),
+                                (false, true) => {
+                                    RequestPolicy::local(&g.origin, false).judged(&judge)
+                                }
+                                (false, false) => RequestPolicy::passive(&g.origin, &judge),
                             };
                             policy.upgrading(g.resources.upgrades())
                         }),
@@ -640,7 +667,7 @@ pub fn gather(
                     tally: tally.try_clone()?,
                     cookies: cookies.try_clone()?,
                     deadline,
-                    stopped: styling.stop(),
+                    stopped: Some(styling.stop()),
                     mailbox: mailbox.try_clone()?,
                 })
             })();
@@ -870,7 +897,7 @@ mod tests {
                 tally: Tally::new(&fixture).unwrap(),
                 cookies: fetch::tests::jar(),
                 deadline: Instant::now() + Duration::from_secs(60),
-                stopped: Stop(Arc::new(AtomicBool::new(false))),
+                stopped: Some(Stop(Arc::new(AtomicBool::new(false)))),
                 mailbox: mailbox.try_clone().unwrap(),
             };
             let worker = fetch::tests::observe_worker(200, |fetcher| {
@@ -935,7 +962,7 @@ mod tests {
             tally: Tally::new(&budget).unwrap(),
             cookies: jar.try_clone().unwrap(),
             deadline: Instant::now() + Duration::from_secs(60),
-            stopped: crate::document::Stop(Arc::clone(&stop)),
+            stopped: Some(crate::document::Stop(Arc::clone(&stop))),
             mailbox: mailbox.try_clone().unwrap(),
         };
         spawn(&fetcher, asked, slots.take().unwrap()).unwrap();

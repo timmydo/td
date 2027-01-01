@@ -2467,6 +2467,17 @@
         get href(){return reflectedURL(this,"link","href");}
         set href(value){edit("setAttribute",htmlTagId(this,"link"),"href",string(value));}
         get rel(){return native("getAttribute",htmlTagId(this,"link"),"rel")??"";}
+        set rel(value){edit("setAttribute",htmlTagId(this,"link"),"rel",string(value));}
+        get crossOrigin(){
+            const value=native("getAttribute",htmlTagId(this,"link"),"crossorigin");
+            if(value===null) return null;
+            return apply(lower,value,[])==="use-credentials"?"use-credentials":"anonymous";
+        }
+        set crossOrigin(value){
+            const id=htmlTagId(this,"link");
+            if(value==null) edit("removeAttribute",id,"crossorigin");
+            else edit("setAttribute",id,"crossorigin",string(value));
+        }
     }
     class HTMLMetaElement extends HTMLElement {
         get content(){return native("getAttribute",htmlTagId(this,"meta"),"content")??"";}

@@ -7,6 +7,7 @@ use super::{
 use crate::cookies::script as cookie;
 use crate::subresource::assets::{Access, Limit};
 use crate::subresource::download::Downloads;
+use crate::subresource::late;
 use crate::subresource::request::{Exchange, Request};
 use crate::subresource::socket::Sockets;
 use std::hash::{BuildHasher, RandomState};
@@ -149,6 +150,7 @@ pub struct Running {
     // The window must not free a module graph when it drops a request.
     transfer: Option<BudgetShared<Exchange>>,
     worker_turn: bool,
+    styles: late::Collector,
     encoding: Encoding,
     grant: Grant,
     session: StoredSession,
@@ -251,6 +253,7 @@ pub struct Script {
     next: Option<u64>,
     pub watch: Watch,
     pub request: Option<Request>,
+    pub sheet: Option<late::Pending>,
     pub sockets: Sockets,
     pub downloads: Downloads,
     pub next_turn: usize,
@@ -419,6 +422,15 @@ pub(super) fn start(
             route,
             published: session.layout_version(),
             worker_turn: true,
+            styles: late::Collector::new(
+                (url.https && resources.is_some()).then(|| td_page::gather::Scripted {
+                    inline_imports: false,
+                    upgrades: rules.as_ref().is_some_and(|r| r.upgrades()),
+                }),
+                history.is_none().then_some(url),
+                &tree,
+                page,
+            )?,
             transfer: request.as_ref().map(Request::retain).transpose().ok()?,
             encoding,
             grant,
@@ -449,6 +461,7 @@ pub(super) fn start(
             next,
             watch,
             request,
+            sheet: None,
         },
         tree,
     ))
@@ -518,6 +531,7 @@ pub enum Event {
     Timer,
     Observe,
     Image(NodeId, bool),
+    Sheet(late::Pending),
     Traverse(i32),
     Fragment(BudgetString),
     Request(Request),
@@ -541,6 +555,7 @@ pub struct Update {
     pub page: Option<Page>,
     pub images_changed: bool,
     pub sheets_changed: bool,
+    pub sheet: late::Change,
     pub prevented: bool,
     pub next: Option<u64>,
     pub request: Option<Request>,
@@ -685,6 +700,7 @@ impl Script {
         self.next = None;
         self.watch = Watch::default();
         self.request = None;
+        self.sheet = None;
         self.sockets.cancel();
         self.downloads.cancel();
         self.sockets = Sockets::default();
@@ -788,12 +804,23 @@ impl Task {
             published,
             transfer,
             worker_turn,
+            styles,
             encoding,
             grant,
             session,
             cookies,
         } = &mut *live;
-        let clean = published.filter(|v| !session.dirty() && session.layout_version() == Some(*v));
+        let (mut sheet, settled) = match &self.event {
+            Event::Sheet(answer) => styles.receive(answer, &mut self.sheets, &self.page),
+            _ => (late::Change::Keep, None),
+        };
+        if settled.is_some() {
+            self.refit = None;
+            self.page_fonts = None;
+        }
+        let clean = published.filter(|v| {
+            settled.is_none() && !session.dirty() && session.layout_version() == Some(*v)
+        });
         let stopped = &self.pending.cancel;
         let _scope = match route {
             Some(route) => Some(route.enter(crate::realms::Stop::Task(stopped.try_clone().ok()?))?),
@@ -874,6 +901,12 @@ impl Task {
                     .ok()?;
                 Some(false)
             }
+            Event::Sheet(_) => {
+                if let Some((node, loaded)) = settled {
+                    session.sheet_event(storage, &mut host, node, loaded).ok()?;
+                }
+                Some(false)
+            }
             Event::Image(node, loaded) => {
                 session
                     .image_event(storage, &mut host, *node, *loaded)
@@ -927,7 +960,7 @@ impl Task {
             return None;
         }
         // Release a stale private layout before budgeting other replies.
-        let dirty = session.dirty();
+        let dirty = session.dirty() || settled.is_some();
         let controls_only = session
             .layout_version()
             .zip(clean)
@@ -935,13 +968,15 @@ impl Task {
         let icons_changed = |tree: &Tree| {
             self.track_icons && !crate::pictures::icon::same_sources(&self.previous, tree)
         };
-        let measured = layout.filter(|_| dirty).and_then(|layout| {
-            let version = session.layout_version()?;
-            let page = layout.measured_page(version, &self.markup, stopped)?;
-            // Geometry checks layout sources only. Rebuild a changed
-            // icon collection through the ordinary publication path.
-            (!icons_changed(&page.tree)).then_some((version, page))
-        });
+        let measured = layout
+            .filter(|_| dirty && settled.is_none())
+            .and_then(|layout| {
+                let version = session.layout_version()?;
+                let page = layout.measured_page(version, &self.markup, stopped)?;
+                // Geometry checks layout sources only. Rebuild a changed
+                // icon collection through the ordinary publication path.
+                (!icons_changed(&page.tree)).then_some((version, page))
+            });
         sockets.refresh(session)?;
         downloads.refresh();
         let navigation = session.take_navigation();
@@ -991,6 +1026,7 @@ impl Task {
                 page: None,
                 images_changed: false,
                 sheets_changed: false,
+                sheet,
                 prevented,
                 next,
                 request,
@@ -1041,6 +1077,7 @@ impl Task {
                 page: Some(page),
                 images_changed: false,
                 sheets_changed: false,
+                sheet,
                 prevented,
                 next,
                 request,
@@ -1051,13 +1088,31 @@ impl Task {
         }
         let tree = snapshot(session, &self.page, Some(&self.previous))?;
         *published = session.layout_version();
+        let preserved = Sheets::preserves_sources(&self.previous, &tree);
+        let sheets_changed =
+            settled.is_some() || !preserved || self.previous.sheets().len() != tree.sheets().len();
+        if !preserved {
+            sheet = styles.cancel();
+        } else if sheets_changed {
+            let cursor = history
+                .as_ref()
+                .map(|position| position.current.as_ref())
+                .or(self.history.as_deref());
+            sheet = styles.appended(
+                &self.previous,
+                &tree,
+                self.sheets.as_deref(),
+                cursor.map(|c| &c.url),
+                *encoding,
+                &self.page,
+            );
+        }
         drop(live);
         let images_changed = !self.previous.same_images(&tree) || icons_changed(&tree);
-        let sheets_changed = !Sheets::same_sources(&self.previous, &tree);
         let mut sheets = self
             .sheets
             .as_ref()
-            .filter(|_| !sheets_changed)
+            .filter(|_| preserved)
             .map(BudgetShared::try_clone)
             .transpose()
             .ok()?;
@@ -1141,6 +1196,7 @@ impl Task {
             page: Some(page),
             images_changed,
             sheets_changed,
+            sheet,
             prevented,
             next,
             request,

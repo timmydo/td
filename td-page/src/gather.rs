@@ -7,7 +7,7 @@
 
 use crate::charset;
 use crate::tree::{Sheet, Tree};
-use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec, Scratch};
+use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec, Scratch};
 use td_charset::sniff;
 use td_charset::{Decoder, Encoding};
 use td_css::cascade::ImportScope;
@@ -32,12 +32,14 @@ pub const MAX_TEXTS: usize = td_css::cascade::MAX_STYLE_BYTES;
 /// `<style>`'s, then each import's on the way to it.
 const MAX_CHAIN: usize = MAX_IMPORT_DEPTH as usize + 1;
 
+type Held = BudgetShared<BudgetString>;
+
 /// Where a sheet's text is.
 enum Text {
     /// A `style` element's, in the tree.
     Element(NodeId),
     /// A fetched or `data:` sheet's, decoded.
-    Own(BudgetString),
+    Own(Held),
 }
 
 /// A sheet's own media list.
@@ -47,8 +49,8 @@ enum Media {
     Attribute(NodeId),
     /// An import's media, layer and position in its parent.
     Import {
-        list: Option<BudgetString>,
-        layer: Option<BudgetString>,
+        list: Option<Held>,
+        layer: Option<Held>,
         ordinal: u32,
     },
 }
@@ -73,10 +75,10 @@ struct Entry {
     depth: u8,
     media: Media,
     /// The URL it is fetched from, as text, in the sheets term.
-    url: Option<BudgetString>,
+    url: Option<Held>,
     /// The final URL after a redirect. Without one the request URL
     /// is also the base for imports and resources.
-    answered: Option<BudgetString>,
+    answered: Option<Held>,
     state: State,
     /// Had from another site than the page's, or imported by one that
     /// was: the caller's to say, and what it is fetched with.
@@ -84,6 +86,44 @@ struct Entry {
 }
 
 impl Entry {
+    fn settled(&self) -> Result<Self, BudgetError> {
+        let shared = |s: &Option<Held>| s.as_ref().map(BudgetShared::try_clone).transpose();
+        let state = match &self.state {
+            State::Ready { text, encoding } => State::Ready {
+                text: match text {
+                    Text::Own(s) => Text::Own(s.try_clone()?),
+                    Text::Element(id) => Text::Element(*id),
+                },
+                encoding: *encoding,
+            },
+            State::Dropped => State::Dropped,
+            State::Wanted | State::Asked => return Err(BudgetError::Limit),
+        };
+        let media = match &self.media {
+            Media::None => Media::None,
+            Media::Attribute(id) => Media::Attribute(*id),
+            Media::Import {
+                list,
+                layer,
+                ordinal,
+            } => Media::Import {
+                list: shared(list)?,
+                layer: shared(layer)?,
+                ordinal: *ordinal,
+            },
+        };
+        Ok(Self {
+            node: self.node,
+            parent: self.parent,
+            depth: self.depth,
+            media,
+            url: shared(&self.url)?,
+            answered: shared(&self.answered)?,
+            state,
+            foreign: self.foreign,
+        })
+    }
+
     /// A dropped request no longer needs room in the URL budget.
     fn discard(&mut self) -> bool {
         if !matches!(self.state, State::Wanted | State::Asked) {
@@ -221,14 +261,84 @@ impl Sheets {
 
     /// Equality of all inputs taken from a snapshot during collection.
     pub fn same_sources(old: &Tree, new: &Tree) -> bool {
+        old.sheets().len() == new.sheets().len() && Self::preserves_sources(old, new)
+    }
+
+    /// Inserting sheets leaves the earlier inputs in relative order.
+    /// A new link in the head can precede older sheets in the body.
+    pub fn preserves_sources(old: &Tree, new: &Tree) -> bool {
+        let mut nodes = new.sheets().iter();
         old.same_base(new)
-            && old.sheets() == new.sheets()
             && old.sheets().iter().all(|&id| {
-                old.sheet(id) == new.sheet(id)
+                nodes.any(|&next| next == id)
+                    && old.sheet(id) == new.sheet(id)
                     && ["integrity", "crossorigin"]
                         .iter()
                         .all(|name| old.attribute(id, name) == new.attribute(id, name))
             })
+    }
+
+    /// A private continuation for a scripted page. The published
+    /// snapshot stays immutable. Both spend the original sheet and
+    /// address budgets, sharing all retained strings and entry indices.
+    pub fn continued(&self) -> Result<Self, BudgetError> {
+        if self.scripted.is_none() || self.unsettled() {
+            return Err(BudgetError::Limit);
+        }
+        let mut entries = td_alloc::BudgetVec::with_capacity(&self.texts, MAX_ENTRIES)?;
+        let mut imports = td_alloc::BudgetVec::with_capacity(&self.texts, MAX_SHEET_FETCHES)?;
+        for entry in self.entries.iter() {
+            entries.try_push(entry.settled()?)?;
+        }
+        for &index in self.imports.iter() {
+            imports.try_push(index)?;
+        }
+        Ok(Self {
+            entries,
+            imports,
+            texts: self.texts.try_clone()?,
+            urls: self.urls.try_clone()?,
+            page: self.page.try_clone()?,
+            encoding: self.encoding,
+            https: self.https,
+            scripted: self.scripted,
+            taken: self.taken,
+            tally: self.tally,
+        })
+    }
+
+    /// Add a new link from a snapshot preserving earlier inputs. Returns
+    /// its entry for the caller to track across imports and redirects.
+    pub fn append_link(
+        &mut self,
+        tree: &Tree,
+        id: NodeId,
+        url: &Url,
+    ) -> Result<Option<usize>, BudgetError> {
+        let Some(Sheet::Linked { href, media }) = tree.sheet(id) else {
+            return Ok(None);
+        };
+        if self.scripted.is_none() || self.unsettled() {
+            return Err(BudgetError::Limit);
+        }
+        let mut scratch = Scratch::new(&self.page)?;
+        let base = tree.base(url, &mut scratch)?;
+        let at = self.entries.len();
+        let media = if media.is_some() {
+            Media::Attribute(id)
+        } else {
+            Media::None
+        };
+        self.take(
+            Some(id),
+            None,
+            0,
+            media,
+            href,
+            Some(base.as_ref()),
+            self.encoding,
+        )?;
+        Ok((self.entries.len() > at).then_some(at))
     }
 
     fn collect(
@@ -306,7 +416,7 @@ impl Sheets {
         parent: Option<u32>,
         depth: u8,
         media: Media,
-        url: Option<BudgetString>,
+        url: Option<Held>,
         state: State,
     ) -> Result<u32, BudgetError> {
         // Within the reservation, never grown.
@@ -354,7 +464,7 @@ impl Sheets {
             let Some(entry) = self.entries.get(index as usize) else {
                 return false;
             };
-            if entry.url.as_ref().map(BudgetString::as_str) == Some(url) {
+            if entry.url.as_deref().map(BudgetString::as_str) == Some(url) {
                 return true;
             }
             at = entry.parent;
@@ -421,7 +531,7 @@ impl Sheets {
         Ok(())
     }
 
-    fn request_url(&self, base: Option<&Url>, href: &str) -> Result<BudgetString, Refused> {
+    fn request_url(&self, base: Option<&Url>, href: &str) -> Result<Held, Refused> {
         let mut scratch = Scratch::new(&self.page).map_err(|_| Refused::Skipped)?;
         let supply = |size| scratch.buffer(size, td_alloc::string_with_capacity_in);
         let reference = match base {
@@ -449,7 +559,7 @@ impl Sheets {
         self.keep_url(&url)
     }
 
-    fn keep_url(&self, url: &Url) -> Result<BudgetString, Refused> {
+    fn keep_url(&self, url: &Url) -> Result<Held, Refused> {
         let length = url
             .origin()
             .len()
@@ -463,7 +573,7 @@ impl Sheets {
             .map_err(|_| Refused::Skipped)?;
         text.push_str_within_capacity(url.path_and_query())
             .map_err(|_| Refused::Skipped)?;
-        Ok(text)
+        BudgetShared::new(&self.texts, text).map_err(|_| Refused::Skipped)
     }
 
     /// The imports at the head of sheet `at`'s `text`, each taken in turn.
@@ -504,7 +614,8 @@ impl Sheets {
                 self.refuse(Refused::Skipped);
                 continue;
             }
-            let keep = |s: &str| BudgetString::copy(&self.texts, s);
+            let keep =
+                |s: &str| BudgetShared::new(&self.texts, BudgetString::copy(&self.texts, s)?);
             let (Ok(list), Ok(layer)) = (
                 (!import.media.is_empty())
                     .then_some(import.media)
@@ -541,6 +652,10 @@ impl Sheets {
         environment: Encoding,
     ) -> Result<(), BudgetError> {
         let Ok(Some((text, encoding))) = css_text(body, label, environment, &self.texts) else {
+            self.refused(at as usize, Refused::Skipped);
+            return Ok(());
+        };
+        let Ok(text) = BudgetShared::new(&self.texts, text) else {
             self.refused(at as usize, Refused::Skipped);
             return Ok(());
         };
@@ -656,7 +771,11 @@ impl Sheets {
         if !matches!(entry.state, State::Ready { .. }) {
             return None;
         }
-        entry.answered.as_deref().or(entry.url.as_deref())
+        entry
+            .answered
+            .as_deref()
+            .or(entry.url.as_deref())
+            .map(BudgetString::as_str)
     }
 
     /// Whether a sheet is still to be fetched or being fetched.
@@ -685,13 +804,28 @@ impl Sheets {
         tree: &'a Tree,
         mut visit: impl FnMut(Given<'a>) -> Result<(), E>,
     ) -> Result<(), E> {
-        // Entries at the top were found in tree order.
-        let mut tops = self
+        // A newly added link can precede earlier entries. Keep the
+        // entry indices used by imports and relative resource URLs.
+        let mut indices = [0u32; MAX_ENTRIES];
+        let mut count = 0;
+        let roots = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.parent.is_none())
-            .peekable();
+            .filter(|(_, entry)| entry.parent.is_none());
+        for (slot, (at, _)) in indices.iter_mut().zip(roots) {
+            *slot = at as u32;
+            count += 1;
+        }
+        let indices = indices.get_mut(..count).unwrap_or_default();
+        let entry = |&index: &u32| {
+            self.entries
+                .get(index as usize)
+                .map(|e| (index as usize, e))
+        };
+        indices
+            .sort_unstable_by_key(|i| entry(i).and_then(|(_, e)| e.node).map(|id| tree.rank(id)));
+        let mut tops = indices.iter().filter_map(entry).peekable();
         for &id in tree.sheets() {
             if let Some(&(at, _)) = tops.peek().filter(|(_, entry)| entry.node == Some(id)) {
                 tops.next();
@@ -774,12 +908,12 @@ impl Sheets {
                             parent,
                             child,
                             ordinal: *ordinal,
-                            layer: layer.as_ref().map(BudgetString::as_str),
+                            layer: layer.as_deref().map(BudgetString::as_str),
                         };
                         given.scope_count += 1;
                         child = parent;
                     }
-                    list.as_ref().map(BudgetString::as_str)
+                    list.as_deref().map(BudgetString::as_str)
                 }
             };
             if let Some(list) = list {
@@ -1813,7 +1947,58 @@ mod tests {
             "<base href=/><style>p{}</style><link rel=stylesheet href=a>",
         ] {
             assert!(!Sheets::same_sources(&first, &parse(other)), "{other}");
+            assert!(!Sheets::preserves_sources(&first, &parse(other)), "{other}");
         }
+    }
+
+    #[test]
+    fn a_scripted_suffix_shares_text_but_commits_only_after_its_imports() {
+        let b = Budget::new(64 << 20).unwrap();
+        let url = Url::parse("https://page.test/start").unwrap();
+        let parse = |markup| Tree::parse(markup, Source::Markup, &b).unwrap();
+        let old = parse("<base href=/css/><link rel=stylesheet href=a>");
+        let new =
+            parse("<base href=/css/><link rel=stylesheet href=a><link rel=stylesheet href=b>");
+        assert!(!Sheets::same_sources(&old, &new));
+        assert!(Sheets::preserves_sources(&old, &new));
+        let mut sheets = Sheets::for_script(
+            &old,
+            &url,
+            Encoding::Utf8,
+            &b,
+            Scripted {
+                inline_imports: true,
+                upgrades: false,
+            },
+        )
+        .unwrap();
+        assert!(sheets.continued().is_err());
+        reply(
+            &mut sheets,
+            "https://page.test/css/a",
+            "@import 'c' screen; a{}",
+        );
+        reply(&mut sheets, "https://page.test/css/c", "c{}");
+        let before = sheets.bytes();
+        let mut next = sheets.continued().unwrap();
+        let at = next
+            .append_link(&new, *new.sheets().last().unwrap(), &url)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.wanted(), Some((at, "https://page.test/css/b")));
+        assert_eq!(order(&new, &sheets), order(&new, &next));
+        assert!(core::ptr::eq(
+            sheets.texts().next().unwrap(),
+            next.texts().next().unwrap()
+        ));
+        reply(&mut next, "https://page.test/css/b", "@import 'd'; b{}");
+        reply(&mut next, "https://page.test/css/d", "d{}");
+        assert_eq!(order(&new, &next).len(), 4);
+        assert_eq!(order(&new, &sheets).len(), 2);
+        assert_eq!(next.taken(), 4);
+        assert_eq!(sheets.taken(), 2);
+        drop(next);
+        assert_eq!(sheets.bytes(), before);
     }
 
     fn order(tree: &Tree, sheets: &Sheets) -> Vec<(String, Vec<String>)> {
@@ -1837,7 +2022,7 @@ mod tests {
             .iter()
             .position(|entry| {
                 matches!(entry.state, State::Wanted)
-                    && entry.url.as_ref().map(BudgetString::as_str) == Some(url)
+                    && entry.url.as_deref().map(BudgetString::as_str) == Some(url)
             })
             .unwrap_or_else(|| panic!("{url} is not wanted"));
         let wanted = Url::parse(url).unwrap();
@@ -2186,7 +2371,7 @@ mod tests {
             .iter()
             .position(|entry| {
                 matches!(entry.state, State::Wanted)
-                    && entry.url.as_ref().map(BudgetString::as_str) == Some(asked)
+                    && entry.url.as_deref().map(BudgetString::as_str) == Some(asked)
             })
             .unwrap_or_else(|| panic!("{asked} is not wanted"));
         sheets.asked(at);

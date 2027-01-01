@@ -1121,18 +1121,7 @@ fn render_styles(mut styling: Styling, arrived: Arrivals, finish: bool) -> Optio
         let Some(sheets) = styling.gathered.sheets_mut() else {
             break;
         };
-        let reply = &arrived.loaded.reply;
-        let content_type = reply
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .map(|(_, value)| value.as_str());
-        if sheets
-            .arrived(arrived.at, &arrived.loaded.url, content_type, &reply.body)
-            .is_err()
-        {
-            sheets.refused(arrived.at, Refused::Skipped);
-        }
+        arrived.decode(sheets);
     }
     if styling.stopped.load(Ordering::SeqCst) {
         return None;

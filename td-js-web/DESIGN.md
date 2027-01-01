@@ -1466,10 +1466,16 @@ HTMLMetaElement reads httpEquiv and reflects name and content.
 Those two attributes can change only on ordinary metadata. The
 host preserves declarations with http-equiv or charset and forbids
 changes to or from referrer and viewport names. HTMLLinkElement
-reads rel and resolves href like an anchor. Only an icon link can
-change href, with up to 128 bytes of rel and no tokens beyond icon,
-alternate and shortcut. Picture admission still checks the published
-tree and every icon request.
+reads rel and crossOrigin and resolves href like an anchor. An icon
+link can change href, with up to 128 bytes of rel and no tokens
+beyond icon, alternate and shortcut. Picture admission still checks
+the published tree and every icon request.
+
+On a parentless HTML link without href or rel a script may set rel to
+stylesheet. On a parentless stylesheet link it may fill an absent href
+and an absent crossorigin (anonymous or empty). These edits cannot
+replace a value, change integrity, add credentials or initiate a fetch.
+The browser checks the resulting snapshot and each request.
 
 The exclusions in `dom/nodes.rs` and `dom/markup.rs` throw TypeError.
 They cover resource and routing attributes, nonces and policy inputs.
@@ -1787,10 +1793,10 @@ src, srcset, XLink href, http-equiv, action, form and formaction.
 Only HTML anchors may carry href and target. They may carry rel
 too. A fragment gives those anchors the same navigation restrictions
 as a script edit. The binding does not examine CSS for URLs.
-The browser restricts
-stylesheet requests to its startup pass over the first snapshot.
-Style elements in that snapshot can import CSS only under the same
-policy as other inline elements. Style attributes issue no requests.
+Only style elements in the first snapshot can import CSS, under the
+same policy as other inline elements. A later snapshot can append
+stylesheet links under the browser's policy. Style attributes issue
+no requests.
 See td-web/DESIGN.md, "Page scripts". Script elements and handler
 attributes are inert, even if moved. Only the original queue runs.
 
@@ -1956,6 +1962,12 @@ grant and the attached HTML img by full node identity. Dispatch a
 trusted load or error Event with capture, without bubbling, cancellation,
 composition or user activation. The event includes no image metadata
 or content. No drawing or style sheet access is added.
+
+The same listener hint and event rules apply to
+`StoredSession::sheet_event` for a connected HTML stylesheet link.
+The browser supplies a result only for an appended link after
+checking identity, the page's style policy and the same-origin or
+anonymous CORS requirement throughout the load and its imports.
 
 ## Script events
 

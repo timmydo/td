@@ -502,6 +502,13 @@ whether an `http` sheet is wanted from `https`. For successive snapshots of this
 and the same encoding, `Sheets::same_sources` permits reuse only
 with the same base as it was judged, ordered sheet identities, link references,
 integrity and crossorigin attributes, inline texts and media queries.
+`Sheets::preserves_sources` also accepts insertions with every earlier
+input unchanged and in relative order. A scripted host may use `Sheets::continued`
+on the settled collection and `append_link` for each new link.
+Iteration follows the current tree order. Each private continuation shares the original strings and
+budgets. Its entries keep their original indices, foreign flags,
+import chains, fetch count and omissions. The caller still decides
+every fetch and publishes only a settled continuation.
 
 `Tree::from_snapshot_with_controls` also asks the caller for live values
 of connected HTML inputs outside foreign subtrees. It accepts text,

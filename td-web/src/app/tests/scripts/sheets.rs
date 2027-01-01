@@ -331,3 +331,286 @@ fn disabling_styles_for_an_edit_preserves_gathered_sheets() {
     assert_eq!(page_text(&app).trim(), "changed");
     assert_eq!(table.urls(), [HERE, THEME]);
 }
+
+#[test]
+fn appended_after_post_resolves_relative_to_the_answer() {
+    let table = Arc::new(
+        site()
+            .page(
+                HERE,
+                "text/html",
+                "<form method=post action=/dir/result><input id=go type=submit></form>",
+            )
+            .reply(
+                "POST https://example.org/dir/result",
+                200,
+                HTML,
+                br#"
+            <p id=t>pending</p><p class=hidden>extra</p>
+            <script>document.onclick=()=>{
+                const link=document.createElement("link");
+                link.rel="stylesheet";link.href="theme.css";
+                link.onload=()=>document.getElementById("t").textContent=typeof history;
+                document.head.appendChild(link);
+            }</script>"#,
+            )
+            .page("https://example.org/dir/theme.css", CSS, HIDDEN),
+    );
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    let at = on_control(&app, by_id(&app, "go"));
+    app.mouse(PointerPhase::Press, at, false);
+    app.mouse(PointerPhase::Release, at, false);
+    settle(&mut app);
+    relaid(&mut app);
+    assert!(app.current.posted.is_some());
+    dispatch(&mut app);
+    finish_sheets(&mut app);
+    assert_eq!(page_text(&app).trim(), "undefined", "{:?}", table.urls());
+}
+
+#[test]
+fn appended_link_after_an_inline_import_ignores_only_the_import() {
+    let html = r#"<p id=t>pending</p><p class=hidden>extra</p><script>
+        document.onclick=()=>{
+            const style=document.createElement("style");
+            style.textContent="@import 'ignored.css'; #t{width:47px}";
+            document.head.appendChild(style);
+            document.onclick=()=>{
+                const link=document.createElement("link");
+                link.rel="stylesheet";link.href="/theme.css";
+                link.onload=()=>document.getElementById("t").textContent=document.getElementById("t").offsetWidth;
+                document.head.appendChild(link);
+            };
+        }
+        </script>"#;
+    let (mut app, table) = styled(
+        site()
+            .page(HERE, "text/html", html)
+            .page(THEME, CSS, HIDDEN),
+    );
+    dispatch(&mut app);
+    finish_sheets(&mut app);
+    dispatch(&mut app);
+    finish_sheets(&mut app);
+    assert_eq!(table.urls(), [HERE, THEME]);
+    assert_eq!(page_text(&app).trim(), "47");
+}
+
+#[test]
+fn appended_links_past_the_fetch_limit_also_settle() {
+    let count = td_page::gather::MAX_SHEET_FETCHES + 2;
+    let html = format!(
+        r#"<p id=t>pending</p><script>
+        document.onclick=()=>{{
+            let refused=0;
+            for(let i=0;i<{count};i++){{
+                const link=document.createElement("link");
+                link.rel="stylesheet";link.href="data:text/css,fail";
+                link.onerror=()=>document.getElementById("t").textContent=++refused;
+                document.head.appendChild(link);
+            }}
+        }}
+        </script>"#
+    );
+    let (mut app, table) = styled(site().page(HERE, "text/html", &html));
+    dispatch(&mut app);
+    finish_sheets(&mut app);
+    assert_eq!(table.urls(), [HERE]);
+    assert_eq!(page_text(&app).trim(), count.to_string());
+}
+
+#[test]
+fn appended_sheet_keeps_startup_css_and_resolves_its_load_handler() {
+    let html = r#"<body><link rel=stylesheet href='/theme.css'><p id=t>pending</p><p id=probe></p>
+        <p class=hidden>extra</p><p class=late>late</p><p class=inner>imported</p>
+        <script>
+        document.addEventListener("click",()=>{
+            const link=document.createElement("link");
+            link.rel="stylesheet";
+            link.href="https://assets.example.org/app.css";
+            link.crossOrigin="anonymous";
+            link.onload=()=>document.getElementById("t").textContent=
+                document.getElementById("t").offsetWidth+"/"+document.getElementById("probe").offsetWidth;
+            link.onerror=()=>document.getElementById("t").textContent="failed";
+            document.head.appendChild(link);
+        });
+        </script>"#;
+    let asset = "https://assets.example.org/app.css";
+    let imported = "https://assets.example.org/site/more.css";
+    let (mut app, table) = styled(
+        site()
+            .page(HERE, "text/html", html)
+            .page(THEME, CSS, ".hidden{display:none}#t{width:113px}")
+            .reply(
+                asset,
+                200,
+                &[("content-type", CSS), ("access-control-allow-origin", "*")],
+                b"@import 'site/more.css';.late{display:none}#t{width:219px}",
+            )
+            .reply(
+                imported,
+                200,
+                &[("content-type", CSS), ("access-control-allow-origin", "*")],
+                b".inner{display:none}#probe{width:71px}",
+            ),
+    );
+    assert!(!page_text(&app).contains("extra"));
+    dispatch(&mut app);
+    finish_sheets(&mut app);
+    assert_eq!(table.urls(), [HERE, THEME, asset, imported]);
+    assert_eq!(page_text(&app).trim(), "113/71");
+}
+
+fn finish_sheets(app: &mut App) {
+    let deadline = Instant::now() + WAIT;
+    while app.timer_wait().is_some()
+        || app.current.task.is_some()
+        || app.current.relayout.is_some()
+        || app.current.again
+    {
+        assert!(Instant::now() < deadline, "stylesheet did not settle");
+        app.schedule_timer();
+        app.poll(0);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn appended_links_require_permission_on_each_hop_and_an_explicit_foreign_grant() {
+    const AWAY: &str = "https://assets.example.org/style.css";
+    for (destination, cors, policy, allowed, redirect, expected) in [
+        (THEME, false, "style-src 'self'", true, false, 2),
+        (THEME, false, "style-src 'none'", false, false, 1),
+        (THEME, true, "style-src 'self'", false, true, 2),
+        (THEME, false, "style-src https:", false, true, 2),
+        (AWAY, false, "style-src https:", false, false, 1),
+        (AWAY, true, "style-src https:", false, false, 2),
+        (
+            "data:text/css,.hidden%7Bdisplay:none%7D",
+            false,
+            "style-src data:",
+            false,
+            false,
+            1,
+        ),
+        (
+            "http://example.org/theme.css",
+            false,
+            "style-src http:",
+            false,
+            false,
+            1,
+        ),
+    ] {
+        let html = format!(
+            r#"<p id=t>pending</p><p class=hidden>extra</p>
+        <script>document.onclick=()=>{{
+            const link=document.createElement("link");
+            link.rel="stylesheet";link.href="{destination}";
+            if({cors})link.crossOrigin="anonymous";
+            link.onerror=()=>document.getElementById("t").textContent="failed";
+            link.onload=()=>document.getElementById("t").textContent="ready";
+            document.head.appendChild(link);
+        }};</script>"#
+        );
+        let server = site()
+            .reply(
+                HERE,
+                200,
+                &[HTML[0], ("content-security-policy", policy)],
+                html.as_bytes(),
+            )
+            .page(AWAY, CSS, HIDDEN);
+        let server = if redirect {
+            server.redirect(THEME, AWAY)
+        } else {
+            server.page(THEME, CSS, HIDDEN)
+        };
+        let (mut app, table) = styled(server);
+        dispatch(&mut app);
+        finish_sheets(&mut app);
+        assert_eq!(
+            table.urls().len(),
+            expected,
+            "{destination} {cors} {policy} {redirect} {:?}",
+            table.urls()
+        );
+        let text = page_text(&app);
+        assert_eq!(text.contains("extra"), !allowed, "{text}");
+        assert!(
+            text.contains(if allowed { "ready" } else { "failed" }),
+            "{destination} {policy}: {text}"
+        );
+    }
+}
+
+#[test]
+fn added_sheets_settle_in_order_and_preserve_styles_across_f9() {
+    let html = r#"<p id=t>click</p><p class=hidden>extra</p><script>
+        document.onclick=()=>{
+            for(const path of ["/theme.css","/later.css"]){
+                const link=document.createElement("link");
+                link.rel="stylesheet";link.href=path;
+                link.onload=()=>document.getElementById("t").textContent+=path;
+                document.head.appendChild(link);
+            }
+        };
+        </script>"#;
+    let second = "https://example.org/later.css";
+    let (mut app, table) = styled(
+        site()
+            .page(HERE, "text/html", html)
+            .page(THEME, CSS, ".hidden{display:block}")
+            .page(second, CSS, HIDDEN),
+    );
+    key(&mut app, "F9");
+    relaid(&mut app);
+    dispatch(&mut app);
+    finish_sheets(&mut app);
+    assert!(page_text(&app).contains("extra"));
+    key(&mut app, "F9");
+    relaid(&mut app);
+    assert_eq!(table.urls(), [HERE, THEME, second]);
+    assert_eq!(page_text(&app).trim(), "click/theme.css/later.css");
+}
+
+#[test]
+fn stopped_or_removed_sheet_does_not_follow_redirects_or_publish_a_result() {
+    let html = r#"<p id=t>click</p><script>
+        let link;document.onclick=()=>{
+            if(link){link.remove();return}
+            link=document.createElement("link"); link.rel="stylesheet"; link.href="/theme.css";
+            link.onerror=link.onload=()=>document.getElementById("t").textContent="event";
+            document.head.appendChild(link);
+        };
+        </script>"#;
+    for stop in [true, false] {
+        let (gate, release) = gate(
+            site()
+                .page(HERE, "text/html", html)
+                .redirect(THEME, "/late.css"),
+            &[THEME],
+        );
+        let mut app = app_over(gate.clone());
+        app.script = true;
+        app.open(HERE);
+        settle(&mut app);
+        relaid(&mut app);
+        dispatch(&mut app);
+        app.schedule_timer();
+        asked(&mut app, &gate, THEME);
+        if stop {
+            key(&mut app, "Escape");
+        } else {
+            dispatch(&mut app);
+        }
+        release.send(()).unwrap();
+        slots_free(&app);
+        finish_sheets(&mut app);
+        assert_eq!(page_text(&app).trim(), "click");
+        assert!(!started(&gate).iter().any(|url| url.ends_with("/late.css")));
+    }
+}

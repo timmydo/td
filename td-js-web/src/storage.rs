@@ -500,6 +500,19 @@ impl StoredSession {
         self.inner.image_event(&mut access, node, loaded)
     }
 
+    /// Report a settled stylesheet link after the browser checks its
+    /// identity and the same-origin or CORS grant for the request.
+    pub fn sheet_event(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+        node: NodeId,
+        loaded: bool,
+    ) -> Result<(), Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.sheet_event(&mut access, node, loaded)
+    }
+
     /// Public values from a completed task, as for Session::control.
     pub fn control(&self, target: NodeId) -> Option<super::Control<'_>> {
         self.inner.control(target)
