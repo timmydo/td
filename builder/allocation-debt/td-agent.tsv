@@ -72,7 +72,7 @@ td-agent/src/files.rs	heap-owner	2
 td-agent/src/files.rs	unchecked-growth-or-clone	23
 td-agent/src/git.rs	allocating-conversion	67
 td-agent/src/git.rs	allocation-macro	99
-td-agent/src/git.rs	unchecked-growth-or-clone	41
+td-agent/src/git.rs	unchecked-growth-or-clone	40
 td-agent/src/history.rs	allocating-constructor	2
 td-agent/src/history.rs	allocating-conversion	12
 td-agent/src/history.rs	allocation-macro	51
@@ -229,9 +229,8 @@ td-agent/src/serving.rs	allocating-conversion	17
 td-agent/src/serving.rs	allocation-macro	19
 td-agent/src/serving.rs	heap-owner	2
 td-agent/src/serving.rs	unchecked-growth-or-clone	38
-td-agent/src/shell.rs	allocating-conversion	10
+td-agent/src/shell.rs	allocating-conversion	8
 td-agent/src/shell.rs	allocation-macro	27
-td-agent/src/shell.rs	heap-owner	2
 td-agent/src/shell.rs	unchecked-growth-or-clone	35
 td-agent/src/skills.rs	allocating-conversion	7
 td-agent/src/skills.rs	unchecked-growth-or-clone	2

@@ -9,7 +9,6 @@
 
 use std::ffi::OsString;
 use std::fs::DirBuilder;
-use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -2640,6 +2639,8 @@ impl std::fmt::Display for Failure {
 enum Piece {
     Out(Vec<u8>),
     Err(Vec<u8>),
+    /// All that git itself wrote to one pipe has come.
+    Passed,
     /// One pipe reached its end.
     Closed,
 }
@@ -2648,53 +2649,45 @@ enum Piece {
 /// Standard output is read to one byte past `cap`, which is enough to
 /// refuse it; standard error is read to its end and only its first `cap`
 /// bytes told.
-fn reader(
-    mut from: impl Read + Send + 'static,
-    tell: mpsc::SyncSender<Piece>,
-    out: bool,
-    cap: u64,
-) {
+fn reader(from: crate::ending::Output, tell: mpsc::SyncSender<Piece>, out: bool, cap: u64) {
     std::thread::spawn(move || {
-        let mut buffer = vec![0u8; 8192];
         let mut told = 0u64;
-        loop {
-            if out && told > cap {
-                break;
+        from.read(&mut vec![0u8; 8192], |bytes| {
+            let Some(bytes) = bytes else {
+                return tell.send(Piece::Passed).is_ok();
+            };
+            if !out && told >= cap {
+                return true;
             }
-            match from.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(_) if !out && told >= cap => {}
-                Ok(n) => {
-                    told = told.saturating_add(n as u64);
-                    let bytes = buffer.get(..n).unwrap_or_default().to_vec();
-                    let piece = if out {
-                        Piece::Out(bytes)
-                    } else {
-                        Piece::Err(bytes)
-                    };
-                    if tell.send(piece).is_err() {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
-            }
-        }
+            told = told.saturating_add(bytes.len() as u64);
+            let bytes = bytes.to_vec();
+            let piece = if out {
+                Piece::Out(bytes)
+            } else {
+                Piece::Err(bytes)
+            };
+            tell.send(piece).is_ok() && !(out && told > cap)
+        });
         let _ = tell.send(Piece::Closed);
     });
 }
 
-/// How long the pipes may stay quiet once git has exited: a helper it
-/// left behind can hold them.
+/// How long the pipes may stay quiet once git has exited and what it said
+/// is read: a helper it left behind can hold them.
 const GRACE: Duration = Duration::from_secs(1);
+/// How often git is looked at while its pipes say nothing: they end only
+/// once it is seen to have exited.
+const WATCH: Duration = Duration::from_millis(5);
 /// The most pieces of git's output read ahead of the sink.
 const PIECES: usize = 16;
 
 /// Runs `command` for at most `time`, returning at most `limit` bytes of
 /// its standard output. Its standard error is read to its end, so a git
 /// that says much never dies on a closed pipe, and its start kept for the
-/// reason. git's own exit decides: once it has exited, what its pipes
-/// gave within `GRACE` is its answer. Past `time`, or past `limit`, git
+/// reason. git's own exit decides: once it has exited, what it wrote is
+/// its answer, however late that is read (`ending`), with what its pipes
+/// gave within `GRACE`; one whose end is not found by `time` is no answer,
+/// since it may be cut. Past `time`, or past `limit`, git
 /// is killed and the readers left to end with whatever it started.
 pub(crate) fn run(command: &mut Command, limit: u64, time: Duration) -> Result<Vec<u8>, Failure> {
     run_fed(command, None, limit, time)
@@ -2749,11 +2742,12 @@ fn run_heard(
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Failure::Start)?;
+    let (stdout, output, output_end) = crate::ending::pipe().map_err(Failure::Start)?;
+    let (stderr, errors, errors_end) = crate::ending::pipe().map_err(Failure::Start)?;
+    let spawned = command.stdout(stdout).stderr(stderr).spawn();
+    // The command held the pipes' writing ends.
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = spawned.map_err(Failure::Start)?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         std::thread::spawn(move || {
             let _ = std::io::Write::write_all(&mut stdin, &input);
@@ -2762,16 +2756,13 @@ fn run_heard(
     // Bounded, so a slow sink holds git back rather than its output
     // piling up here.
     let (tell, heard) = mpsc::sync_channel(PIECES);
-    let mut open = 0;
-    if let Some(stdout) = child.stdout.take() {
-        reader(stdout, tell.clone(), true, limit);
-        open += 1;
-    }
-    if let Some(stderr) = child.stderr.take() {
-        reader(stderr, tell.clone(), false, 4096);
-        open += 1;
-    }
-    drop(tell);
+    reader(output, tell.clone(), true, limit);
+    reader(errors, tell, false, 4096);
+    let mut open = 2;
+    // The pipes to mark once git has exited, and how many may still hold
+    // what it said.
+    let mut ends = Some([output_end, errors_end]);
+    let mut unread = 2usize;
     let stop = |child: &mut std::process::Child, why: Failure| {
         let _ = child.kill();
         let _ = child.wait();
@@ -2793,12 +2784,25 @@ fn run_heard(
         // them heard: what it said is all taken, however slow the sink,
         // and only a pipe a helper holds quiet is left.
         let until = exited.map_or(deadline, |(_, grace)| grace.min(deadline));
-        if exited.is_some() && now >= until {
-            break;
+        if exited.is_some() {
+            for end in ends.take().into_iter().flatten() {
+                if !end.mark() {
+                    unread = unread.saturating_sub(1);
+                }
+            }
+            if unread == 0 && now >= until {
+                break;
+            }
+            // What git said may not all have come: a helper can keep a pipe
+            // so full that the mark finds no room.
+            if unread > 0 && now >= deadline {
+                return stop(&mut child, Failure::TimedOut(time));
+            }
         }
-        let wait = until
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(20));
+        let wait = match unread {
+            0 => until.saturating_duration_since(now).min(WATCH),
+            _ => WATCH,
+        };
         let piece = heard.recv_timeout(wait);
         // Standard output alone carries the answer: a helper's chatter
         // on standard error renews nothing.
@@ -2821,6 +2825,7 @@ fn run_heard(
                 let room = 4096usize.saturating_sub(err.len());
                 err.extend_from_slice(bytes.get(..room.min(bytes.len())).unwrap_or_default());
             }
+            Ok(Piece::Passed) => unread = unread.saturating_sub(1),
             Ok(Piece::Closed) => open -= 1,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => open = 0,
@@ -4235,6 +4240,47 @@ pub(crate) mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// What git said is its answer though the threads that read its pipes
+    /// have their first turn, on a busy machine, only past the grace.
+    #[test]
+    fn an_answer_read_late_is_not_cut() {
+        if Command::new("sh").arg("-c").arg("true").status().is_err() {
+            logged!("skipped: no sh on PATH");
+            return;
+        }
+        let _late = crate::ending::hold(GRACE * 2, false);
+        let time = Duration::from_secs(60);
+        let said = run(Command::new("sh").args(["-c", "echo one"]), 64, time).unwrap();
+        assert_eq!(said, b"one\n");
+        let refused = run(
+            Command::new("sh").args(["-c", "echo why >&2; exit 3"]),
+            64,
+            time,
+        );
+        assert!(
+            matches!(&refused, Err(Failure::Exit(3, why)) if why == "why"),
+            "{refused:?}"
+        );
+    }
+
+    /// A helper that keeps a pipe full leaves no room for the mark: the run
+    /// ends at its time, and says so rather than give what may be cut.
+    #[test]
+    fn a_mark_that_finds_no_room_ends_a_run_at_its_time() {
+        if Command::new("sh").arg("-c").arg("true").status().is_err() {
+            logged!("skipped: no sh on PATH");
+            return;
+        }
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _stuck = crate::ending::hold(Duration::ZERO, true);
+            let mut flooded = crate::pipe_parent::parent("hi", "flooding");
+            let _ = tell.send(run(&mut flooded, 64, GRACE * 3));
+        });
+        let ran = told.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(matches!(ran, Err(Failure::TimedOut(_))), "{ran:?}");
     }
 
     /// A sink that refuses what git says ends it, said as the sink's.

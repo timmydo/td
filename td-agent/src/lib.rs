@@ -63,6 +63,7 @@ pub mod cost;
 pub mod desktop_worker;
 pub mod diagnostics;
 pub mod egress;
+mod ending;
 pub mod files;
 pub mod limit;
 pub mod live;

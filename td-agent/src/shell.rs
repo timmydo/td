@@ -8,7 +8,6 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -33,7 +32,8 @@ pub const SHOWN_TAIL: usize = 15 * 1024;
 /// The most lines of matches `grep` shows.
 pub const MAX_GREP_LINES: usize = 1000;
 /// How long output is still read after the call's process ended, for a
-/// descendant's last writes, before the call returns without it.
+/// descendant's last writes, before the call returns without it. What the
+/// process itself wrote is read however long that takes (`ending`).
 const DRAIN: Duration = Duration::from_millis(300);
 /// How often the wait looks at the process, the clock and the cancel.
 const TICK: Duration = Duration::from_millis(20);
@@ -179,7 +179,13 @@ pub struct Exit {
     /// Output still came at `MAX_LINGER` after its end, and the rest was
     /// not read.
     pub cut: bool,
+    /// Reading ended before all that a foreground call's process itself
+    /// wrote was known to be read.
+    pub unread: bool,
 }
+
+/// What a foreground call's status adds when it is `unread`.
+const UNREAD_NOTE: &str = "; its output may not have been read to its end";
 
 impl Exit {
     /// The line that says how it ended.
@@ -189,12 +195,16 @@ impl Exit {
             (None, Some(signal)) => format!("killed by signal {signal}"),
             (None, None) => "no exit status".to_string(),
         };
+        let note = if self.unread { UNREAD_NOTE } else { "" };
         match self.stopped {
             Some(Stopped::TimedOut) => {
-                format!("timed out after {} ms, {how}", self.timeout.as_millis())
+                format!(
+                    "timed out after {} ms, {how}{note}",
+                    self.timeout.as_millis()
+                )
             }
-            Some(Stopped::Cancelled) => format!("interrupted, {how}"),
-            None => how,
+            Some(Stopped::Cancelled) => format!("interrupted, {how}{note}"),
+            None => how + note,
         }
     }
 
@@ -259,14 +269,17 @@ fn confined_environment(lookup: impl Fn(&str) -> Option<OsString>) -> Vec<(OsStr
 /// Runs `command`, its standard input empty and its standard output and
 /// error one stream, until it ends, `timeout` passes or `cancel` is set,
 /// giving `sink` each piece of output as it comes; after it ends, what
-/// is left is read for `DRAIN`.
+/// it wrote is read, and what a descendant still writes for `DRAIN`. A
+/// descendant can keep the end of the first from being found: that is
+/// waited for no longer than `MAX_LINGER`, nor past `timeout` or `cancel`,
+/// and the answer says so (`Exit::unread`).
 pub fn run(
     command: Command,
     timeout: Duration,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(&[u8]),
 ) -> Result<Exit, String> {
-    run_draining(command, timeout, cancel, sink, false, kill)
+    run_draining(command, timeout, cancel, sink, Some(MAX_LINGER), kill)
 }
 
 /// `run` in a process group of its own, which a stop ends whole: only what
@@ -278,7 +291,14 @@ pub fn run_group(
     cancel: &AtomicBool,
 ) -> Result<Exit, String> {
     command.process_group(0);
-    run_draining(command, timeout, cancel, &mut |_| {}, false, kill_group)
+    run_draining(
+        command,
+        timeout,
+        cancel,
+        &mut |_| {},
+        Some(MAX_LINGER),
+        kill_group,
+    )
 }
 
 fn kill(child: &mut Child) {
@@ -298,7 +318,7 @@ fn kill_group(child: &mut Child) {
 }
 
 /// `run` for a background process, whose output is all kept: after it
-/// ends, what is left is read until the pipe is quiet for `DRAIN`,
+/// ends, a descendant's is read until the pipe is quiet for `DRAIN`,
 /// however long `sink` takes each piece, for at most `MAX_LINGER`.
 pub fn run_whole(
     command: Command,
@@ -306,7 +326,7 @@ pub fn run_whole(
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(&[u8]),
 ) -> Result<Exit, String> {
-    run_draining(command, timeout, cancel, sink, true, kill)
+    run_draining(command, timeout, cancel, sink, None, kill)
 }
 
 /// What a background call's answer adds when output was still coming
@@ -314,20 +334,25 @@ pub fn run_whole(
 pub const CUT_NOTE: &str = "; output still came a minute after its end, and the rest was not read";
 
 /// How long a background process's output is still read after it ends,
-/// while a descendant still writes.
+/// while a descendant still writes, and how long the end of a foreground
+/// one's is looked for.
 const MAX_LINGER: Duration = Duration::from_secs(60);
 
+/// `foreground` is how long a foreground call looks for the end of what its
+/// process wrote; none for a background one, whose output is all kept.
 fn run_draining(
     mut command: Command,
     timeout: Duration,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(&[u8]),
-    whole: bool,
+    foreground: Option<Duration>,
     kill: fn(&mut Child),
 ) -> Result<Exit, String> {
+    let whole = foreground.is_none();
     let started = Instant::now();
-    let (mut reader, writer) = std::io::pipe().map_err(|e| format!("a pipe: {e}"))?;
-    let errors = writer.try_clone().map_err(|e| format!("a pipe: {e}"))?;
+    let no_pipe = |e: std::io::Error| format!("a pipe: {e}");
+    let (writer, output, end) = crate::ending::pipe().map_err(no_pipe)?;
+    let errors = writer.try_clone().map_err(no_pipe)?;
     command.stdin(Stdio::null()).stdout(writer).stderr(errors);
     let mut child = command
         .spawn()
@@ -336,23 +361,13 @@ fn run_draining(
     // every holder has closed it.
     drop(command);
     // Bounded, so output the call has not taken waits in the pipe, and
-    // the writer with it, rather than in this process's memory.
-    let (chunks, from_pipe) = mpsc::sync_channel::<Vec<u8>>(PIPE_QUEUE);
+    // the writer with it, rather than in this process's memory. None comes
+    // after all the process itself wrote.
+    let (chunks, from_pipe) = mpsc::sync_channel::<Option<Vec<u8>>>(PIPE_QUEUE);
     let reading = std::thread::Builder::new().spawn(move || {
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => {
-                    if chunks
-                        .send(buffer.get(..n).unwrap_or_default().to_vec())
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-        }
+        output.read(&mut vec![0u8; 64 * 1024], |bytes| {
+            chunks.send(bytes.map(<[u8]>::to_vec)).is_ok()
+        });
     });
     if let Err(e) = reading {
         kill(&mut child);
@@ -364,10 +379,13 @@ fn run_draining(
     let mut stopped = None;
     let mut status = None;
     let mut ended_at: Option<Instant> = None;
+    // Marks the pipe once the process has ended, and whether all it wrote
+    // has been read: until then no time passed says that the rest is a
+    // descendant's.
+    let mut end = Some(end);
+    let mut read_whole = false;
     // When the pipe last brought output.
     let mut heard = started;
-    // Whether the pipe may still bring output: a process that closes its
-    // output and runs on is waited for by the clock, not by spinning.
     let mut open = true;
     let cut = loop {
         // The process's state, the cancel and the clock are looked at on
@@ -375,7 +393,14 @@ fn run_draining(
         let quiet_since = |at: Instant| if whole { at.max(heard) } else { at };
         if let Some(at) = ended_at {
             let lingered = whole && at.elapsed() >= MAX_LINGER;
-            if !open || quiet_since(at).elapsed() >= DRAIN || lingered {
+            // A descendant can keep the pipe so full that the mark finds
+            // no room: a foreground call goes on without it then.
+            let unfound = foreground.is_some_and(|most| {
+                let stop = cancel.load(Ordering::Relaxed) || Instant::now() >= deadline;
+                at.elapsed() >= if stop { DRAIN } else { most }
+            });
+            let quiet = read_whole && quiet_since(at).elapsed() >= DRAIN;
+            if !open || quiet || lingered || unfound {
                 break open && lingered;
             }
         } else if let Some(exited) = match child.try_wait() {
@@ -400,19 +425,26 @@ fn run_draining(
             status = Some(child.wait().map_err(|e| format!("waiting: {e}"))?);
             ended_at = Some(Instant::now());
         }
-        let wait = ended_at.map_or(TICK, |at| {
-            DRAIN.saturating_sub(quiet_since(at).elapsed()).min(TICK)
-        });
+        if ended_at.is_some() {
+            if let Some(end) = end.take() {
+                read_whole = !end.mark();
+            }
+        }
+        let wait = match ended_at {
+            Some(at) if read_whole => DRAIN.saturating_sub(quiet_since(at).elapsed()).min(TICK),
+            _ => TICK,
+        };
         if !open {
             std::thread::sleep(wait);
             continue;
         }
         match from_pipe.recv_timeout(wait) {
-            Ok(chunk) => {
+            Ok(Some(chunk)) => {
                 output.push(&chunk);
                 sink(&chunk);
                 heard = Instant::now();
             }
+            Ok(None) => read_whole = true,
             Err(RecvTimeoutError::Disconnected) => open = false,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -426,6 +458,7 @@ fn run_draining(
         elapsed: started.elapsed(),
         timeout,
         cut,
+        unread: !whole && open && !read_whole,
     })
 }
 
@@ -486,8 +519,9 @@ pub enum Stream {
 /// `took` here, on the caller's thread, so a writer held forever by a
 /// descendant that keeps the input and never reads holds nothing of the
 /// caller's. Each piece of its output and standard error goes to `sink`
-/// as it comes; after it ends, what is left is read until the pipes are
-/// quiet for `DRAIN`, for at most `MAX_LINGER`, or until `cancel`.
+/// as it comes; after it ends, what it wrote is read, and what a
+/// descendant still writes until the pipes are quiet for `DRAIN`, for at
+/// most `MAX_LINGER`, or until `cancel`.
 pub fn serve(
     mut command: Command,
     cancel: &AtomicBool,
@@ -496,15 +530,16 @@ pub fn serve(
     sink: &mut dyn FnMut(Stream, &[u8]),
 ) -> Result<Exit, String> {
     let started = Instant::now();
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let pipe = || crate::ending::pipe().map_err(|e| format!("a pipe: {e}"));
+    let (stdout, output, output_end) = pipe()?;
+    let (stderr, errors, errors_end) = pipe()?;
+    command.stdin(Stdio::piped()).stdout(stdout).stderr(stderr);
     let mut child = command
         .spawn()
         .map_err(|e| format!("{}: {e}", command.get_program().to_string_lossy()))?;
-    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let (Some(mut stdin), Some(stdout), Some(stderr)) = pipes else {
+    // It holds the pipes' writing ends.
+    drop(command);
+    let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return Err("the program's pipes were not made".into());
@@ -526,26 +561,15 @@ pub fn serve(
             }
         }
     });
-    let (chunks, from_pipes) = mpsc::sync_channel::<(Stream, Vec<u8>)>(PIPE_QUEUE);
+    // As in `run_draining`: None comes after all the program itself wrote.
+    let (chunks, from_pipes) = mpsc::sync_channel::<(Stream, Option<Vec<u8>>)>(PIPE_QUEUE);
     let mut readers = Vec::new();
-    for (stream, mut pipe) in [
-        (Stream::Output, Box::new(stdout) as Box<dyn Read + Send>),
-        (Stream::Errors, Box::new(stderr)),
-    ] {
+    for (stream, pipe) in [(Stream::Output, output), (Stream::Errors, errors)] {
         let chunks = chunks.clone();
         readers.push(std::thread::Builder::new().spawn(move || {
-            let mut buffer = vec![0u8; 64 * 1024];
-            loop {
-                match pipe.read(&mut buffer) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => {
-                        let piece = buffer.get(..n).unwrap_or_default().to_vec();
-                        if chunks.send((stream, piece)).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
+            pipe.read(&mut vec![0u8; 64 * 1024], |bytes| {
+                chunks.send((stream, bytes.map(<[u8]>::to_vec))).is_ok()
+            });
         }));
     }
     drop(chunks);
@@ -557,6 +581,10 @@ pub fn serve(
     let mut stopped = None;
     let mut status = None;
     let mut ended_at: Option<Instant> = None;
+    // The pipes to mark once the program has ended, and how many may still
+    // hold what it wrote.
+    let mut ends = Some([output_end, errors_end]);
+    let mut unread = 2usize;
     // When the pipes last brought output.
     let mut heard = started;
     let mut open = true;
@@ -568,7 +596,7 @@ pub fn serve(
         }
         if let Some(at) = ended_at {
             let lingered = at.elapsed() >= MAX_LINGER;
-            let quiet = at.max(heard).elapsed() >= DRAIN;
+            let quiet = unread == 0 && at.max(heard).elapsed() >= DRAIN;
             if !open || quiet || lingered || cancel.load(Ordering::Relaxed) {
                 break open && lingered;
             }
@@ -588,15 +616,23 @@ pub fn serve(
             status = Some(child.wait().map_err(|e| format!("waiting: {e}"))?);
             ended_at = Some(Instant::now());
         }
+        if ended_at.is_some() {
+            for end in ends.take().into_iter().flatten() {
+                if !end.mark() {
+                    unread = unread.saturating_sub(1);
+                }
+            }
+        }
         if !open {
             std::thread::sleep(TICK);
             continue;
         }
         match from_pipes.recv_timeout(TICK) {
-            Ok((stream, piece)) => {
+            Ok((stream, Some(piece))) => {
                 sink(stream, &piece);
                 heard = Instant::now();
             }
+            Ok((_, None)) => unread = unread.saturating_sub(1),
             Err(RecvTimeoutError::Disconnected) => open = false,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -610,6 +646,7 @@ pub fn serve(
         elapsed: started.elapsed(),
         timeout: Duration::ZERO,
         cut,
+        unread: false,
     })
 }
 
@@ -706,8 +743,10 @@ impl Grep {
         let shown: Vec<&str> = lines.by_ref().take(MAX_GREP_LINES).collect();
         let more = lines.count();
         let mut out = match (exit.stopped, exit.code) {
-            (None, Some(1)) if text.is_empty() => return "[no matches]\n".to_string(),
-            (None, Some(0 | 1)) => String::new(),
+            (None, Some(1)) if text.is_empty() && !exit.unread => {
+                return "[no matches]\n".to_string()
+            }
+            (None, Some(0 | 1)) if !exit.unread => String::new(),
             _ => format!("[{}]\n", exit.status()),
         };
         for line in shown {
@@ -908,6 +947,77 @@ mod tests {
         assert_eq!(exit.code, Some(0));
         assert!(exit.output.text().starts_with("parent"));
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// What a process wrote is its output though the thread that reads the
+    /// pipe has its first turn, on a busy machine, only once the process
+    /// has ended and the drain is over; a descendant that then still holds
+    /// the pipe changes nothing.
+    #[test]
+    fn output_read_late_is_not_lost() {
+        let _late = crate::ending::hold(DRAIN * 3, false);
+        let never = AtomicBool::new(false);
+        let time = Duration::from_secs(60);
+        let here = || shell("echo here", &std::env::temp_dir(), false);
+        let exit = run(here(), time, &never, &mut |_| {}).unwrap();
+        assert_eq!(exit.output.text(), "here\n");
+        let exit = run_whole(here(), time, &never, &mut |_| {}).unwrap();
+        assert_eq!(exit.output.text(), "here\n");
+        let held = crate::pipe_parent::parent("parent", "quiet");
+        let exit = run(held, time, &never, &mut |_| {}).unwrap();
+        assert!(exit.output.text().starts_with("parent"));
+        let mut said = (Vec::new(), Vec::new());
+        let (_input, input) = mpsc::channel();
+        let both = shell(
+            "echo out; echo err >&2; exit 3",
+            &std::env::temp_dir(),
+            false,
+        );
+        let exit = serve(
+            both,
+            &never,
+            input,
+            &mut |_| {},
+            &mut |stream, piece| match stream {
+                Stream::Output => said.0.extend_from_slice(piece),
+                Stream::Errors => said.1.extend_from_slice(piece),
+            },
+        )
+        .unwrap();
+        assert_eq!(exit.code, Some(3));
+        assert_eq!(said, (b"out\n".to_vec(), b"err\n".to_vec()));
+    }
+
+    /// A descendant that keeps a non-blocking pipe full leaves no room for
+    /// the mark. The call ends all the same, at a cancel, at its timeout or
+    /// after the longest it looks, and says what it did not find.
+    #[test]
+    fn a_mark_that_finds_no_room_holds_no_call() {
+        let (long, some) = (Duration::from_secs(600), Duration::from_secs(3));
+        for (timeout, foreground, cancels) in [
+            (long, MAX_LINGER * 10, true),
+            (some, MAX_LINGER * 10, false),
+            (long, some, false),
+        ] {
+            let (tell, told) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _stuck = crate::ending::hold(Duration::ZERO, true);
+                let cancel = AtomicBool::new(false);
+                let exit = run_draining(
+                    crate::pipe_parent::parent("parent", "flooding"),
+                    timeout,
+                    &cancel,
+                    &mut |_| cancel.store(cancels, Ordering::Relaxed),
+                    Some(foreground),
+                    kill,
+                );
+                let _ = tell.send(exit);
+            });
+            let exit = told.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+            assert!(exit.unread);
+            assert!(exit.status().ends_with(UNREAD_NOTE), "{}", exit.status());
+            assert!(exit.output.total() > 0);
+        }
     }
 
     #[test]

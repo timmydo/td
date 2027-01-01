@@ -6176,9 +6176,11 @@ bounds, https below a kilobyte a second for a minute and ssh in
 BatchMode that cannot connect in 30 seconds or whose server stops
 answering for a minute. A fetch is killed after an hour and any other
 git after two minutes; git's standard error is read to its end, so a
-chatty helper never ends a good fetch on a closed pipe, and once git has
-exited its answer is what its pipes gave within a second, though a
-helper it left behind still holds them. Desktop source lookups use a
+chatty helper never ends a good fetch on a closed pipe. Once git has
+exited its answer is all it wrote, found by the mark of `shell` (§12),
+and what its pipes gave within a second more, though a helper it left
+behind still holds them. If the mark has not passed by git's time the run
+fails as timed out, since the answer may be cut. Desktop source lookups use a
 separate read-only command shape. Run the image's `/bin/git` at `/`
 with a cleared environment and fixed `GIT_DIR` and safe directory
 `/var/lib/td-admin/repository.git` (td-update/ADMIN.md). Ignore
@@ -7415,7 +7417,8 @@ does not fit, as a foreground call's is dropped from the live view; and
 once the process ends it reads what is left until the pipe has been
 quiet for 300 ms, however long each piece waits for room, for at most a
 minute (`shell::run_whole`; its answer says when output was still coming
-then), where a foreground call stops 300 ms after its end. The watcher
+then), where a foreground call reads what the process itself wrote and a
+descendant's for 300 ms from its end. The watcher
 writes it to `processes/` in the conversation's directory
 (`output::Writer`), in segment files of a quarter of
 `background_output_bytes` (§15: 64 KiB to 1 GiB, 16 MiB by default,
@@ -7759,8 +7762,9 @@ credit, only, as every frame does, for the pipe, and says how much
 went. A `took` frees room as the client's reader thread reaches it,
 behind the replies before it, so whoever sends must keep reading
 replies. Standard output goes up as raw bytes and standard error as
-text, both waiting for room; after the program ends, what is left is
-read until its pipes close or are quiet for 300 ms, for at most a
+text, both waiting for room; after the program ends, what it wrote is
+read, as `shell`'s is, and what a descendant still writes until the pipes
+close or are quiet for 300 ms, for at most a
 minute; a cancel ends that reading too, and one that ends the program
 reads none of what is left.
 
@@ -8283,8 +8287,14 @@ to 600,000, and a `workdir` that is not a directory is refused naming
 it. The process, the cancel and the clock are looked at on every pass,
 so a process that writes without pause still ends. A timeout or a cancel
 kills `sh` alone; what it started is the jail instance's teardown's to
-end (§8), and once `sh` has ended its output is read for 300 ms more,
-then the call returns whatever a descendant still holds. The log keeps
+end (§8). What `sh` wrote before it ended is read whole, however late a
+busy machine lets that be: the call marks the pipe's end then
+(`src/ending.rs`), and the mark is never output. What a descendant writes
+after is read for 300 ms from `sh`'s end, and the call returns whatever it
+still holds. A descendant that made the pipe non-blocking can keep it so
+full that the mark finds no room: the call then returns a minute after
+`sh`'s end, or 300 ms after it once cancelled or past its timeout, and its
+status says that output may be missing. The log keeps
 the output's first and last 64 KiB as `kept`, not the whole of it, with
 the bytes between counted, a character the cut splits among them; the
 model is shown its first and last 15 KiB and that count, after the exit

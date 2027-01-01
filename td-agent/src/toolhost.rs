@@ -858,7 +858,7 @@ fn act(
                 sink,
             )?;
             let text = match (exit.stopped, exit.code) {
-                (None, Some(0)) if exit.output.total() == 0 => {
+                (None, Some(0)) if exit.output.total() == 0 && !exit.unread => {
                     format!("sed ran over {} files", sed.paths.len())
                 }
                 _ => exit.render(),
