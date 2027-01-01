@@ -55,7 +55,7 @@ pub fn labels(now: i64) -> Result<(Label, Label)> {
     ))
 }
 
-fn visit<E: From<io::Error>>(
+pub fn visit<E: From<io::Error>>(
     directory: &Path,
     mut inspect: impl FnMut(Label, fs::DirEntry) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {

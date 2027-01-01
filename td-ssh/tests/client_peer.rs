@@ -1438,6 +1438,107 @@ fn a_server_that_refuses_the_login_ends_a_reconnection() {
     terminal.assert_cooked();
 }
 
+/// `td-mail-backup open FILE | ssh operator restore` (td-mta/OPERATING.md): a
+/// secret is typed at the terminal at the same time, so ssh may not touch it.
+#[test]
+fn a_restore_in_a_pipe_leaves_the_terminal_to_the_program_before_it() {
+    const KEYS: &[u8] = b"typed for another program\n";
+    let scene = Scene::new();
+    let dir = scene.dir.path();
+    let key = ed25519::SigningKey::from_seed(&[42; 32]).unwrap();
+    let port = scene.listener.local_addr().unwrap().port();
+    let host = format!(
+        "[127.0.0.1]:{port} ssh-ed25519 {}\n",
+        td_encoding::base64(&kex::ed25519_public_blob(&key.public_key()))
+    );
+    let protected = include_str!("fixtures/protected_ed25519");
+    let own = fs::read_to_string(dir.join("key")).unwrap();
+    let askpass = dir.join("askpass");
+    fs::write(&askpass, "#!/bin/sh\necho hunter2\n").unwrap();
+    fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for (case, known, private, window) in [
+        ("as documented", true, &own[..], false),
+        ("unknown host", false, &own[..], false),
+        ("passphrase", true, protected, false),
+        ("passphrase in a window", true, protected, true),
+    ] {
+        fs::write(dir.join("known_hosts"), if known { &host } else { "" }).unwrap();
+        fs::write(dir.join("key"), private).unwrap();
+        let mut terminal = Terminal::new();
+        terminal.type_keys(KEYS);
+        let options = if window { "" } else { "-o BatchMode=yes" };
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!(
+                "printf 'the backup' | \"$0\" -F /dev/null -p {port} -i key \
+                 -o UserKnownHostsFile=known_hosts -o GlobalKnownHostsFile=none \
+                 {options} u@127.0.0.1 restore"
+            ))
+            .arg(SSH)
+            .current_dir(dir)
+            .env_remove("SSH_ASKPASS")
+            .env_remove("SSH_ASKPASS_REQUIRE")
+            .stdin(terminal.stdin())
+            .stdout(terminal.stdin())
+            .stderr(File::create(scene.stderr_path()).unwrap());
+        if window {
+            command
+                .env("SSH_ASKPASS", &askpass)
+                .env("SSH_ASKPASS_REQUIRE", "force");
+        }
+        sys::lead_session(&mut command, true);
+        let mut child = Killed(command.spawn().unwrap());
+        let mut works = true;
+        if known {
+            let mut peer = scene.accept();
+            if private == protected {
+                peer.refuse_none();
+                peer.send(&Writer::message(msg::USERAUTH_PK_OK));
+                works = window;
+                if works {
+                    peer.expect(msg::USERAUTH_REQUEST);
+                    peer.send(&Writer::message(msg::USERAUTH_SUCCESS));
+                }
+            } else {
+                peer.login();
+            }
+            if works {
+                peer.open_channel(1 << 20);
+                assert_eq!(peer.request(true), "exec", "{case}");
+                peer.answer(true);
+                assert_eq!(typed(&mut peer), b"the backup", "{case}");
+                terminal.assert_cooked();
+                peer.finish(0);
+            }
+            assert_eq!(
+                ended(&mut child.0, &scene).code(),
+                Some(if works { 0 } else { 255 }),
+                "{case}: {}",
+                scene.stderr()
+            );
+        } else {
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scene.accept()));
+            assert!(refused.is_err());
+            assert_eq!(ended(&mut child.0, &scene).code(), Some(255), "{case}");
+            assert_eq!(fs::read(dir.join("known_hosts")).unwrap(), b"");
+        }
+        terminal.assert_cooked();
+        // Nothing read the keys, and nothing was asked where they are typed.
+        let mut keys = [0; 64];
+        let count = terminal.slave.read(&mut keys).unwrap();
+        assert_eq!(&keys[..count], KEYS, "{case}");
+        let mut shown = [0; 256];
+        let count = terminal.master.read(&mut shown).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&shown[..count]),
+            "typed for another program\r\n",
+            "{case}"
+        );
+    }
+}
+
 /// Nothing was kept that could unlock it, so the person is asked again, on a terminal
 /// lent for the question and raw again after it.
 #[test]

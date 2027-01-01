@@ -165,7 +165,7 @@ changes nothing else here. [The switch](SERVER.md#the-switch) says more.
 
 A td desktop includes `td-mail-backup` and [td-jobs](../td-jobs/DESIGN.md).
 A copy contains all mail and credentials. Protect the machine that keeps
-it as carefully as the server.
+it as carefully as the server, and [encrypt the copies](#encrypt-the-copies).
 
 Make an Ed25519 key without a passphrase on that machine and give its
 public part to the server. This replaces the previous backup key. The
@@ -219,23 +219,110 @@ saved it.
 
 To check a saved file again on the desktop, run
 `td-mail-backup verify "$HOME/mail-copies/mail-2026-01-31"`, substituting
-its date. A successful check is still only a check of the backup stream.
-Practise a restore too.
+its date. For a readable copy this checks the backup stream. For an
+encrypted one it finds damage, and `verify --secret` checks the stream.
+Neither replaces [practising a restore](#practise-a-restore).
+
+### Encrypt the copies
+
+With a public key on the desktop the daily job can write copies that it
+cannot open. Only the secret opens them, which you keep and td does not.
+This protects a backup disk that is thrown away, stolen or repaired, and
+copies of the copies that you keep elsewhere.
+
+It does not protect from somebody who can use this desktop: the SSH key
+of the job fetches a whole readable backup at any time. Nor does it
+change what td-mail or another mail program keeps of your mail on any
+machine. If the secret is lost, nobody can open the copies.
+
+Do this once, in your home directory:
+
+1. Open the password notebook and have paper ready. Then run
+
+   ```text
+   td-mail-backup key mail-copies.key
+   ```
+
+   It shows the name of the key and its secret, 56 characters, once. Put
+   both in the notebook and on paper, and keep the paper in another
+   building than the desktop. Press Enter and give the secret back, best
+   from the paper. Only then is the public part written to
+   `mail-copies.key`. Leave that file in your home: do not put it on the
+   disk with the copies.
+2. Change the second line of `~/.config/td-jobs/mail-backup`:
+
+   ```text
+   run = td-mail-backup pull mail-copies --key mail-copies.key
+   ```
+
+3. Run `td-jobs run mail-backup` and wait until `td-jobs log mail-backup`
+   says `encrypted for key` and the name.
+4. Prove that the secret opens the new copy. It is asked for:
+
+   ```text
+   td-mail-backup verify --secret "$HOME/mail-copies/mail-2026-01-31"
+   ```
+
+Readable copies from before stay, and nothing deletes them because of the
+key. They go as the others do: the last daily one after seven days, the
+last weekly one after eight weeks. To be rid of them sooner, do step 4
+first. `td-mail-backup verify FILE` says `verified` of a readable copy,
+and `unchanged since it was written for key` of an encrypted one. Remove
+each readable one with `rm`, its weekly name too. You lose the older days
+with them. Removing a file does not overwrite it: a disk that ever held
+readable copies has to be erased whole before you give it away. Look for
+readable copies elsewhere too.
+
+A pull without `--key` is refused in a directory with encrypted copies.
+
+If somebody may have seen the secret, or you lost it, make a new key under
+another file name and change the job. Copies made before still need the
+old secret, so keep it as long as you keep them.
 
 ## Restore
 
-Practise this once before mail that matters depends on it.
+[Practise this](#practise-a-restore) once before mail that matters depends on
+it.
 
 1. Switch the old machine off, if it still runs.
-2. Start a new server with the same host name and an empty data disk. It has
-   a new SSH host key: compare it, and put it in the place of the old one in
-   the `known_hosts` of the operator and of the machine that keeps the
-   backups.
-3. Give it the newest backup, and create no account before:
+2. Start a new server with the same host name and an empty data disk. If your
+   operator key has a passphrase, make one without for the new server's
+   image, and name its file in the SSH host entry `operator`:
+
+   ```text
+   ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/restore"
+   ```
+
+   The server has a new SSH host key: compare it, and put it in the place of
+   the old one in the `known_hosts` of the operator and of the machine that
+   keeps the backups. `ssh operator status` must work without a question
+   before you go on.
+3. Give it the newest backup, and create no account before. A readable copy
+   goes in as it is:
 
    ```text
    ssh operator restore < mail-2026-01-31
    ```
+
+   An encrypted one is opened on the way. Have its secret ready, which is
+   asked for:
+
+   ```text
+   td-mail-backup open mail-2026-01-31 | ssh -o BatchMode=yes operator restore
+   ```
+
+   `BatchMode` keeps ssh from asking anything at the terminal where you type
+   the secret. That is why the operator key has no passphrase. On a Linux
+   desktop that is not td a window can ask for one instead, if `td-pinentry`
+   is on the `PATH`. That program does not exist on td:
+
+   ```text
+   td-mail-backup open mail-2026-01-31 |
+     SSH_ASKPASS=td-pinentry SSH_ASKPASS_REQUIRE=force ssh operator restore
+   ```
+
+   The whole copy is checked before its first byte leaves. If `open` says
+   that it is damaged, take the one before.
 
    If it fails, nothing has changed and it can be repeated. Only the error
    `restart` means that the backup is in its place already: then restart the
@@ -253,6 +340,42 @@ Practise this once before mail that matters depends on it.
 Messages that waited to be sent when the backup was made are not sent. Their
 sender finds a report for each in the Inbox, and sends again what did not
 arrive. Mail that came after the backup is lost.
+
+### Practise a restore
+
+Do this once the daily job works, and again after you changed the key or
+the server. It leaves your real server and its DNS alone.
+
+1. Pretend that the desktop is gone. Take only what you would still have:
+   - a copy of the backup from another disk or place than the desktop,
+   - for an encrypted copy, its secret on paper,
+   - a td machine, or another Linux machine with `td-mail-backup` built
+     from td's source,
+   - the way into the account where the servers run, and for a real loss
+     also into the one where the DNS is.
+
+   Keys of the old desktop are not needed. Make a new operator key without
+   a passphrase for the new server's image, as in step 2 above, and a new
+   backup key afterwards.
+2. Start a new server with a host name of its own and an empty data disk,
+   in td-infra's terms a `rehearsal`. Make an SSH host entry `practice`
+   for it, like `operator`, and put its host key in `known_hosts` once you
+   compared it. `ssh practice status` must work without a question about the
+   host before you go on. With the real host name it could ask for the
+   real one's certificate, and could use up what the authority allows.
+3. Check the copy, then give it to the new server:
+
+   ```text
+   td-mail-backup verify --secret mail-2026-01-31
+   td-mail-backup open mail-2026-01-31 | ssh -o BatchMode=yes practice restore
+   ```
+
+   A readable copy goes in as in step 3 above.
+4. `ssh practice account-list` names every address you expect, and
+   `ssh practice status` shows `store_bytes` like the real one. That it
+   has no certificate is right: do not give it `accept-terms`.
+5. Write down how long it took and what was missing.
+6. Remove the new server and its data disk. Both hold all of your mail.
 
 ## Update and go back
 

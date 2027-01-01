@@ -607,7 +607,10 @@ refused.
 A machine elsewhere pulls a backup once a day. It keeps the last seven, and one
 of each of the last eight weeks, so that a fault noticed late can be undone. The
 backup contains all mail and all credentials, so that machine is trusted as
-the server is. A backup is taken while the server works. It is first written
+the server is. It can [encrypt its copies](OPERATING.md#encrypt-the-copies)
+with a key that cannot open them, which protects the copies and not the
+machine. `restore` takes only the opened backup. A backup is taken while the
+server works. It is first written
 whole to the data disk, which therefore needs as much free space as the store
 uses and one GiB more. If there is less, `backup` refuses at once and leaves the
 room to the mail. Every block of the copy is checked before the first byte

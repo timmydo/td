@@ -4,7 +4,8 @@ td-pty is td's PTY: the `/dev/ptmx` device, a child started on its slave,
 the threads that carry the child's output, keyboard input and exit, and a
 foreground relay over this process's own terminal. It depends on nothing
 but `std`. td-term and td-mux run their shells through it, td-sandbox
-its relay and workspace entry. Tests of td-init, td-sh, td-ssh and
+its relay and workspace entry, and td-mail-backup asks for a secret without
+echo through the relay. Tests of td-init, td-sh, td-ssh and
 td-util open real terminals with it. None of them stages the UI
 toolkit for a terminal device.
 
@@ -74,7 +75,7 @@ teardown path). The raw surface is `unsafe/td-pty.md`'s.
 
 ## Foreground terminal relay
 
-`RelayTerminal`, used by td-sandbox and td-vmm-viewer, owns a duplicate of
+`RelayTerminal`, used by td-mux, td-sandbox, td-vmm-viewer and td-mail-backup, owns a duplicate of
 the caller's terminal,
 the exact original Linux termios bytes and the calling thread's signal mask.
 It enters raw byte mode with VMIN=0/VTIME=1, reads at most one timeout per
@@ -83,8 +84,9 @@ entering the guard, so they do not inherit its blocked termination signals;
 subsequent reader threads live only as long as that frontend process.
 HUP/INT/QUIT/TERM/TSTP are blocked and synchronously consumed, never handled
 by a Rust signal handler. Suspension requests terminate the relay; SIGKILL
-cannot restore attributes. The safe API exposes enter/read/window/signal and
-restore, not arbitrary ioctl requests or signal sets. `unsafe/td-pty.md`
+cannot restore attributes. Another program may change the same terminal:
+`hold` says whether the guard's mode is still set and sets it again if not.
+The safe API exposes enter/read/hold/window/signal and restore, not arbitrary ioctl requests or signal sets. `unsafe/td-pty.md`
 records its requests and syscalls; the complete raw-source fingerprint,
 call inventory, and a PTY restoration test pin the implementation.
 

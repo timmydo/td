@@ -20,7 +20,7 @@ The crate depends on nothing but `std`.
 The PTY is a crate of its own, apart from the toolkit
 (`unsafe/td-ui.md`), so that a program running a child on a terminal or
 a test needing a real one does not stage the UI toolkit for it. td-term,
-td-mux, td-sandbox and td-vmm-viewer depend on td-pty. The PTY tests of
+td-mux, td-sandbox, td-vmm-viewer and td-mail-backup depend on td-pty. The PTY tests of
 td-init, td-sh, td-ssh and td-util use it as a dev-dependency. The
 shipped td-sh compiles only `context.rs` and `title.rs` by path, and
 td-ssh only `title.rs`. Neither takes this crate's device or session code.
@@ -28,7 +28,7 @@ A consumer inherits the device through `Pty` and `window_size`, its
 child's session through `spawn` with `ChildCommand::leads_session`, and
 the relay through `RelayTerminal`, and nothing else; one that needs a
 raw surface of its own gets its own roster entry. td-term, td-mux,
-td-sandbox and td-vmm-viewer forbid `unsafe`.
+td-sandbox, td-vmm-viewer and td-mail-backup forbid `unsafe`.
 
 The ioctl callers are `Pty` and `window_size`, one wrapper
 per request and the request never a parameter: `unlock_pty` passes
@@ -70,8 +70,11 @@ function-only allowances, the single instruction and adoption sites, that
 `ioctl` is named at exactly its seven wrappers, each request constant at
 its definition and its one use, `setsid` and the pre-exec hook each at
 one site, that the raw module is private and has no public item, and
-that the crate root is its only caller, each device, session and relay
-wrapper at one site. The installer is called only under `leads_session`,
+that the crate root is its only caller. Each device and session wrapper
+and each of the relay's signal wrappers has one site there. Reading the
+termios has three, two in `RelayTerminal::enter` and one in `hold`, and
+setting it has three, in `enter`, `hold` and `restore`. Each site is
+pinned. The installer is called only under `leads_session`,
 the master is opened with `O_NOCTTY`, and every published size is read
 back. The tests also pin that the source is exactly the crate root, the
 queue, the context and title formatters and the raw module. The only
@@ -88,7 +91,8 @@ The private sys module carries TCGETS=0x5401 and TCSETS=0x5402 over a
 borrowed File and exactly 36 bytes of Linux x86-64 kernel termios. The
 crate root's `RelayTerminal` is the only caller. It preserves the
 original bytes, changes the compiled raw-mode flag masks plus
-VTIME/VMIN, and restores the original bytes. No arbitrary request,
+VTIME/VMIN, and restores the original bytes. `hold` compares the terminal's
+bytes with those read back on entry and sets these again. No arbitrary request,
 descriptor adoption or FFI is added.
 
 Two syscalls serve the relay:
@@ -101,7 +105,7 @@ The thread-bound guard attempts terminal restoration before mask restoration,
 even when the first operation fails; neither Send nor Sync is implemented.
 They add no allowance, instruction or adoption site. The raw-source
 fingerprint and inventory pin both wrappers and their sole caller, the
-crate root's `RelayTerminal`. td-mux, td-sandbox and td-vmm-viewer
+crate root's `RelayTerminal`. td-mux, td-sandbox, td-vmm-viewer and td-mail-backup
 consume the relay through td-pty only.
 
 No mmap, ioctl beyond the five PTY and two termios requests, session call

@@ -10,8 +10,10 @@ pub fn recipe() -> Recipe {
             "td-civil-std",
             "td-db",
             "td-db-types",
+            "td-encoding",
             "td-fs",
             "td-primitives",
+            "td-pty",
             "td-std",
         ])
         .build_root()

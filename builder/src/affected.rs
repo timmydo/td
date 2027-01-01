@@ -9181,6 +9181,7 @@ mod tests {
             readers_of("td-pty"),
             [
                 "td-init",
+                "td-mail-backup",
                 "td-mux",
                 "td-sandbox",
                 "td-sh",

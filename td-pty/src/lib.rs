@@ -12,7 +12,7 @@
 //! caller's policy (td-term/DESIGN.md), not this crate's. `RelayTerminal`
 //! puts this process's own terminal in raw mode for a foreground relay.
 //!
-//! td-term, td-mux, td-sandbox, td-vmm-viewer and the PTY tests of td-init,
+//! td-term, td-mux, td-sandbox, td-vmm-viewer, td-mail-backup and the PTY tests of td-init,
 //! td-sh, td-ssh and td-util share it. A terminal device needs no UI toolkit.
 
 pub mod context;
@@ -739,6 +739,7 @@ pub fn selftest() -> Result<(), String> {
 pub struct RelayTerminal {
     terminal: File,
     original: [u8; 36],
+    relayed: [u8; 36],
     signals: Option<u64>,
     thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -747,14 +748,27 @@ impl RelayTerminal {
     pub fn enter(terminal: File) -> std::io::Result<Self> {
         let original = sys::terminal_attributes(&terminal)?;
         let signals = sys::block_relay_signals()?;
-        let guard = Self {
+        let mut guard = Self {
             terminal,
             original,
+            relayed: relay_attributes(original),
             signals: Some(signals),
             thread: std::marker::PhantomData,
         };
-        sys::set_terminal_attributes(&guard.terminal, &relay_attributes(original))?;
+        sys::set_terminal_attributes(&guard.terminal, &guard.relayed)?;
+        // A driver may keep a setting of its own.
+        guard.relayed = sys::terminal_attributes(&guard.terminal)?;
         Ok(guard)
+    }
+
+    /// Whether the terminal still has the mode this guard gave it. If another
+    /// program changed it, set it again and return false.
+    pub fn hold(&self) -> std::io::Result<bool> {
+        if sys::terminal_attributes(&self.terminal)? == self.relayed {
+            return Ok(true);
+        }
+        sys::set_terminal_attributes(&self.terminal, &self.relayed)?;
+        Ok(false)
     }
 
     pub fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
@@ -1571,6 +1585,12 @@ mod relay_tests {
             let guard = RelayTerminal::enter(peer.try_clone()?)?;
             assert_eq!(sys::terminal_attributes(&peer)?, relay_attributes(original));
             assert_eq!(guard.signal()?, None);
+            assert!(guard.hold()?);
+            // As another program on the terminal does, which then has echo.
+            sys::set_terminal_attributes(&peer, &original)?;
+            assert!(!guard.hold()?);
+            assert_eq!(sys::terminal_attributes(&peer)?, relay_attributes(original));
+            assert!(guard.hold()?);
         }
         assert_eq!(sys::terminal_attributes(&peer)?, original);
         Ok(())

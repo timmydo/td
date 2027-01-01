@@ -63,12 +63,12 @@ fn source_inventory_is_closed() {
         );
         // The raw module is named by the crate root's private declaration,
         // its four ioctl wrapper calls, the spawn's session hook and the
-        // relay's six calls, and by the relay test's three reads; the queue
+        // relay's nine calls, and by the relay test's five; the queue
         // never reaches it.
         assert_eq!(
             identifier_count(&text, "sys"),
             match name.as_str() {
-                "lib.rs" => 15,
+                "lib.rs" => 20,
                 "context.rs" => {
                     assert!(text.contains("\"/proc/sys/kernel/hostname\""));
                     1
@@ -180,14 +180,15 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
     assert!(!raw.contains("pub struct"));
     assert!(!raw.contains("pub(crate) struct"));
     // The crate root is the only caller of the four device ioctls, the
-    // session hook's installer and the relay's wrappers, each at one site:
+    // session hook's installer and the relay's signal wrappers, each at one
+    // site, and of the two termios wrappers, at three sites each:
     // the master is opened without acquiring it and unlocked, its slave
     // taken from it by descriptor, every published size read back before
     // it is trusted, and a child made to lead a session on the slave
     // exactly when it asks.
     let pty = include_str!("../src/lib.rs");
     let pty = pty.split("\n#[cfg(test)]\n#[allow(").next().unwrap();
-    assert_eq!(pty.matches("sys::").count(), 11);
+    assert_eq!(pty.matches("sys::").count(), 14);
     assert_eq!(pty.matches("mod sys;").count(), 1);
     for call in [
         "sys::unlock_pty(&master)",
@@ -197,7 +198,10 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         "    if command.leads_session {\n        sys::lead_session(&mut process);\n    }",
         "let original = sys::terminal_attributes(&terminal)?;",
         "let signals = sys::block_relay_signals()?;",
-        "sys::set_terminal_attributes(&guard.terminal, &relay_attributes(original))?;",
+        "sys::set_terminal_attributes(&guard.terminal, &guard.relayed)?;",
+        "guard.relayed = sys::terminal_attributes(&guard.terminal)?;",
+        "sys::terminal_attributes(&self.terminal)? == self.relayed",
+        "sys::set_terminal_attributes(&self.terminal, &self.relayed)?;",
         "sys::relay_signal()",
         "sys::set_terminal_attributes(&self.terminal, &self.original);",
         "sys::restore_relay_signals(previous)",

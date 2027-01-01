@@ -16,7 +16,10 @@ td-alloc = { path = "../td-alloc" }
 td-civil = { path = "../td-civil" }
 td-civil-std = { path = "../td-civil-std" }
 td-db = { path = "../td-db" }
+td-encoding = { path = "../td-encoding" }
 td-fs = { path = "../td-fs" }
+td-primitives = { path = "../td-primitives" }
+td-pty = { path = "../td-pty" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -29,3 +32,8 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
+
+# The damage cases open hundreds of whole files. Debug assertions and
+# overflow checks stay.
+[profile.test]
+opt-level = 1
