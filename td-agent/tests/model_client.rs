@@ -5943,6 +5943,18 @@ fn a_message_between_two_conversations_wakes_the_receiver() {
             .unwrap(),
         Opened::Started
     );
+    // Its process is given two seconds to go once it is left, and one that a
+    // busy machine has not yet let make the conversation would be ended with
+    // no conversation to send to: its hello says that it is made.
+    let made = Instant::now() + TIMEOUT;
+    while !supervisor
+        .poll()
+        .iter()
+        .any(|(id, update)| *id == receiver && matches!(update, Update::Up(Up::Hello { .. })))
+    {
+        assert!(Instant::now() < made, "the receiver was never made");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     supervisor
         .open(sender.clone(), Some(Role::Conversation))
         .unwrap();

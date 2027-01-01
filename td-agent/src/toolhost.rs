@@ -1231,23 +1231,20 @@ mod tests {
             })
             .unwrap();
         // What the pipe holds before the program would have to read is
-        // taken, so a little more than one window goes; then nothing.
+        // taken, so a little more than one window goes, however late the
+        // host tells of taking it; then nothing.
         let window = crate::host::INPUT_WINDOW as usize;
         let data = vec![b'x'; 4 * window];
         let mut went = 0;
         let mut idle = 0;
-        while idle < 5 {
+        while idle < 10 {
             let sent = client.input(stuck, &data).unwrap();
             went += sent;
             idle = if sent == 0 { idle + 1 } else { 0 };
             std::thread::sleep(Duration::from_millis(60));
         }
-        assert!(
-            (window..=window + 128 * 1024).contains(&went),
-            "{went} bytes went"
-        );
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(client.input(stuck, &data).unwrap(), 0);
+        let bound = window..=window + 128 * 1024;
+        assert!(bound.contains(&went), "{went} bytes went");
         let quick = client
             .call(Call::Shell {
                 command: "echo here".into(),
@@ -1257,6 +1254,8 @@ mod tests {
             .unwrap();
         let started = Instant::now();
         assert!(done(&mut client, quick).unwrap().text.contains("here"));
+        went += client.input(stuck, &data).unwrap();
+        assert!(bound.contains(&went), "{went} bytes went");
         client.cancel(stuck).unwrap();
         let ended = done(&mut client, stuck).unwrap();
         assert!(ended.text.starts_with("interrupted"), "{}", ended.text);
@@ -1428,8 +1427,8 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        // Give the host time to take them all.
-        std::thread::sleep(Duration::from_millis(300));
+        // The host takes calls in the order they came, so it has them all
+        // when it takes this one.
         let over = client
             .call(Call::Glob {
                 pattern: "*".into(),
