@@ -488,10 +488,13 @@ Ports are fixed. Mail to `postmaster` at any served domain goes to the account
 that was created first. No account has to be made for it, and
 `account-create postmaster@DOMAIN` is refused once there is one.
 
-A service that finds no smart host, no account or no certificate waits for it
-and looks again every few seconds. Every 30 seconds each service looks for a
-newer configuration or certificate, finishes what it is doing, and goes on
-with that one. It does the same when the store was replaced by a restored one.
+A service that finds no account or no certificate waits for it and looks again
+every few seconds. Only the relay waits for a smart host: without one the
+server receives mail and serves td-mail, and what is sent stays in the queue
+until there is one. The five days after which a message is given up count from
+when it was sent, here too. Every 30 seconds each service looks for a newer
+configuration or certificate, finishes what it is doing, and goes on with that
+one. It does the same when the store was replaced by a restored one.
 No command and no restart is needed for any of them.
 
 ### Certificates
@@ -687,7 +690,8 @@ ssh NAME@HOST /bin/cat /var/log/svc/mta-web.log
 
 | `attention` | What to do |
 | --- | --- |
-| `no-smart-host`, `no-account`, `terms-not-accepted` | the setup is not finished |
+| `no-smart-host` | nothing can be sent yet: `smart-host-set` |
+| `no-account`, `terms-not-accepted` | the setup is not finished |
 | `no-certificate` | `logs` has the reason; port 80 must be reachable from anywhere |
 | `certificate-renewal` | the certificate ends within two weeks: as before |
 | `mta-sts` | a policy host has no certificate, or one that ends within two weeks: `mta_sts` says which. Its name must lead to this server, which `dns` shows; [MTA-STS](#mta-sts) says how it begins anew |

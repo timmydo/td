@@ -283,6 +283,60 @@ fn a_configuration_from_before_a_restore_is_not_selected_after_it() {
 }
 
 #[test]
+fn only_the_relay_waits_for_a_smart_host() {
+    let _alone = alone();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let run = server.run();
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    let machine = machine(&budget, "mx.example.test");
+    let load = |role| Configuration::load(store, role, &machine, soon());
+
+    let mut owner = Owner::open(store, soon(), true).unwrap();
+    let new = owner.new_account().unwrap();
+    let old = owner.selected().unwrap();
+    let created = Edit::Create {
+        account: new.account,
+        identity: IDENTITY,
+        address: "alice@example.test",
+        name: "Alice",
+        username: "alice@example.test",
+    };
+    let text = edits::domain(&old.text, "example.test").unwrap();
+    let text = edits::edit(&text, &created).unwrap();
+    owner.create_account(&old, &text, &machine, &new).unwrap();
+    certify(store, &machine, Some(0), None);
+
+    assert_eq!(load(Role::Relay).err(), Some(Unready::Setup));
+    assert_eq!(load(Role::Receive).err(), None);
+    let web = load(Role::Frontend).unwrap();
+    // What stands for the smart host is not written into the store.
+    assert_eq!(owner.selected().unwrap().text[..], text);
+
+    // The one that is set later takes the same queue.
+    let password = owner.password(b"secret").unwrap();
+    let host = SmartHost {
+        host: "smart-host.test",
+        port: 465,
+        username: "example",
+        password: &password,
+        authority: None,
+    };
+    let old = owner.selected().unwrap();
+    let text = edits::smart_host(&old.text, &host).unwrap();
+    owner.select(&old, &text, &machine).unwrap();
+    let relay = load(Role::Relay).unwrap();
+    assert_eq!(relay.route().name(), web.route().name());
+    assert!(web.superseded(store, Role::Frontend, soon()).unwrap());
+}
+
+#[test]
 fn an_empty_store_gets_a_configuration_step_by_step() {
     let _alone = alone();
     let budget = budget();

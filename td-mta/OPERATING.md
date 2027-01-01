@@ -7,8 +7,8 @@ host entry for the server with the user `td-mta` and the operator's key.
 ## Set a server up
 
 You need a td mail server with a public address, a domain whose DNS you can
-change, and an account at a smart host with a user name and a password for
-SMTP.
+change, and, to send mail, an account at a smart host with a user name and a
+password for SMTP.
 
 1. **Name.** Point an A record for the server's host name at its address. The
    host name is the one in the image's `mail` file.
@@ -22,10 +22,11 @@ SMTP.
    The server asks for its certificate within half a minute. If it cannot get
    one, `status` shows `no-certificate`, and `logs` has an entry
    `certificate_renewal_failed` with the reason.
-3. **Smart host.** The command signs in with what you give it, and changes
-   nothing if that fails. It reads the password from the first line of its
-   input, and the input to its end. Start it, paste the password, press Enter
-   and then Ctrl-D:
+3. **Smart host.** This can come later: without it the server receives mail,
+   `status` shows `no-smart-host`, and what you send waits, for five days at
+   most. The command signs in with what you give it, and changes nothing if
+   that fails. It reads the password from the first line of its input, and the
+   input to its end. Start it, paste the password, press Enter and then Ctrl-D:
 
    ```text
    ssh operator smart-host-set smtp.example.com 465 USER

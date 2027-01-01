@@ -737,7 +737,8 @@ pub fn smart_host(source: &[u8], new: &SmartHost<'_>) -> Result<Vec<u8>, Error> 
     Ok(out)
 }
 
-/// What a configuration needs before any service has work.
+/// What a configuration has of what the services need: all of them an
+/// account, and the relay a smart host too.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Has {
     pub smart_host: bool,

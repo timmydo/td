@@ -1,5 +1,6 @@
 //! The selected configuration, loaded for one of the services.
 use super::{
+    owner::complete,
     service::{at_epoch, capacity, epoch, selection, uint, Quotas, Selection, Service, Store},
     view::read_body,
     RoleSocket,
@@ -70,7 +71,7 @@ pub enum Unready {
     Clock,
     /// The store cannot be used now.
     Store(Error),
-    /// There is no smart host or no account yet.
+    /// There is no account yet, or no smart host for the relay.
     Setup,
     /// There is no valid certificate.
     Certificate,
@@ -171,12 +172,13 @@ impl Shown {
 /// The selected configuration as every service begins to read it. The one
 /// that serves the policies of the domains leaves those out for which there
 /// is no certificate, and looks for them again when there is another. The
-/// others have nothing to do with policies.
+/// others have nothing to do with policies. Only the relay needs a smart
+/// host: the others serve without one, and what is sent waits in the queue.
 fn begun<'a>(
     store: Store<'a>,
     db: &mut Writer<'_, RoleSocket>,
     machine: &Machine,
-    policies: bool,
+    roles: Roles,
 ) -> Result<(Service<'a>, Loaded, Shown), Unready> {
     let epoch = epoch(db)?.ok_or(Unready::Setup)?;
     let found = at_epoch(db, epoch, |db| {
@@ -188,9 +190,10 @@ fn begun<'a>(
     })?;
     let (selection, text) = found.ok_or(Unready::Setup)?;
     let has = edits::has(&text).map_err(|_| Unready::Configuration)?;
-    if !(has.smart_host && has.account) {
+    if !has.account || (roles.relay() && !has.smart_host) {
         return Err(Unready::Setup);
     }
+    let text = complete(store.budget, &text).map_err(|_| Error::Capacity)?;
     let mut service = Service {
         store,
         epoch,
@@ -200,7 +203,7 @@ fn begun<'a>(
     let budget = store.budget;
     let mut shown = Shown::default();
     let mut served = Vec::new();
-    if policies {
+    if roles.jmap() {
         let now = RuntimeClock::new().sample()?.utc_ms.max(0).unsigned_abs() / 1000;
         for asked in asked(budget, &text, machine).map_err(|error| match error {
             edits::Error::Capacity => Unready::Store(Error::Capacity),
@@ -412,7 +415,7 @@ impl Configuration {
         let roles = Roles::from_bits(roles).ok_or(Error::Invalid)?;
         let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
         let mut db = store.connect(role, until, &mut entropy)?;
-        let (service, loaded, mut shown) = begun(store, &mut db, machine, roles.jmap())?;
+        let (service, loaded, mut shown) = begun(store, &mut db, machine, roles)?;
         let relay = loaded.candidate().outbound();
         let relay = relay.ok().and_then(|outbound| outbound.relay().ok());
         let relay = relay.ok_or(Unready::Configuration)?;

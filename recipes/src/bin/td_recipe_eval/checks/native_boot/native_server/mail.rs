@@ -233,9 +233,9 @@ case "$mail_action" in
         kept
         ask operator accept-terms
         has '"status":"ok"'
-        # Without a smart host that answers, the services take no mail yet.
-        until_true logged receive waiting-for-setup
-        until_true logged web waiting-for-setup
+        # Only the relay needs a smart host; the others lack a certificate.
+        until_true logged receive waiting-for-certificate
+        until_true logged web waiting-for-certificate
         until_true logged relay waiting-for-setup
         # The search index needs none.
         until_true logged upkeep ready
