@@ -656,22 +656,25 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
 /// A cheap negative membership test before building a layout snapshot.
 /// Hosted fragments can still be projected by the snapshot, so leave
 /// their membership to the host.
-pub fn may_project(document: &Document, element: NodeId, mut visit: impl FnMut()) -> bool {
+pub fn projection_root(
+    document: &Document,
+    element: NodeId,
+    mut visit: impl FnMut(),
+) -> Option<NodeId> {
     let mut at = element;
     while let Some(node) = document.node(at) {
         visit();
         match node.kind() {
-            NodeKind::Document | NodeKind::DocumentFragment => return at != element,
+            NodeKind::Document | NodeKind::DocumentFragment => {
+                return (at != element).then_some(at)
+            }
             NodeKind::Element(e)
                 if e.namespace == Namespace::Html || (at == element && drawing(e)) => {}
-            _ => return false,
+            _ => return None,
         }
-        let Some(parent) = node.parent() else {
-            return false;
-        };
-        at = parent;
+        at = node.parent()?;
     }
-    false
+    None
 }
 
 /// Whether `e`, reached by the walk, is an inline drawing.

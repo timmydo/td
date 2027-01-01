@@ -3361,8 +3361,15 @@ reads return empty geometry with the task's viewport dimensions or
 no style, without building a private snapshot. The drawing itself
 and children of an open shadow root can still require layout.
 
-One task can retain one such layout, reusing it only on equal present
-versions. Its tree shares unchanged blocks with the displayed document.
+A task retains at most one private layout. Equal present versions
+permit reuse. For a later private read with fixed picture inputs the
+host may also verify the unprojected edits with LayoutSource::same_boxes
+(td-js-web/DESIGN.md, "Synchronous measurements"). When a picture set
+is available, changing SVG content could change whether intrinsic image
+sizes are used. Require that there were no prior drawing candidates or
+that the candidate lists differ and will still differ. The version
+eligible for publication stays at the exact snapshot. Its tree shares
+unchanged blocks with the displayed document.
 The binding charges tree,
 line and fragment visits. The render thread checks cancellation between
 pipeline steps and during box scans. A refused measurement terminates the

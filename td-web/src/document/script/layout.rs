@@ -22,6 +22,9 @@ pub(in crate::document) struct Layout<'a> {
     page_fonts: Option<&'a BudgetShared<td_page::faces::PageFonts>>,
     sheets: Option<&'a BudgetShared<Sheets>>,
     version: Option<LayoutVersion>,
+    /// Last version checked for private box reads only.
+    boxes: Option<LayoutVersion>,
+    fixed_pictures: bool,
     cached: Option<BudgetShared<Laid>>,
     publishable: Option<BudgetShared<Tree>>,
 }
@@ -48,6 +51,8 @@ impl<'a> Layout<'a> {
             page_fonts: None,
             sheets: None,
             version: None,
+            boxes: None,
+            fixed_pictures: true,
             cached: None,
             publishable: None,
         }
@@ -82,6 +87,8 @@ impl<'a> Layout<'a> {
             if let Ok(laid) = old.try_clone() {
                 self.cached = Some(laid);
                 self.version = clean;
+                self.boxes = clean;
+                self.fixed_pictures = self.pictures.is_none();
             }
         }
     }
@@ -157,6 +164,14 @@ impl<'a> Layout<'a> {
                 .is_some_and(|old| old.sheets().len() == tree.sheets().len());
         let sheets = self.sheets.filter(|_| preserved).map(|s| s.as_ref());
         let same_images = self.previous.is_some_and(|old| old.same_images(&tree));
+        // Edits within a drawing can change same_images even though the
+        // HTML boxes are unaltered. Keep the choice of intrinsic sizes
+        // fixed across reuse. An unequal root list stays unequal.
+        self.fixed_pictures = self.pictures.is_none()
+            || self.previous.is_none_or(|old| {
+                old.pictures() != tree.pictures()
+                    || !old.pictures().iter().any(|&id| old.drawing(id))
+            });
         let pictures = self.pictures.filter(|_| same_images);
         let mut measure = measure_for(self.fonts, self.want, self.page);
         if self.want.styles && same {
@@ -239,15 +254,20 @@ impl Clock<'_> {
         check(self.stopped)?;
         let layout = self.layout.as_mut().ok_or(td_js::Fault::Corrupt)?;
         let version = view.version();
-        if version.is_none() || layout.version != version {
+        let reuse = layout.boxes.is_some_and(|old| {
+            Some(old) == version || (layout.fixed_pictures && view.same_boxes(old, call))
+        });
+        if !reuse {
+            layout.boxes = None;
             layout.version = None;
             layout.scrolled = None;
             layout.cached = None;
             layout.publishable = None;
             layout.cached = Some(layout.build(view, call, self.stopped)?);
             layout.version = version;
-            check(self.stopped)?;
         }
+        layout.boxes = version;
+        check(self.stopped)?;
         layout
             .cached
             .as_deref()
@@ -590,6 +610,11 @@ mod tests {
         assert!(session.dirty());
     }
     fn eligible(before: &str, after: &str, styles: bool, cancel: bool) -> bool {
+        measured(before, after, styles, cancel).1
+    }
+
+    // Whether the tree matches exactly and whether it was publishable.
+    fn measured(before: &str, after: &str, styles: bool, cancel: bool) -> (bool, bool) {
         let source = format!(
             r#"<style id=s>p{{color:red}}</style><p id=x>old</p><input id=q><img id=i src=pic><canvas id=c width=4 height=4></canvas><script>
         const x=document.getElementById('x'), q=document.getElementById('q');
@@ -633,18 +658,73 @@ mod tests {
             assert!(session.acknowledge_layout(measured));
             assert!(!session.acknowledge_layout(measured));
             assert!(!session.dirty());
-            return true;
+            return (true, true);
         }
         if measured != current {
             assert!(!session.acknowledge_layout(measured));
         }
         assert!(session.dirty());
-        false
+        (measured == current, false)
+    }
+
+    #[test]
+    fn svg_ink_edits_reuse_boxes_without_publishing_stale_pixels() {
+        let before = r#"const make=n=>document.createElementNS("http://www.w3.org/2000/svg",n);
+          const svg=make("svg"),group=make("g"),bar=make("rect");
+          document.body.appendChild(svg);
+          svg.appendChild(group);group.appendChild(bar);
+          svg.style.width="100px";
+          if(svg.offsetWidth!==100)throw 1;"#;
+        for edit in [
+            "bar.setAttribute('fill','red');",
+            "bar.textContent='new';",
+            "const frag=document.createDocumentFragment(),fresh=document.createElement('div');frag.appendChild(fresh);fresh.textContent='inert';if(fresh.offsetWidth)throw 5;",
+            "bar.textContent='x';bar.textContent='';bar.textContent='z';",
+            "bar.textContent='x';bar.firstChild.data='changed';",
+            "const text=make('text');svg.appendChild(text);text.textContent='new';",
+            "const next=make('g');svg.appendChild(next);group.remove();",
+            "const aside=make('rect');aside.setAttribute('height','10');",
+        ] {
+            let after = format!(
+                "{edit} if(svg.offsetWidth!==100 || getComputedStyle(svg).width!=='100px')throw 2;"
+            );
+            assert_eq!(
+                measured(before, &after, true, false),
+                (false, false),
+                "{edit}"
+            );
+        }
+        for edit in [
+            "group.remove();",
+            "const box=document.createElement('div');document.body.appendChild(box);const root=box.attachShadow({mode:'open'}); svg.offsetWidth;root.appendChild(document.createElement('b'));",
+            "svg.appendChild(document.createTextNode('direct'));",
+            "svg.insertBefore(make('g'),group);svg.replaceChildren();",
+            "const shadow=document.createElement('div');document.body.appendChild(shadow);x.offsetWidth;shadow.attachShadow({mode:'open'});",
+            "svg.textContent='abc';",
+            "svg.setAttribute('class','foo');",
+            "svg.style.width='20px'; if(svg.offsetWidth!==20)throw 3;",
+            "x.style.width='27px'; if(x.offsetWidth!==27)throw 4;",
+            "x.appendChild(bar);",
+            "q.value='updated';",
+            "bar.setAttribute('fill','blue'); svg.offsetWidth; x.textContent='change';",
+        ] {
+            let after = format!("{edit} x.offsetWidth;");
+            assert!(measured(before, &after, true, false).0, "{edit}");
+        }
     }
 
     #[test]
     fn publish_only_a_matching_complete_measurement() {
         assert!(eligible("", "", true, false));
+        assert_eq!(
+            measured(
+                "",
+                "const loose=document.createElement('p');loose.id='new';x.offsetWidth;",
+                true,
+                false
+            ),
+            (false, false)
+        );
         assert!(!eligible("", "", false, false));
         assert!(!eligible("", "", true, true));
         for edit in [

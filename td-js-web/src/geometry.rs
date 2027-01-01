@@ -130,7 +130,102 @@ impl<'a> LayoutSource<'a> {
     /// Whether the HTML projection could give this element a box.
     /// Charge each live parent link. Never use a prior snapshot here.
     pub fn may_project(&self, node: NodeId, call: &mut Binding<'_>) -> bool {
-        td_dom::may_project(self.0.tree.document(), node, || call.charge(1))
+        self.projected(node, |n| call.charge(n))
+    }
+
+    fn projected(&self, node: NodeId, mut charge: impl FnMut(u32)) -> bool {
+        let doc = self.0.tree.document();
+        let Some(root) = td_dom::projection_root(doc, node, || charge(1)) else {
+            return false;
+        };
+        root == doc.root() || self.0.hosted(root, &mut charge)
+    }
+
+    /// Whether only detached nodes or content excluded from the HTML
+    /// projection changed. The previous boxes can be read, never published.
+    pub fn same_boxes(&self, old: LayoutVersion, call: &mut Binding<'_>) -> bool {
+        use td_html::document::{mutable::RecordKind, Namespace};
+        let Some(current) = self.version() else {
+            return false;
+        };
+        if old.epoch < self.0.layout_reset
+            || old.epoch > current.epoch
+            || current.writes != old.writes
+            || current.canvas != old.canvas
+            || current.records < old.records
+        {
+            return false;
+        }
+        let tree = &self.0.tree;
+        const STEPS: usize = 1 << 14;
+        let mut left = STEPS;
+        for index in old.records..current.records {
+            if left == 0 {
+                return false;
+            }
+            call.charge(1);
+            left -= 1;
+            let Some(record) = tree.record(index) else {
+                return false;
+            };
+            let Some(target) = tree.node(record.target) else {
+                // Only parentless nodes could have been freed. A move
+                // across the projection is recorded on its parent too.
+                continue;
+            };
+            let id = if record.kind == RecordKind::CharacterData {
+                let Some(parent) = target.parent() else {
+                    continue;
+                };
+                parent
+            } else {
+                record.target
+            };
+            let mut spend = |n: u32| {
+                call.charge(n);
+                left = left.saturating_sub(n as usize);
+            };
+            let Some(e) = tree.node(id).and_then(|n| n.element()) else {
+                if tree.node(id).is_some_and(|n| {
+                    matches!(n.kind(), td_html::document::NodeKind::DocumentFragment)
+                }) && !self.0.hosted(id, &mut spend)
+                    && left > 0
+                {
+                    continue;
+                }
+                return false;
+            };
+            let projected = self.projected(id, spend);
+            if left == 0 {
+                return false;
+            }
+            if !projected {
+                continue;
+            }
+            // An SVG root is a leaf to HTML, but :empty still sees
+            // direct children. Require an element present across this
+            // splice, and no change to the root's direct text.
+            if record.kind != RecordKind::ChildList
+                || e.namespace != Namespace::Svg
+                || ![record.previous_sibling, record.next_sibling]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| tree.node(s).and_then(|n| n.element()).is_some())
+            {
+                return false;
+            }
+            for &changed in record.added.iter().chain(record.removed) {
+                if left == 0 {
+                    return false;
+                }
+                call.charge(1);
+                left -= 1;
+                if tree.node(changed).is_none_or(|n| n.text().is_some()) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// None forbids reuse, including when the previous read gave None.

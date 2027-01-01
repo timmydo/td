@@ -121,12 +121,13 @@ td-css. The adapter neither stores computed styles nor silently substitutes
 defaults after a refusal. A layout consumer chooses its own retention and
 refusal policy. Source encoding and resource fetching remain caller work.
 
-Before building an index, `may_project` can rule out an element by
+Before building an index, `projection_root` can rule out an element by
 walking its live parent chain, one visit per node and no allocation.
 It allows only an HTML chain above the subject, which can itself be
-an inline drawing. A parentless element is detached. A fragment root
-can supply layout children to a shadow host, so the walk leaves
-membership undecided there.
+an inline drawing. A parentless element is detached. Return the
+document or fragment reached for a possible subject. A fragment can
+supply layout children to a shadow host. The caller knows which
+fragments have hosts.
 
 ## Bounds and cost
 

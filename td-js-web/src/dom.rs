@@ -34,6 +34,8 @@ struct Base {
 pub(super) struct Dom {
     pub tree: MutableDocument,
     pub epoch: u64,
+    // Most recent epoch that can change a projected node without a record.
+    pub layout_reset: u64,
     shadows: BudgetVec<(NodeId, NodeId)>,
     /// Slots ever named by an observer, modulo 1024. A possible hit
     /// still needs the live registration on the wrapper.
@@ -272,6 +274,7 @@ impl Dom {
         let tree = MutableDocument::for_script(doc, limits).map_err(refusal)?;
         Ok(Self {
             epoch: 0,
+            layout_reset: 0,
             class_edits: 0,
             name_edits: 0,
             shadows: BudgetVec::new(tree.budget())?,
@@ -328,8 +331,12 @@ impl Dom {
         if let Some(added) = &mut self.added_scripts {
             added.forget(id);
         }
+        let linked = self.tree.node(id).is_some_and(|n| n.parent().is_some());
         self.tree.free(id)?;
         self.epoch = self.epoch.saturating_add(1);
+        if linked {
+            self.layout_reset = self.epoch;
+        }
         Ok(())
     }
 
@@ -357,6 +364,7 @@ impl Dom {
 
     pub fn clear_records(&mut self) {
         self.epoch = self.epoch.saturating_add(1);
+        self.layout_reset = self.epoch;
         self.tree.clear_records();
     }
 
@@ -525,6 +533,11 @@ impl Dom {
     pub fn base(&self) -> Result<Option<BudgetShared<td_url::Url>>, BudgetError> {
         let url = self.base.as_ref().and_then(|base| base.url.as_ref());
         url.map(BudgetShared::try_clone).transpose()
+    }
+
+    pub(super) fn hosted(&self, fragment: NodeId, charge: &mut impl FnMut(u32)) -> bool {
+        charge(self.shadows.len() as u32);
+        self.shadows.iter().any(|&(_, root)| root == fragment)
     }
 
     pub fn composed_parent(&self, id: NodeId) -> Option<NodeId> {

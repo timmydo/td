@@ -163,7 +163,7 @@ fn an_inline_drawing_is_a_leaf_subject() {
     for (id, _) in doc.nodes() {
         let mut visits = 0;
         assert_eq!(
-            may_project(&doc, id, || visits += 1),
+            projection_root(&doc, id, || visits += 1) == Some(doc.root()),
             tree.element(id).is_some()
         );
         assert!((1..=doc.len()).contains(&visits));
@@ -591,6 +591,11 @@ fn ordinary_fragment_siblings_and_cancellation() {
     let f = live.create_fragment(&mut fuel).unwrap();
     live.append_child(f, b, &mut fuel).unwrap();
     live.append_child(f, i, &mut fuel).unwrap();
+    assert_eq!(projection_root(live.document(), i, || {}), Some(f));
+    let detached = live
+        .create_element("span", td_html::document::Namespace::Html, &mut fuel)
+        .unwrap();
+    assert_eq!(projection_root(live.document(), detached, || {}), None);
     let mut index = indexed(&mut live);
     assert!(matches!(
         index.query(&live, i, &NO_STATE, &mut || true),

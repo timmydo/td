@@ -602,6 +602,7 @@ impl Dom {
                     .map_err(Termination::from)?;
                 self.shadow_dirty = true;
                 self.epoch = self.epoch.saturating_add(1);
+                self.layout_reset = self.epoch;
                 return self.expose(fresh);
             }
             CreateFragment => {

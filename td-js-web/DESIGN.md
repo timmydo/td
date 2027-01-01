@@ -2428,13 +2428,26 @@ the HTML projection. The caller charges work,
 observes cancellation and enforces its tree and layout budgets. A
 termination propagates through the task, including through Web Storage.
 
-The host can reuse a measurement within one session only for equal
+Within one session the host can reuse a measurement for equal
 present layout versions with unchanged external inputs. Those include
 the viewport, scroll, fonts, pictures and sheets. The version tracks
 record count, resets, control and bitmap writes, live node count and
 reclaimed slots. This includes detached allocation and slot reuse
 without a mutation record. Overflow or counter exhaustion disables
 reuse. A completed task exposes its version before publication.
+
+For private reads only, `LayoutSource::same_boxes` checks intervening
+records against td-dom's HTML projection. A move records both parents.
+An edit outside that projection can leave HTML geometry and style
+intact. Unhosted fragments, including detached documents, cannot
+provide boxes. An open shadow root can. A child list edit on a drawing root also needs an unchanged
+element beside it and no direct text change, to preserve :empty and
+has_text. Controls, canvas writes, record resets, new shadow roots,
+freeing a linked node, a missing version or exhausting the scan
+allowance all prevent this reuse. Freeing a parentless temporary
+after recording its removal still invalidates the exact version.
+The caller must keep all host inputs fixed, including intrinsic image
+sizes. This test never permits publication or acknowledgement.
 
 For a clean published document, `LayoutVersion::only_canvas_changed`
 identifies a later version differing only in the bitmap revision.
