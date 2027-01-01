@@ -479,7 +479,10 @@ instead: its keys in order, indexed by a table hashed by SipHash-1-3
 keyed per heap ("Determinism"), deleted entries squeezed out in place
 once they are at least eight and as many as the live ones. An object holds
 `INLINE_SLOTS` (4) property values inline and the rest in an overflow
-vector. Property keys are atoms or symbols, compared by identity.
+vector. Only a dictionary object holds a separate budgeted dictionary
+header. The key list and shadow set of a for-in enumeration likewise
+share one separately charged header. Their storage and traced edges
+stay with the owning object until sweep. Property keys are atoms or symbols, compared by identity.
 An accessor property's slot holds its hidden getter-and-setter object,
 its attributes marked as an accessor's. An array keeps its elements
 dense, a hole for each one missing, and its `length`, at least as many:

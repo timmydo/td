@@ -4,6 +4,7 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::ops::{Deref, DerefMut};
 use td_std::{
+    boxed::Box,
     string::String,
     vec::{IntoIter, Vec},
 };
@@ -576,6 +577,44 @@ impl Hash for BudgetString {
 impl Borrow<str> for BudgetString {
     fn borrow(&self) -> &str {
         self.as_str()
+    }
+}
+
+/// One mutable value. Free its allocation before returning the charge.
+pub struct BudgetBox<T> {
+    value: Box<[T; 1]>,
+    _charge: Charge,
+}
+
+impl<T> BudgetBox<T> {
+    pub fn new(budget: &Budget, value: T) -> Result<Self, BudgetError> {
+        let mut slot = BudgetVec::with_capacity(budget, 1)?;
+        slot.push_within_capacity(value)
+            .map_err(|_| BudgetError::Overflow)?;
+        let BudgetVec { values, charge } = slot;
+        // Vec to Box<[T; 1]> is in place at exact capacity. A zero-sized
+        // T has no allocation at all.
+        let value = values.try_into().map_err(|_| BudgetError::Overflow)?;
+        Ok(Self {
+            value,
+            _charge: charge,
+        })
+    }
+}
+
+impl<T> Deref for BudgetBox<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        let [value] = self.value.as_ref();
+        value
+    }
+}
+
+impl<T> DerefMut for BudgetBox<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        let [value] = self.value.as_mut();
+        value
     }
 }
 

@@ -15,5 +15,6 @@ pub use raw::SmallText;
 mod storage;
 pub use budget::{Budget, BudgetError, Charge, Resident};
 pub use storage::{
-    Arena, BudgetIntoIter, BudgetMap, BudgetShared, BudgetString, BudgetVec, Buffer, Scratch,
+    Arena, BudgetBox, BudgetIntoIter, BudgetMap, BudgetShared, BudgetString, BudgetVec, Buffer,
+    Scratch,
 };

@@ -10,10 +10,10 @@
 
 use super::ops::Hint;
 use super::{fault, Engine, ErrorKind, Host, Piece, I, X};
-use crate::heap::object::Class;
+use crate::heap::object::{Class, Enumeration};
 use crate::heap::{Attrs, Fault, Heap, PropertyKey, StrView, Termination};
 use crate::value::{EnvRef, ObjRef, StrRef, Value, ValueKind};
-use td_alloc::BudgetVec;
+use td_alloc::{Budget, BudgetBox, BudgetError, BudgetVec};
 
 /// The most holes an array write fills to keep its elements dense; past
 /// it the index is an ordinary property.
@@ -962,15 +962,19 @@ impl Engine {
                 e.object_of(v)?.into()
             };
             e.tpush(target)?;
-            let keys = e.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
-            let seen = KeySet::new(&mut e.heap)?;
+            let enumeration = e.heap.retry(|h| {
+                let data = Enumeration {
+                    keys: BudgetVec::new(&h.budget)?,
+                    seen: KeySet::empty(&h.budget)?,
+                };
+                Ok(BudgetBox::new(&h.budget, data)?)
+            })?;
             let remaining = e.heap.counts().objects;
             let it = e.heap.alloc_class(
                 None,
                 Class::ForIn {
                     target,
-                    keys,
-                    seen,
+                    enumeration,
                     next: 0,
                     remaining,
                 },
@@ -990,19 +994,22 @@ impl Engine {
             e.tpush(list.into())?;
             let n = e.elements_len(list)?;
             e.heap.retry(|heap| {
-                let Class::ForIn { keys, .. } = heap.class_mut(it)? else {
+                let Class::ForIn { enumeration, .. } = heap.class_mut(it)? else {
                     return Err(crate::heap::Fault::Corrupt.into());
                 };
-                keys.try_reserve(n as usize)?;
+                enumeration.keys.try_reserve(n as usize)?;
                 Ok(())
             })?;
             for i in 0..n {
                 e.charge(host, 1)?;
                 let k = e.element(list, i)?;
-                let Class::ForIn { keys, .. } = e.heap.class_mut(it)? else {
+                let Class::ForIn { enumeration, .. } = e.heap.class_mut(it)? else {
                     return Err(fault());
                 };
-                keys.push_within_capacity(k).map_err(|_| fault())?;
+                enumeration
+                    .keys
+                    .push_within_capacity(k)
+                    .map_err(|_| fault())?;
             }
             let Class::ForIn { target, .. } = e.heap.class_mut(it)? else {
                 return Err(fault());
@@ -1018,8 +1025,7 @@ impl Engine {
             let hash_key = self.heap.hash_key;
             let Class::ForIn {
                 target,
-                keys,
-                seen,
+                enumeration,
                 next,
                 remaining,
             } = self.heap.class_mut(it)?
@@ -1029,7 +1035,7 @@ impl Engine {
             let Some(o) = target.object() else {
                 return Ok(None);
             };
-            let Some(&k) = keys.get(*next) else {
+            let Some(&k) = enumeration.keys.get(*next) else {
                 if *remaining == 0 {
                     return Err(self.recursion_error());
                 }
@@ -1041,7 +1047,7 @@ impl Engine {
                 continue;
             };
             *next += 1;
-            if seen.contains(k, hash_key)? {
+            if enumeration.seen.contains(k, hash_key)? {
                 continue;
             }
             let attrs = match self.get_own_property(host, o, Self::key_from_list(k)?)? {
@@ -1050,10 +1056,10 @@ impl Engine {
             };
             // Retry just the reservation, never replay the descriptor trap.
             self.heap.retry(|heap| {
-                let Class::ForIn { seen, .. } = heap.class_mut(it)? else {
+                let Class::ForIn { enumeration, .. } = heap.class_mut(it)? else {
                     return Err(Fault::Corrupt.into());
                 };
-                seen.add(k, hash_key)
+                enumeration.seen.add(k, hash_key)
             })?;
             if attrs.has(Attrs::ENUMERABLE) {
                 return Ok(Some(self.key_for_script(k)?));
@@ -1554,7 +1560,11 @@ pub(crate) struct KeySet {
 
 impl KeySet {
     pub(super) fn new(heap: &mut Heap) -> X<Self> {
-        let table = heap.retry(|h| Ok(BudgetVec::filled(&h.budget, 16, Value::HOLE)?))?;
+        Ok(heap.retry(|h| Ok(Self::empty(&h.budget)?))?)
+    }
+
+    fn empty(budget: &Budget) -> Result<Self, BudgetError> {
+        let table = BudgetVec::filled(budget, 16, Value::HOLE)?;
         Ok(Self { table, len: 0 })
     }
 

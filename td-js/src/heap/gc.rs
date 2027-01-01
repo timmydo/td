@@ -488,7 +488,11 @@ impl Heap {
                 return Ok(());
             }
             Class::Accessor { get, set } => ([*get, *set], 0),
-            Class::ForIn { target, keys, .. } => ([*target, Value::UNDEFINED], keys.len()),
+            Class::ForIn {
+                target,
+                enumeration,
+                ..
+            } => ([*target, Value::UNDEFINED], enumeration.keys.len()),
             Class::Array { elements, .. } => ([Value::UNDEFINED; 2], elements.len()),
             Class::Code(code) => ([code.name, Value::UNDEFINED], code.consts.len()),
         };
@@ -500,7 +504,7 @@ impl Heap {
                 Class::Continuation(crate::interp::Continuation::Suspended(f), _) => {
                     f.registers.get(i).copied()
                 }
-                Class::ForIn { keys, .. } => keys.get(i).copied(),
+                Class::ForIn { enumeration, .. } => enumeration.keys.get(i).copied(),
                 Class::Array { elements, .. } => elements.get(i).copied(),
                 Class::Code(code) => code.consts.get(i).copied(),
                 Class::Registry { cells, .. } => cells.get(i).map(|c| c.held),

@@ -2,6 +2,36 @@
 use td_alloc::{Arena, Budget, BudgetError, BudgetString, BudgetVec, Buffer};
 
 #[test]
+fn one_owned_value_is_charged_through_destruction() {
+    use td_alloc::BudgetBox;
+    struct Check<'a>(&'a Budget, u64);
+    impl Drop for Check<'_> {
+        fn drop(&mut self) {
+            assert_eq!(self.1, 42);
+            assert_eq!(self.0.used(), self.0.limit());
+        }
+    }
+    let baseline = Budget::metadata_bytes();
+    let root = Budget::with_reservation_limit(baseline + core::mem::size_of::<Check>(), 1).unwrap();
+    let empty = BudgetBox::new(&root, ()).unwrap();
+    assert_eq!(root.used(), baseline);
+    drop(empty);
+    let mut owned = BudgetBox::new(&root, Check(&root, 1)).unwrap();
+    owned.1 = 42;
+    assert!(matches!(
+        BudgetBox::new(&root, 1u8),
+        Err(BudgetError::Limit)
+    ));
+    drop(owned);
+    assert_eq!(root.used(), baseline);
+    assert!(matches!(
+        BudgetBox::new(&root, 1u8),
+        Err(BudgetError::Allocation)
+    ));
+    assert_eq!(root.used(), baseline);
+}
+
+#[test]
 fn string_buffers_hold_all_scratch_until_the_operation_ends() {
     let root = Budget::new(12 << 10).unwrap();
     let before = root.used();

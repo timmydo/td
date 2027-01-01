@@ -432,6 +432,12 @@ borrowing exposes no unchecked mutation. ASCII lowercasing preserves size
 and UTF-8. Ordering, hashing and Borrow<str> expose existing values without
 allocating; user-defined comparison/hash implementations remain caller code.
 
+`BudgetBox<T>` owns one mutable value and its charge. It admits a
+one-element BudgetVec and converts it to a boxed array at exact
+capacity. The [conversion is in place](https://doc.rust-lang.org/std/vec/struct.Vec.html#impl-TryFrom%3CVec%3CT,+A%3E%3E-for-Box%3C%5BT;+N%5D,+A%3E).
+A zero-sized value needs no allocation. Only references to the value
+escape. The allocation is freed before the charge is returned.
+
 `BudgetShared<T>` provides immutable strong ownership with fallible
 construction and checked, allocation-free `try_clone`. Its control block
 and inline value are charged before allocation; nested storage must retain

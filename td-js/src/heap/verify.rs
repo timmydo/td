@@ -733,8 +733,12 @@ impl Heap {
                 }
             }
             Class::ForIn {
-                target, keys, next, ..
+                target,
+                enumeration,
+                next,
+                ..
             } => {
+                let keys = &enumeration.keys;
                 self.live_value(*target, "enumerated object", index)?;
                 if *next > keys.len() {
                     return fail("enumeration past its keys", index);

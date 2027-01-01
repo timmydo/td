@@ -7,7 +7,7 @@
 use super::{Edge, Fault, Heap, Termination};
 use crate::bytecode::Code;
 use crate::value::{EnvRef, ObjRef, ShapeRef, StrRef, SymRef, Value};
-use td_alloc::{Budget, BudgetShared, BudgetVec};
+use td_alloc::{Budget, BudgetBox, BudgetShared, BudgetVec};
 
 /// Property slots an object holds inline; the rest overflow.
 pub const INLINE_SLOTS: usize = 4;
@@ -102,6 +102,11 @@ impl Cell {
     }
 }
 
+pub(crate) struct Enumeration {
+    pub keys: BudgetVec<Value>,
+    pub seen: crate::interp::KeySet,
+}
+
 pub enum Class {
     WeakRef(Value),
     Registry {
@@ -185,8 +190,7 @@ pub enum Class {
     /// keep the atoms in the shadow set alive.
     ForIn {
         target: Value,
-        keys: BudgetVec<Value>,
-        seen: crate::interp::KeySet,
+        enumeration: BudgetBox<Enumeration>,
         next: usize,
         remaining: u32,
     },
@@ -249,7 +253,7 @@ pub(crate) struct Dict {
 
 pub(crate) enum Props {
     Shaped(ShapeRef),
-    Dict(Dict),
+    Dict(BudgetBox<Dict>),
 }
 
 pub struct Object {
@@ -1068,11 +1072,12 @@ impl Heap {
         };
         let len = object.len as usize;
         let mut dict = self.retry(|h| {
-            Ok(Dict {
+            let dict = Dict {
                 entries: BudgetVec::with_capacity(&h.budget, len.saturating_add(1))?,
                 index: BudgetVec::filled(&h.budget, index_size(len.saturating_add(1))?, 0)?,
                 live: 0,
-            })
+            };
+            Ok(BudgetBox::new(&h.budget, dict)?)
         })?;
         for _ in 0..len {
             let blank = Entry {

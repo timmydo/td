@@ -554,6 +554,21 @@ fn transitions_are_bounded() {
     assert_eq!(heap.shapes.get(heap.root_shape.0).unwrap().children, 0);
 }
 
+#[test]
+fn ordinary_objects_leave_room_for_their_live_roots() {
+    let b = Budget::new(3 << 20).unwrap();
+    let mut heap = heap_with(&b, false);
+    let scope = heap.open_scope().unwrap();
+    for _ in 0..10_000 {
+        let o = heap.alloc_object(None).unwrap();
+        heap.local(&scope, o.into()).unwrap();
+    }
+    heap.collect().unwrap();
+    assert_eq!(heap.counts().objects, 10_000);
+    heap.close_scope(&scope).unwrap();
+    assert_exact(&mut heap);
+}
+
 /// Past MAX_SHAPE_PROPERTIES an object keeps its own dictionary, its
 /// keys still in order; a delete or an attribute change does too.
 #[test]
