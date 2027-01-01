@@ -7217,6 +7217,8 @@ fn collect_root_steps(
         // Git's HTTP(S) transport, which it finds on PATH as a helper.
         ("git-remote-http", "{in:td-net}/bin/td-net"),
         ("git-remote-https", "{in:td-net}/bin/td-net"),
+        // td-infra's helper, which it runs by this path.
+        ("td-net", "{in:td-net}/bin/td-net"),
         // A small download client that says it is not curl (net/src/td_curl.rs).
         ("td-curl", "{in:td-net}/bin/td-net"),
         ("curl", "{in:td-net}/bin/td-net"),
@@ -13221,6 +13223,7 @@ td_login() {
             ("git", "{in:git-x86-64}/bin/git"),
             ("git-remote-http", "{in:td-net}/bin/td-net"),
             ("git-remote-https", "{in:td-net}/bin/td-net"),
+            ("td-net", "{in:td-net}/bin/td-net"),
             ("td-curl", "{in:td-net}/bin/td-net"),
             ("curl", "{in:td-net}/bin/td-net"),
             ("git-receive-pack", "{in:git-x86-64}/bin/git-receive-pack"),
