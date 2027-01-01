@@ -46,13 +46,13 @@ in the same arrays, at the cost of its own size, until the next query
 clears it: a slot is in one tree at most, and a query's tree knows no
 element of another. A query can see ancestors and
 siblings outside the receiver, even in a detached subtree. For an
-element in an ordinary document fragment, projected top-level siblings
-remain linked with no element parent. Template contents, a fragment that
-is some template's (`template_of`), remain excluded. `candidates()` walks
-the links of the receiver's strict descendants in tree order.
-A fragment receiver selects all eligible descendants in its tree
-without an element scope. This includes an open shadow root queried
-by script. A template contents fragment is still excluded.
+element in a document fragment, projected top-level siblings remain
+linked with no element parent. `candidates()` walks the links of the
+receiver's strict descendants in tree order. A fragment receiver selects
+all eligible descendants in its tree without an element scope. This
+includes an open shadow root or a template's contents queried by
+script. Queries within the fragment never reach the host, and
+queries of the host never enter the fragment.
 An excluded receiver has none. The element receiver remains `:scope`
 for every candidate. For a document query and during styling, `:scope`
 is the document element, also the only element matching `:root`.
@@ -72,10 +72,10 @@ holding only it is not `:empty`, and `svg + p` matches. It is itself
 `:empty` only when it holds no element and no nonempty text, its children
 looked at until both are seen, each a step of the index's work bound,
 which the walk, not entering them, leaves; `has_text` is its nonempty
-text alone, and `Element::empty` says what `:empty` matches. Detached template
-content fragments and detached formatting nodes are not reached. The HTML
-template element itself remains a subject, with its ordinary empty child
-list. All structural selectors, including `:empty`, describe this HTML
+text alone, and `Element::empty` says what `:empty` matches. The document
+projection cannot reach detached template contents or detached
+formatting nodes. The HTML template element itself remains a subject
+with its ordinary child list. All structural selectors, including `:empty`, describe this HTML
 projection: an element with only a foreign child other than a drawing is
 empty in that model. This is an explicit limitation until the styling
 boundary can address foreign namespaces. It does not remove those nodes

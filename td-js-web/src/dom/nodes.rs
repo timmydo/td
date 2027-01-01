@@ -8,6 +8,7 @@ pub(super) enum Action {
     Name,
     LocalName,
     NamespaceUri,
+    TemplateContent,
     Parent,
     ParentElement,
     First,
@@ -51,6 +52,7 @@ impl Action {
             (b"name", Name),
             (b"localName", LocalName),
             (b"namespaceURI", NamespaceUri),
+            (b"templateContent", TemplateContent),
             (b"parent", Parent),
             (b"parentElement", ParentElement),
             (b"firstChild", First),
@@ -364,6 +366,13 @@ impl Dom {
             .tree
             .node(id)
             .ok_or(Termination::Fault(Fault::Corrupt))?;
+        if matches!(action, TemplateContent) {
+            let fragment = node
+                .element()
+                .and_then(|e| e.template_contents)
+                .ok_or(BindingError::Type("Expected an HTML template"))?;
+            return self.expose(fragment);
+        }
         if matches!(
             action,
             Parent | ParentElement | First | Last | Previous | Next

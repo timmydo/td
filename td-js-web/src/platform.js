@@ -48,6 +48,7 @@
                     const name=native("localName",id);
                     proto=name==="iframe"?HTMLIFrameElement.prototype:HTMLElement.prototype;
                     if(name==="details")proto=HTMLDetailsElement.prototype;
+                    if(name==="template")proto=HTMLTemplateElement.prototype;
                     if(name==="script")proto=HTMLScriptElement.prototype;
                     if(name==="a")proto=HTMLAnchorElement.prototype;
                     if(name==="label")proto=HTMLLabelElement.prototype;
@@ -2281,6 +2282,9 @@
         get open(){return native("getAttribute",detailsId(this),"open")!==null;}
         set open(value){edit("toggleAttribute",detailsId(this),"open",value?1:0);}
     }
+    class HTMLTemplateElement extends HTMLElement {
+        get content(){return wrap(native("templateContent",receiver(this)));}
+    }
     function scriptId(node) {
         const id=htmlId(node);
         if(native("localName",id)!=="script")throw new BadReceiver("Expected script");
@@ -2882,7 +2886,7 @@
     }
     window.self=window;
     window.window=window;
-    for(const type of [Node,Element,HTMLElement,HTMLDetailsElement,HTMLIFrameElement,HTMLInputElement,HTMLScriptElement,
+    for(const type of [Node,Element,HTMLElement,HTMLDetailsElement,HTMLIFrameElement,HTMLInputElement,HTMLScriptElement,HTMLTemplateElement,
                        HTMLAnchorElement,HTMLLabelElement,HTMLImageElement,HTMLSourceElement,Document,DocumentFragment,ShadowRoot,CharacterData,Text,Comment,DocumentType,NodeList,HTMLCollection])
         define(window,type.name,{value:type,configurable:true,writable:true});
     for(const target of [Node,Node.prototype]) {

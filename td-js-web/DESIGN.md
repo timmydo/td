@@ -1495,6 +1495,14 @@ createTextNode, createComment and createDocumentFragment. Element names follow t
 [valid element local name](https://dom.spec.whatwg.org/#valid-element-local-name)
 check and ASCII lowercasing.
 
+[HTMLTemplateElement.content](https://html.spec.whatwg.org/multipage/scripting.html#the-template-element)
+exposes the template's existing DocumentFragment through the same
+wrapper table. Its children stay outside the template's ordinary
+child list and document searches. Replacing the template's innerHTML
+keeps the fragment's identity. As elsewhere in this binding, these
+nodes belong to the page's one document. No separate inert owner
+document is created.
+
 Node.cloneNode and Document.importNode copy within this document.
 The default is shallow. A deep copy includes template contents.
 A fresh identity gets its own attributes and children. It inherits
@@ -1597,10 +1605,11 @@ Document.getElementsByName yields a live NodeList of HTML elements
 with the exact name. Their indexed reads, item, length and iterators
 use the current membership ("Task lookups").
 
-Document and elements have querySelector and querySelectorAll.
-Elements also have matches and closest. They use td-css's selector
-subset and td-dom's live query projection, with foreign descendants
-and template contents excluded. Live checkboxes supply :checked.
+Document, DocumentFragment and elements have querySelector and
+querySelectorAll. Elements also have matches and closest. They use
+td-css's selector subset and td-dom's live query projection, which
+excludes foreign descendants. A template's contents form their own
+query tree. Live checkboxes supply :checked.
 Public text and search inputs supply :placeholder-shown when empty
 and carrying the placeholder attribute. Private fields never match.
 Disabled, enabled and required use current element attributes and

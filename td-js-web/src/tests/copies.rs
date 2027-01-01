@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn template_content_is_a_live_fragment_separate_from_the_child_list() {
+    let mut p = page(
+        "<template><b>old</b><template><i>inside</i></template></template><main></main>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const t=document.querySelector("template"), f=t.content;
+        if(!(t instanceof HTMLTemplateElement)||!(t instanceof HTMLElement)||
+           !(f instanceof DocumentFragment)||f!==t.content||f.parentNode||f.isConnected)throw 1;
+        if(t.firstChild||t.querySelector("b")||document.querySelector("b")||
+           f.querySelector("i")||f.querySelector("template").content.firstChild.textContent!=="inside")throw 2;
+        const copy=t.cloneNode(true), plain=t.cloneNode();
+        if(plain.content.firstChild||plain.content===f||copy.content===f||
+           copy.content.firstChild===f.firstChild||copy.innerHTML!==t.innerHTML)throw 3;
+        t.innerHTML="<em>new</em>";
+        if(t.content!==f||f.firstChild.localName!=="em"||copy.content.firstChild.textContent!=="old")throw 4;
+        const made=document.createElement("TEMPLATE");
+        made.content.appendChild(document.createElement("span"));
+        made.content.firstChild.textContent="ok";
+        const main=document.querySelector("main");
+        main.appendChild(made.content.cloneNode(true));
+        if(main.innerHTML!=="<span>ok</span>"||made.innerHTML!==main.innerHTML)throw 5;
+        main.appendChild(f);
+        if(t.innerHTML!==""||f.firstChild||!main.lastChild.isConnected)throw 6;
+        const read=Object.getOwnPropertyDescriptor(HTMLTemplateElement.prototype,"content").get;
+        for(const other of [main,f,Object.create(HTMLTemplateElement.prototype)]){
+            let refused=false;
+            try{read.call(other)}catch(e){refused=e instanceof TypeError}
+            if(!refused)throw 7;
+        }
+        let prevented=false;
+        try{f.appendChild(t)}catch(e){prevented=e.name==="HierarchyRequestError"}
+        if(!prevented||t.content!==f||f.firstChild)throw 8;
+    "#,
+    );
+}
+
+#[test]
 fn copied_nodes_keep_kind_namespace_and_independent_children() {
     let mut p=page("<!doctype html><main id=m title=before>start<!--note--><b>label</b><svg><linearGradient xml:lang=fr /></svg><template><i>later</i></template></main>",false);
     run(

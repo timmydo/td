@@ -448,14 +448,12 @@ fn live_queries_keep_scope_separate_from_the_document_root() {
 }
 
 #[test]
-fn query_candidates_exclude_foreign_receivers_and_template_contents() {
-    let doc = td_html::document::parse(
-        "<p>text</p><math id=m></math><svg><g id=g></g></svg><template><i id=i></i></template>",
-    )
-    .unwrap();
+fn query_candidates_exclude_foreign_receivers() {
+    let doc =
+        td_html::document::parse("<p>text</p><math id=m></math><svg><g id=g></g></svg>").unwrap();
     let mut live = MutableDocument::new(doc, Default::default()).unwrap();
     let mut index = indexed(&mut live);
-    for name in ["m", "g", "i"] {
+    for name in ["m", "g"] {
         let id = live
             .document()
             .nodes()
@@ -476,6 +474,42 @@ fn query_candidates_exclude_foreign_receivers_and_template_contents() {
         query(&mut index, &live, text),
         Err(Error::InvalidTree)
     ));
+}
+
+#[test]
+fn a_template_fragment_is_its_own_query_tree() {
+    let doc = td_html::document::parse(
+        "<template id=t><b></b><i><a></a></i><template><u></u></template></template>",
+    )
+    .unwrap();
+    let t = subject(&HtmlTree::new(&doc).unwrap(), "t").node_id();
+    let fragment = doc
+        .node(t)
+        .unwrap()
+        .element()
+        .unwrap()
+        .template_contents
+        .unwrap();
+    let b = doc.node(fragment).unwrap().first_child().unwrap();
+    let mut live = MutableDocument::new(doc, Default::default()).unwrap();
+    let mut index = indexed(&mut live);
+    {
+        let tree = query(&mut index, &live, fragment).unwrap();
+        let mut candidates = tree.candidates();
+        for tag in ["b", "i", "a", "template"] {
+            assert_eq!(candidates.next().unwrap().tag_name(), tag);
+        }
+        assert!(candidates.next().is_none());
+        assert!(tree.element(t).is_none());
+    }
+    let tree = query(&mut index, &live, b).unwrap();
+    let first = tree.element(b).unwrap();
+    assert!(first.is_scope() && !first.is_root() && first.parent().is_none());
+    assert_eq!(first.next_sibling().unwrap().tag_name(), "i");
+    assert_eq!(query(&mut index, &live, t).unwrap().candidates().count(), 0);
+    let tree = query(&mut index, &live, live.document().root()).unwrap();
+    assert!(tree.element(t).is_some());
+    assert!(tree.element(b).is_none());
 }
 
 #[test]

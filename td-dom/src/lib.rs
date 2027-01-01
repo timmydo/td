@@ -412,9 +412,6 @@ impl LiveIndex {
         }
         let tree = if root == document.root() {
             self.document
-        } else if live.template_of(root).is_some() {
-            // A template's contents are not projected.
-            Tree::default()
         } else {
             steps += document.len().saturating_sub(self.index.links.len());
             self.index.grow(document.len())?;
@@ -440,9 +437,9 @@ enum Held<'d> {
     Own(Index),
     Kept(&'d Index),
 }
-/// An HTML projection. Foreign subtrees and template fragments are excluded,
-/// but for an inline drawing: an SVG `svg` whose parent is projected is a
-/// leaf of it, its own subtree excluded. Structural selectors, including
+/// An HTML projection within a single tree, never through a template to
+/// its contents. Foreign subtrees are excluded except for an inline SVG
+/// drawing as a leaf. Structural selectors, including
 /// :empty, observe this projection. Navigation is indexed once so
 /// comments/text never make CSS callbacks scan.
 pub struct HtmlTree<'d> {

@@ -206,9 +206,23 @@ fn byte_pressure_reclaims_large_values_and_keeps_template_contents() {
         evaluate(
             &mut p,
             r#"
+        let saved=document.getElementById("t").content;
         document.getElementById("t").remove();
         document.createTextNode("x".repeat(300000));
     "#
+        ),
+        Outcome::Normal
+    );
+    assert!(p.document().node(t).is_some());
+    assert!(p.document().node(contents).is_some());
+    assert_eq!(
+        evaluate(
+            &mut p,
+            r#"
+            if(saved.querySelector("i").textContent!=="nested")throw 1;
+            saved=null;
+            document.createTextNode("x".repeat(300000));
+            "#
         ),
         Outcome::Normal
     );
