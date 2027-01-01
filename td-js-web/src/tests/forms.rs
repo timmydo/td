@@ -216,6 +216,77 @@ fn passkey_intents_bind_the_host_and_submit_only_at_success() {
 }
 
 #[test]
+fn chart_controls_can_be_created_in_the_html_namespace() {
+    let mut p = page("<main></main>", false);
+    run(
+        &mut p,
+        r#"
+        const ns="http://www.w3.org/1999/xhtml";
+        const make=tag=>document.createElementNS(ns,tag);
+        const field=make("input"), label=make("span");
+        if(!(field instanceof HTMLInputElement)||field.namespaceURI!==ns||
+           field.tagName!=="INPUT"||!(label instanceof HTMLElement))throw 1;
+        field.value="hello";
+        label.append("Chart");
+        document.querySelector("main").append(label,field);
+        if(field.value!=="hello"||document.querySelector("main span")!==label)throw 2;
+        customElements.define("x-handle",class extends HTMLElement{constructor(){super();this.made=true}});
+        if(!make("x-handle").made||!make("script").async)throw 3;
+        for(const bad of ["INPUT","a:input"]){
+            try{make(bad);throw 4}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        try{make("a b");throw 5}catch(e){if(e.name!=="InvalidCharacterError")throw e}
+        try{make("xmlns");throw 6}catch(e){if(e.name!=="NamespaceError")throw e}
+    "#,
+    );
+}
+
+#[test]
+fn chart_controls_can_initialize_only_an_untouched_detached_input_as_a_range() {
+    let mut h = Clock::default();
+    let mut s = load(r#"
+        <input id=a><input id=p type=password value=private>
+        <script>
+            const make=()=>document.createElement("input");
+            function refused(f){try{f();throw 1}catch(e){if(!(e instanceof TypeError))throw e}}
+            const handle=make();
+            handle.id="handle";
+            handle.setAttribute("aria-label","End date");
+            for(const type of ["password","file","hidden","text","checkbox"]){
+                refused(()=>handle.setAttribute("type",type));
+            }
+            handle.setAttribute("TYPE","RANGE");
+            refused(()=>handle.removeAttribute("type"));
+            refused(()=>handle.toggleAttribute("type",false));
+            refused(()=>handle.setAttribute("type","text"));
+            handle.value="123";
+            if(handle.value!==""||handle.getAttribute("type")!=="RANGE")throw 2;
+            document.body.append(handle);
+            handle.onkeydown=e=>{e.preventDefault();throw 3};
+            const assigned=make(), connected=make();
+            assigned.value="held";
+            document.body.append(connected);
+            for(const el of [assigned,connected,document.getElementById("a"),document.getElementById("p")]){
+                refused(()=>el.setAttribute("type","range"));
+            }
+            const a=document.getElementById("a");
+            a.remove();
+            refused(()=>a.setAttribute("type","range"));
+            if(assigned.value!=="held"||document.getElementById("p").value!=="")throw 4;
+        </script>
+    "#,&mut h).unwrap().unwrap();
+    assert_eq!(s.errors(), 0);
+    let memory = Budget::new(2 << 20).unwrap();
+    let doc = s.snapshot(&memory).unwrap();
+    let handle = by_id(&doc, "handle");
+    assert_eq!(s.control(handle), None);
+    assert!(!s
+        .keyboard(&mut h, handle, public_key(KeyKind::Down))
+        .unwrap());
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
 fn form_script_can_disable_the_button_and_write_a_private_hidden_response() {
     let mut p = page("<form><input id=h type=HIDDEN value=old><button type=button id=b>Go</button><input id=p type=password value=private><input id=t></form>", false);
     run(

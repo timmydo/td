@@ -250,7 +250,7 @@ impl Dom {
         let mut bases = BudgetVec::new(doc.budget())?;
         for (id, node) in doc.nodes() {
             if let Some(e) = node.element() {
-                controls.register(id, e)?;
+                controls.register(id, e, false)?;
                 if base_href(e).is_some() {
                     bases.try_push(id)?;
                 }

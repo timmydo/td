@@ -1470,8 +1470,8 @@ tree and every icon request.
 
 The exclusions in `dom/nodes.rs` and `dom/markup.rs` throw TypeError.
 They cover resource and routing attributes, nonces and policy inputs.
-Input type, autocomplete, private input names and input value attributes
-stay fixed through this API. So does inputmode on inputs and textareas,
+Except for initializing a range input below, input type, autocomplete,
+private input names and input value attributes stay fixed through this API. So does inputmode on inputs and textareas,
 which td-web checks before offering to draft text.
 Writes and toggles check the DOM Standard's
 [attribute name syntax](https://dom.spec.whatwg.org/#valid-attribute-local-name).
@@ -1600,10 +1600,11 @@ do not enter the registry, and the ordinary attribute policy still
 applies. Definitions and pending names live for the realm, instance
 metadata is weak. There is no separate unbounded reaction log.
 
-The SVG subset of createElementNS accepts the SVG namespace URI
+The createElementNS subset accepts the SVG and HTML namespace URIs
 and unprefixed ASCII names beginning with a letter or underscore,
 then letters, digits, underscores, dots and hyphens. Names retain
-case. Before applying that subset, the binding checks
+case. HTML names must already be lowercase. They follow the same
+control, custom element and script registration as createElement. Before applying that subset, the binding checks
 [qualified names](https://dom.spec.whatwg.org/#validate-and-extract).
 Bad syntax raises InvalidCharacterError, an invalid namespace combination
 raises NamespaceError and valid unsupported names raise TypeError.
@@ -2120,8 +2121,12 @@ checkbox state. It starts from markup defaults and includes inputs
 created by script. Text strips CR and LF. Assignments to value or
 checked do not fire events. A checkbox's value reflects its value
 attribute and defaults to on. An oversized script value raises
-RangeError. Input type changes, other input modes and text selections
-are outside this binding.
+RangeError. A parentless input created with createElement or
+createElementNS can be initialized once with setAttribute("type",
+"range") before any text assignment or edit. This removes its public
+text state. Like a parsed range input it receives no script key or
+edit events. Clones and parsed markup cannot opt in. Other type
+changes, input modes and text selections are outside this binding.
 For a native reset the browser supplies a form owner predicate to
 `reset_controls`. This restores the selected public values from their
 attributes without events, checking cancellation during the scan.

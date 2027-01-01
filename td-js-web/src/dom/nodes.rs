@@ -25,7 +25,7 @@ pub(super) enum Action {
     SetText,
     SetInnerText,
     CreateElement,
-    CreateSvg,
+    CreateNamespaced,
     CreateText,
     CreateComment,
     CreateFragment,
@@ -69,7 +69,7 @@ impl Action {
             (b"setText", SetText),
             (b"setInnerText", SetInnerText),
             (b"element", CreateElement),
-            (b"svgElement", CreateSvg),
+            (b"elementNS", CreateNamespaced),
             (b"newText", CreateText),
             (b"newComment", CreateComment),
             (b"newFragment", CreateFragment),
@@ -103,8 +103,8 @@ fn valid_name(name: &str) -> bool {
     }
 }
 
-// Validate the qualified name before applying the SVG subset (DOM §1.4).
-fn svg_name(name: &str, uri: StrView<'_>) -> Result<(), BindingError> {
+// Validate the qualified name before applying the subset (DOM §1.4).
+fn element_namespace(name: &str, uri: StrView<'_>) -> Result<Namespace, BindingError> {
     let (prefix, local) = match name.split_once(':') {
         Some((prefix, local)) => (Some(prefix), local),
         None => (None, name),
@@ -125,16 +125,23 @@ fn svg_name(name: &str, uri: StrView<'_>) -> Result<(), BindingError> {
         return Err(BindingError::Type("NamespaceError"));
     }
     let mut bytes = local.bytes();
-    if !is(b"http://www.w3.org/2000/svg")
-        || prefix.is_some()
+    if prefix.is_some()
         || !bytes
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
         || bytes.any(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')))
     {
-        return Err(BindingError::Type("Unsupported SVG name or namespace"));
+        return Err(BindingError::Type("Unsupported element name"));
     }
-    Ok(())
+    if is(b"http://www.w3.org/2000/svg") {
+        Ok(Namespace::Svg)
+    } else if is(b"http://www.w3.org/1999/xhtml") && !local.bytes().any(|c| c.is_ascii_uppercase())
+    {
+        // HTML storage requires normalized names. createElementNS cannot fold case.
+        Ok(Namespace::Html)
+    } else {
+        Err(BindingError::Type("Unsupported element name or namespace"))
+    }
 }
 
 // Names are folded only on HTML elements (DOM §4.9).
@@ -387,7 +394,7 @@ impl Dom {
                 | SetText
                 | SetInnerText
                 | CreateElement
-                | CreateSvg
+                | CreateNamespaced
                 | CreateText
                 | CreateComment
                 | CreateFragment
@@ -549,7 +556,7 @@ impl Dom {
         use Action::*;
         if matches!(
             action,
-            SetText | SetInnerText | CreateElement | CreateSvg | CreateText | CreateComment
+            SetText | SetInnerText | CreateElement | CreateNamespaced | CreateText | CreateComment
         ) {
             string(host, &mut self.scratch, call.text(2)?)?;
         }
@@ -576,12 +583,12 @@ impl Dom {
                 let fresh = self.tree.create_fragment(fuel).map_err(edit)?;
                 return self.expose(fresh);
             }
-            CreateSvg | CreateElement | CreateText | CreateComment => {
-                let fresh = if matches!(action, CreateSvg) {
+            CreateNamespaced | CreateElement | CreateText | CreateComment => {
+                let fresh = if matches!(action, CreateNamespaced) {
                     let name = self.scratch.as_str();
                     call.charge((name.len() as u32).saturating_mul(3));
-                    svg_name(name, call.text(3)?)?;
-                    self.tree.create_element(name, Namespace::Svg, fuel)
+                    let ns = element_namespace(name, call.text(3)?)?;
+                    self.tree.create_element(name, ns, fuel)
                 } else if matches!(action, CreateElement) {
                     // Binding::text already charged decoding. Charge validation too.
                     call.charge(self.scratch.len() as u32);
@@ -597,7 +604,12 @@ impl Dom {
                     self.tree.create_text(self.scratch.as_str(), fuel)
                 };
                 let fresh = fresh.map_err(edit)?;
-                if matches!(action, CreateElement) && self.scratch.as_str() == "script" {
+                if self
+                    .tree
+                    .node(fresh)
+                    .and_then(Node::element)
+                    .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "script")
+                {
                     if let Some(added) = &mut self.added_scripts {
                         added.created(fresh)?;
                     }
@@ -609,7 +621,7 @@ impl Dom {
                     .filter(|e| e.namespace == Namespace::Html && e.name.as_str() == "input")
                 {
                     call.charge(self.controls.len() as u32);
-                    self.controls.register(fresh, e)?;
+                    self.controls.register(fresh, e, true)?;
                 }
                 return self.expose(fresh);
             }
@@ -624,6 +636,26 @@ impl Dom {
                     .and_then(Node::element)
                     .ok_or(BindingError::Type("Expected an element"))?;
                 let html = |tag: &str| e.namespace == Namespace::Html && e.name.as_str() == tag;
+                if html("input")
+                    && name == "type"
+                    && matches!(action, Write)
+                    && self.controls.uninitialized(id)
+                    && self.tree.node(id).is_some_and(|n| n.parent().is_none())
+                {
+                    let value = call.text(3)?;
+                    if value.len() == 5
+                        && bounded_string(host, &mut self.scratch, value, 5)?
+                        && self.scratch.as_str().eq_ignore_ascii_case("range")
+                    {
+                        call.charge(self.controls.len() as u32);
+                        self.tree
+                            .set_attribute(id, name, self.scratch.as_str(), fuel)
+                            .map_err(edit)?;
+                        // Range inputs have no public key or text-edit channel.
+                        self.controls.remove_uninitialized(id);
+                        return Ok(Reply::Undefined);
+                    }
+                }
                 let canvas_size =
                     matches!(name, "width" | "height") && self.canvases.is_some() && html("canvas");
                 let drawing = e.namespace == Namespace::Svg

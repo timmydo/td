@@ -51,8 +51,14 @@ pub enum Control<'a> {
     Checkbox(bool),
 }
 
+enum TextState {
+    Created,
+    Default,
+    Edited,
+}
+
 enum Value {
-    Text(BudgetString, bool),
+    Text(BudgetString, TextState),
     Checkbox(bool),
 }
 pub(crate) struct Controls {
@@ -90,7 +96,7 @@ impl Controls {
     pub fn len(&self) -> usize {
         self.fields.len()
     }
-    pub fn register(&mut self, id: NodeId, e: &Element) -> Result<(), Termination> {
+    pub fn register(&mut self, id: NodeId, e: &Element, created: bool) -> Result<(), Termination> {
         if !input(e)
             || e.attribute("autocomplete")
                 .is_some_and(|a| !a.eq_ignore_ascii_case("on") && !a.eq_ignore_ascii_case("off"))
@@ -103,7 +109,11 @@ impl Controls {
         } else if ty.eq_ignore_ascii_case("text") || ty.eq_ignore_ascii_case("search") {
             Value::Text(
                 single_line(self.fields.budget(), e.attribute("value").unwrap_or(""))?,
-                false,
+                if created {
+                    TextState::Created
+                } else {
+                    TextState::Default
+                },
             )
         } else {
             return Ok(());
@@ -141,7 +151,10 @@ impl Controls {
             let value = match self.read(from) {
                 Some(Control::Text(s)) => {
                     call.charge(s.len() as u32);
-                    Value::Text(BudgetString::copy(self.fields.budget(), s)?, false)
+                    Value::Text(
+                        BudgetString::copy(self.fields.budget(), s)?,
+                        TextState::Default,
+                    )
                 }
                 Some(Control::Checkbox(c)) => Value::Checkbox(c),
                 None => continue,
@@ -192,8 +205,18 @@ impl Controls {
         }
         Ok(())
     }
+    pub(super) fn uninitialized(&self, id: NodeId) -> bool {
+        matches!(self.fields.get(&id.index()), Some((slot, Value::Text(s, TextState::Created))) if *slot == id && s.is_empty())
+    }
+
+    pub(super) fn remove_uninitialized(&mut self, id: NodeId) {
+        if self.uninitialized(id) {
+            self.fields.remove(&id.index());
+        }
+    }
+
     pub fn edited_text(&self, id: NodeId) -> bool {
-        matches!(self.fields.get(&id.index()), Some((slot, Value::Text(_, true))) if *slot == id)
+        matches!(self.fields.get(&id.index()), Some((slot, Value::Text(_, TextState::Edited))) if *slot == id)
     }
     pub fn write(
         &mut self,
@@ -208,12 +231,16 @@ impl Controls {
             return Ok(false);
         }
         match (value, change) {
-            (Value::Text(s, edited), Control::Text(text)) if text.len() <= MAX_ATTRIBUTE_BYTES => {
+            (Value::Text(s, state), Control::Text(text)) if text.len() <= MAX_ATTRIBUTE_BYTES => {
                 // A failed allocation stops the page. Drop the old buffer first.
                 self.bytes = self.bytes.saturating_sub(s.len());
                 *s = BudgetString::new(s.budget())?;
                 *s = single_line(s.budget(), text)?;
-                *edited = user_edit;
+                *state = if user_edit {
+                    TextState::Edited
+                } else {
+                    TextState::Default
+                };
                 self.bytes = self.bytes.saturating_add(s.len());
             }
             (Value::Checkbox(b), Control::Checkbox(checked)) => *b = checked,

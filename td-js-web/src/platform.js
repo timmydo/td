@@ -2898,6 +2898,15 @@
         }
     }
     let readyState="interactive";
+    function createdHTML(node) {
+        const local=native("localName",nodeId(node));
+        if(local==="script") {
+            hasScripts=true;
+            apply(weakSet,createdScripts,[node,{__proto__:null,fresh:true,forceAsync:true}]);
+        }
+        const def=defined && apply(get,registry,[local]);
+        return def?upgradeOne(node,def,true):node;
+    }
     class Document extends ParentNode {
         get activeElement() {
             const id=state(this,Document).id;
@@ -2927,20 +2936,14 @@
         createElement(name) {
             const id=state(this,Document).id;
             if(!arguments.length) throw new BadReceiver("Expected an element name");
-            const node=wrap(nodeResult(native("element",id,string(name))));
-            const local=native("localName",nodeId(node));
-            if(local==="script") {
-                hasScripts=true;
-                apply(weakSet,createdScripts,[node,{__proto__:null,fresh:true,forceAsync:true}]);
-            }
-            const def=defined && apply(get,registry,[local]);
-            return def?upgradeOne(node,def,true):node;
+            return createdHTML(wrap(nodeResult(native("element",id,string(name)))));
         }
         createElementNS(namespace,name) {
             const id=state(this,Document).id;
             if(arguments.length<2) throw new BadReceiver("Expected namespace and name");
             const uri=namespace==null?"":string(namespace), qualified=string(name);
-            return wrap(nodeResult(native("svgElement",id,qualified,uri)));
+            const node=wrap(nodeResult(native("elementNS",id,qualified,uri)));
+            return uri===htmlURI?createdHTML(node):node;
         }
         createTextNode(data) {
             const id=state(this,Document).id;
@@ -2970,7 +2973,7 @@
             } else if(id===false) {
                 const svg=native("firstChild",root,1);
                 const first=native("firstChild",svg,0);
-                id=native("svgElement",root,"title",svgURI);
+                id=native("elementNS",root,"title",svgURI);
                 edit("insert",svg,id,first===null?-1:first);
             }
             edit("setText",id,text);

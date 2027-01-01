@@ -260,7 +260,7 @@ impl Dom {
                 if e.namespace == Namespace::Html && e.name == "input" {
                     call.charge(self.controls.len() as u32);
                     call.charge(e.attribute("value").map_or(0, |s| s.len() as u32));
-                    self.controls.register(id, e)?;
+                    self.controls.register(id, e, false)?;
                 }
                 self.lookups.identified(&self.tree, id, call);
                 self.expose(id)?;
