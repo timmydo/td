@@ -19,7 +19,8 @@ use std::sync::mpsc::{Receiver, SyncSender};
 
 use td_remote::codec::{Reader, Writer};
 use td_remote::{
-    Client, Connector, Error as LinkError, Hello, Host, Link, Options, RemoteProgram, RequestError,
+    Client, Connector, Error as LinkError, Full, Hello, Host, Link, Options, RemoteProgram,
+    RequestError,
 };
 use td_ui::editor_text::MAX_FILE_BYTES;
 
@@ -45,6 +46,7 @@ pub const OPTIONS: Options = Options {
     streams: &[FILES, COMPLETION],
     max_message: MAX_MESSAGE,
     unread: 1,
+    full: Full::End,
 };
 const PATH_BYTES: usize = 4096;
 /// The most files one keep set names: the adapter's 64 and a candidate.

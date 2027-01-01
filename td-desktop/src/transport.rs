@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use td_alloc::{Budget, BudgetShared};
 use td_desktop_protocol::{Reply, Request, MAX_REPLY, MAX_REQUEST};
-use td_remote::{Hello, Inbox, Link, Options, Sender};
+use td_remote::{Full, Hello, Inbox, Link, Options, Sender};
 
 pub const DISPLAY: u32 = 1;
 pub const CONTROL: u32 = 2;
@@ -23,6 +23,7 @@ pub fn options() -> Options {
         streams: &[DISPLAY, CONTROL],
         max_message: MAX_REPLY,
         unread: 1,
+        full: Full::End,
     }
 }
 

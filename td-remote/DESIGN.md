@@ -98,12 +98,18 @@ chunk of another size end it too.
   Two messages on one stream go one after the other, since only their order
   tells a stream's chunks apart. A failed write may have torn a frame, so
   nothing is written after one.
-- **No waiting on a consumer.** One reader serves every stream, so it never
-  waits: a stream's inbox holds `Options::unread` whole messages, one for request
+- **No waiting on a consumer.** One reader serves every stream, so it does not
+  wait: a stream's inbox holds `Options::unread` whole messages, one for request
   and reply, and one more than that ends the link as a protocol error. Why a link
   ended is kept beside the inboxes rather than queued in them, so a full one
   cannot keep it from another. What a far side can make a near side hold is that
   bound, a partial message per stream, and `max_message` each.
+- **Waiting for room.** A program whose messages come unasked, as td-agent's
+  windows do, chooses `Full::Wait`: the reader then waits while an inbox is full,
+  and the far side with it. Every stream's consumer must take messages at once
+  and wait on nothing but them, so only its thread's turn on a busy machine is
+  waited for, and must bound what it keeps itself. A count of messages would end
+  a sound link when that thread has its turn late.
 - **Codec.** `codec` is fixed-width big-endian integers and length-prefixed
   bytes. Its reader takes a bound for each length from its caller, refuses a
   byte string past its bound or past the message, a list's count past its bound,

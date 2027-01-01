@@ -45,11 +45,24 @@ pub struct Options {
     pub streams: &'static [u32],
     /// The largest whole message either side sends or accepts.
     pub max_message: usize,
-    /// Whole messages a stream's consumer may leave unread, at least one. One
-    /// more ends the link: the reader never waits on a consumer, because every
-    /// stream, and the news that the link ended, share it. Request and reply,
-    /// one at a time per stream, never hold more than one.
+    /// Whole messages a stream's inbox holds unread, at least one. Request and
+    /// reply, one at a time per stream, never hold more than one.
     pub unread: usize,
+    /// What becomes of one more.
+    pub full: Full,
+}
+
+/// What the link's one reader does with a message for a full inbox. Every
+/// stream, and the news that the link ended, share that reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Full {
+    /// Ends the link, as a far side's error: for streams on which only what
+    /// was asked for comes, whose consumer may be away for long.
+    End,
+    /// Waits for room, and the far side with it: for a consumer that takes
+    /// messages at once and waits on nothing else, so that only its thread's
+    /// turn on a busy machine is waited for.
+    Wait,
 }
 
 /// Fair turns at the writer. A plain lock would let a large message's sender
@@ -445,10 +458,11 @@ impl Link {
             );
         }
         let max_message = options.max_message;
+        let full = options.full;
         std::thread::Builder::new()
             .name("td-remote-reader".into())
             .spawn(move || {
-                let reason = pump(reader, &senders, max_message);
+                let reason = pump(reader, &senders, max_message, full);
                 let say = |reason: Error| {
                     if let Ok(mut end) = end.lock() {
                         *end = Some(reason);
@@ -570,12 +584,14 @@ fn read_hello(
 }
 
 /// Reads frames into whole messages until the connection ends, and says why it
-/// did. It never waits on a consumer, so nothing a far side sends on one stream
-/// stops another stream hearing its reply, or that the link has ended.
+/// did. With `Full::End` it never waits on a consumer, so nothing a far side
+/// sends on one stream stops another stream hearing its reply, or that the link
+/// has ended.
 fn pump(
     mut reader: impl Read,
     senders: &BTreeMap<u32, SyncSender<Vec<u8>>>,
     max_message: usize,
+    full: Full,
 ) -> Error {
     let mut partial: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     loop {
@@ -607,9 +623,13 @@ fn pump(
         if flags & LAST != 0 {
             let mut whole = std::mem::take(message);
             whole.shrink_to_fit();
+            // A consumer that left has no more use for the stream; the
+            // others still do.
+            if full == Full::Wait {
+                let _ = sender.send(whole);
+                continue;
+            }
             match sender.try_send(whole) {
-                // A consumer that left has no more use for the stream; the
-                // others still do.
                 Ok(()) | Err(TrySendError::Disconnected(_)) => {}
                 Err(TrySendError::Full(_)) => {
                     return Error::Protocol(format!(
@@ -638,6 +658,7 @@ mod tests {
         streams: &[1, 2],
         max_message: 8 << 20,
         unread: 16,
+        full: Full::End,
     };
 
     /// Two linked ends, the handshake run with each on a thread of its own,
@@ -1078,6 +1099,43 @@ mod tests {
         // What had come is still delivered, ahead of the reason.
         assert_eq!(two.recv().unwrap(), b"unasked");
         assert!(matches!(two.recv(), Err(Error::Protocol(_))));
+    }
+
+    /// A consumer that takes each message at once may still not have had its
+    /// turn on a busy machine: here it takes nothing until far more has come
+    /// than the inbox holds.
+    #[test]
+    fn a_link_that_waits_keeps_what_came_before_its_consumer_had_a_turn() {
+        let options = Options {
+            unread: 1,
+            full: Full::Wait,
+            ..OPTIONS
+        };
+        let (near, far, end) = pair(options, options);
+        let (near, mut far) = (near.unwrap(), far.unwrap());
+        let (one, two) = (far.take_inbox(1).unwrap(), far.take_inbox(2).unwrap());
+        // Small enough for the socket to hold however late the reader is.
+        let sender = near.sender();
+        for number in 0..64u8 {
+            sender.send(1, &[number]).unwrap();
+        }
+        sender.send(2, b"behind them").unwrap();
+        // The reader has one in the inbox and waits with the next, or is yet
+        // to come to it: neither ends the link.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(far.sender().send(1, b"still good"), Ok(()));
+        for number in 0..64u8 {
+            assert_eq!(one.recv(), Ok(vec![number]));
+        }
+        assert_eq!(two.recv().unwrap(), b"behind them");
+        // A consumer that has left is not waited for.
+        drop(one);
+        for number in 0..64u8 {
+            sender.send(1, &[number]).unwrap();
+        }
+        sender.send(2, b"and after").unwrap();
+        assert_eq!(finishes(move || two.recv()).unwrap(), b"and after");
+        end.shutdown(Shutdown::Both).unwrap();
     }
 
     #[test]

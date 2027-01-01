@@ -213,7 +213,7 @@ impl Client {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
-    use crate::{Hello, Options};
+    use crate::{Full, Hello, Options};
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
 
@@ -225,6 +225,7 @@ mod tests {
         streams: &[1, 2],
         max_message: 1 << 20,
         unread: 1,
+        full: Full::End,
     };
 
     /// A near end, and a far side answering each request on stream 1 as

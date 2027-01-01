@@ -16,5 +16,5 @@ mod ssh;
 
 pub use client::{Client, Connector, RequestError};
 pub use error::Error;
-pub use link::{printable, Hello, Inbox, Link, Options, Sender, CHUNK_BYTES};
+pub use link::{printable, Full, Hello, Inbox, Link, Options, Sender, CHUNK_BYTES};
 pub use ssh::{Host, RemoteProgram};

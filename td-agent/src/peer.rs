@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use td_remote::{frame, Error, Hello, Host, Link, Options, RemoteProgram, Sender};
+use td_remote::{frame, Error, Full, Hello, Host, Link, Options, RemoteProgram, Sender};
 
 const STREAM: u32 = 1;
 /// The last thing said, which must pass whatever is queued on `STREAM`.
@@ -20,7 +20,8 @@ const BYE: u32 = 2;
 /// A replay brings a whole log, at most `store::MAX_LOG`, and its pictures.
 const MAX_MESSAGE: usize = 512 * 1024 * 1024;
 
-/// Messages the link may hold for the thread that takes them at once.
+/// Messages the link holds for the thread that takes them at once, before it
+/// waits for that thread.
 const UNREAD: usize = 16 * 1024;
 
 /// Bytes taken from the link and not yet read here. A long log's opening is a
@@ -53,6 +54,9 @@ pub const OPTIONS: Options = Options {
     streams: &[STREAM, BYE],
     max_message: MAX_MESSAGE,
     unread: UNREAD,
+    // The threads of `Peer::started` take each message at once, and hold to
+    // `READ_BEHIND` what the loop has yet to read.
+    full: Full::Wait,
 };
 
 // `frame` carries a message of any size in chunks: nothing here needs its limit.
@@ -396,6 +400,38 @@ mod tests {
         }
         for number in 0..count {
             assert_eq!(wait(&far).unwrap(), number.to_string().into_bytes());
+        }
+    }
+
+    /// The thread that takes messages from the link may not have its turn on
+    /// a busy machine until more have come than the link holds: here nothing
+    /// takes them until the far side can write no more.
+    #[test]
+    fn a_receiver_that_is_late_ends_no_connection() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let far =
+            std::thread::spawn(move || Link::over(b.try_clone().unwrap(), b, OPTIONS).unwrap());
+        let near = Peer::over(a).unwrap();
+        let inbox = far.join().unwrap().take_inbox(STREAM).unwrap();
+        let count = 3 * UNREAD;
+        for number in 0..count {
+            assert!(near.send(number.to_string().into_bytes()));
+        }
+        // Until the writer stands still, all written or held by a link that
+        // waits. One that does not has come past its bound by then.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut before = usize::MAX;
+        loop {
+            let waiting = near.waiting.load(Ordering::Relaxed);
+            if waiting == before {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{waiting} bytes still wait");
+            before = waiting;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        for number in 0..count {
+            assert_eq!(inbox.recv().unwrap(), number.to_string().into_bytes());
         }
     }
 
