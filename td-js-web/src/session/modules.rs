@@ -1,5 +1,6 @@
 //! Close the graph before running any script. Request URLs identify
 //! external modules, while response URLs resolve their dependencies.
+use super::import_map::{self, ImportMap};
 use super::{
     Budget, BudgetString, BudgetVec, Document, Fault, Prepared, Session, Source, Task, Termination,
     SLICE,
@@ -21,6 +22,7 @@ const MAX_BYTES: usize = 4 << 20;
 
 pub(crate) struct Graph {
     document: BudgetString,
+    pub(super) import_map: Option<ImportMap>,
     key: [u64; 2],
     units: BudgetVec<Unit>,
     buckets: BudgetVec<Option<usize>>,
@@ -123,6 +125,7 @@ impl Graph {
     ) -> Result<Self, Termination> {
         Ok(Self {
             document: BudgetString::copy(b, url)?,
+            import_map: None,
             key,
             units: BudgetVec::new(b)?,
             buckets: BudgetVec::new(b)?,
@@ -249,8 +252,7 @@ impl Graph {
                 *slot = true;
                 let name = ast.atom(atom);
                 if names.len() >= MAX_PER_UNIT
-                    || !specifier(name.iter().copied(), &mut reference)?
-                    || reference.len() > MAX_URL
+                    || !self.specifier(Some(id), name.iter().copied(), &mut reference)?
                 {
                     failed = Some(Failure::own(Loss::Failed));
                     break;
@@ -261,7 +263,7 @@ impl Graph {
                 let mut through = None;
                 for &atom in names.iter() {
                     let name = ast.atom(atom);
-                    specifier(name.iter().copied(), &mut reference)?;
+                    self.specifier(Some(id), name.iter().copied(), &mut reference)?;
                     let target = match self.load(source, Some(id), &reference, false, None, None)? {
                         Ok(target) => target,
                         Err(failure) => {
@@ -367,16 +369,7 @@ impl Graph {
         }
         let b = self.document.budget();
         let mut request = BudgetString::new(b)?;
-        let referrer = match parent {
-            Some(id) if id >= CLASSIC_BASE => Some(
-                self.classics
-                    .get(id - CLASSIC_BASE)
-                    .ok_or(Fault::Corrupt)?
-                    .as_str(),
-            ),
-            Some(id) => self.unit(id)?.response.as_deref(),
-            None => None,
-        };
+        let referrer = self.referrer(parent)?;
         if let Err(why) = source.resolve(referrer, reference, entry, &mut request) {
             if why == Loss::Memory {
                 return Err(Termination::OutOfMemory);
@@ -491,28 +484,38 @@ impl Graph {
         self.external_count += 1;
         Ok(Ok(id))
     }
-}
-
-fn specifier(
-    name: impl IntoIterator<Item = u16>,
-    out: &mut BudgetString,
-) -> Result<bool, Termination> {
-    out.clear();
-    for c in char::decode_utf16(name) {
-        let Ok(c) = c else { return Ok(false) };
-        if out.len() + c.len_utf8() > MAX_URL {
-            return Ok(false);
-        }
-        out.try_push(c)?;
+    fn referrer(&self, parent: Option<usize>) -> Result<Option<&str>, Termination> {
+        Ok(match parent {
+            Some(id) if id >= CLASSIC_BASE => Some(
+                self.classics
+                    .get(id - CLASSIC_BASE)
+                    .ok_or(Fault::Corrupt)?
+                    .as_str(),
+            ),
+            Some(id) => self.unit(id)?.response.as_deref(),
+            None => None,
+        })
     }
-    Ok(out.starts_with('/')
-        || out.starts_with("./")
-        || out.starts_with("../")
-        || out.split_once(':').is_some_and(|(scheme, _)| {
-            let mut bytes = scheme.bytes();
-            bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-                && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        }))
+
+    fn specifier(
+        &self,
+        parent: Option<usize>,
+        name: impl IntoIterator<Item = u16>,
+        out: &mut BudgetString,
+    ) -> Result<bool, Termination> {
+        out.clear();
+        for c in char::decode_utf16(name) {
+            let Ok(c) = c else { return Ok(false) };
+            if out.len() + c.len_utf8() > MAX_URL {
+                return Ok(false);
+            }
+            out.try_push(c)?;
+        }
+        match &self.import_map {
+            Some(map) => map.apply(self.referrer(parent)?, out),
+            None => Ok(import_map::url_like(out)),
+        }
+    }
 }
 
 impl ModuleLoader for Graph {
@@ -786,7 +789,7 @@ impl Session {
                 return Ok(None);
             };
             let mut reference = BudgetString::new(b)?;
-            let valid = specifier(name.units(), &mut reference)?;
+            let valid = graph.specifier(parent, name.units(), &mut reference)?;
             (parent, valid.then_some(reference), None, None)
         };
         let ticket = BudgetShared::new(b, ())?;

@@ -1,7 +1,7 @@
 # td-js-web
 
 This crate implements the first page bindings of td-js/DESIGN.md,
-"Web bindings". It uses td-js, td-html, td-dom, td-css and td-url
+"Web bindings". It uses td-js, td-html, td-dom, td-css, td-json and td-url
 on the caller's content thread. It has no system, network, profile
 or window access.
 
@@ -178,9 +178,10 @@ With `Session::prepare_module_graph` and external admission,
 This stage precedes execution, runs at most once and never calls the
 classic source interface. The host resolves script src and inline
 dependencies against the document base. An external module uses its
-final response URL for import.meta and relative dependencies. A bare
-import, invalid UTF-16 or refused resolution fails the importer. The
-host checks every URL and response under its own network policy.
+final response URL for import.meta and relative dependencies. An
+unmapped bare name, invalid UTF-16 or refused resolution fails the
+importer. The host checks every URL and response under its own
+network policy.
 Without admission, inline modules still run but imports cannot resolve.
 
 Each inline element has its own identity. External modules share by
@@ -210,6 +211,38 @@ A host may read `Prepared::preview_title` and call
 bounded text from the parsed tree, skipping attributes, the head,
 foreign trees, scripts, styles, templates and form controls. It
 applies no style sheets and starts no additional requests.
+
+## Import maps
+
+With external module admission, preparation considers the first
+inline HTML `script` with type `importmap` before the first module.
+The same nonce and exact text digest checks as for inline scripts
+apply. No external map is fetched. The parsed table stays with the
+graph even if its element or the document base changes. Script-created
+maps and merging later maps are unsupported.
+
+The [HTML module specifier resolver](https://html.spec.whatwg.org/multipage/webappapis.html#resolve-a-module-specifier)
+applies to static dependencies, re-exports and `import()`. Normalize
+URL keys and targets in `imports` and `scopes` against the original
+document base. Look up a reference from the importing script's
+final response URL or the inline base. Try matching scopes from most
+specific to least, then the top-level imports. Within each, prefer
+an exact name, then the longest matching slash prefix. A matching
+null or invalid target or a suffix that escapes the target prefix
+fails without fallback. Unmapped URLs keep their ordinary resolution.
+The host still checks every request, including mapped addresses.
+No table applies to script element source attributes.
+
+Only td-url's browser addresses without fragments qualify as URL
+keys or targets. A map has at most 64 KiB of text, 16 levels and
+4,096 td-json arena tokens. The normalized names, targets and scope
+prefixes together have at most 512 KiB. Reject the whole table on
+a format or limit error, duplicate or colliding normalized keys,
+unsupported URL keys, or an integrity attribute or nonempty integrity
+map. An empty integrity object declares no hashes. Sort the normalized
+entries once per table and check adjacent keys for collisions.
+Budget exhaustion during preparation or resolution terminates as
+for the rest of the module graph.
 
 ## Dynamic import
 

@@ -24,6 +24,101 @@ fn finished(app: &App) -> bool {
             .is_none_or(|s| s.request.is_none())
 }
 
+#[cfg(test)]
+mod import_map {
+    use super::*;
+
+    #[test]
+    fn scopes_follow_redirects_while_entries_and_map_values_use_their_own_bases() {
+        const FINAL: &str = "https://example.org/v2/main.js";
+        const A: &str = "https://example.org/assets/a.js";
+        const B: &str = "https://example.org/assets/lib/b.js";
+        const C: &str = "https://example.org/assets/c.js";
+        for attr in ["", "async"] {
+            let html = format!(
+                r#"<base href="/assets/"><p>loading</p>
+                <script type="IMPORTMAP">{{
+                  "imports":{{"/main.js":"/wrong.js","pkg/":"./vendor/","./old":"./c.js"}},
+                  "scopes":{{"/v2/":{{"pkg/":"./lib/"}},"/v2/main.js":{{"pkg/a":"./a.js"}}}}
+                }}</script>
+                <script type=module src="/main.js" {attr}></script>"#
+            );
+            let table = Arc::new(
+                Table::default()
+                    .page(DOC, "text/html", &html)
+                    .redirect(MAIN, FINAL)
+                    .page(
+                        FINAL,
+                        JS,
+                        "import {a} from 'pkg/a'; import {b} from 'pkg/b.js';
+                    document.querySelector('p').textContent=a+b",
+                    )
+                    .page(A, JS, "export {c as a} from '/assets/./old'")
+                    .page(B, JS, "export const b='B'")
+                    .page(C, JS, "export const c='A'"),
+            );
+            let mut app = app_over(table.clone());
+            if !attr.is_empty() {
+                app.storage.isolate(app.renderer.budget());
+            }
+            app.script = true;
+            app.open(DOC);
+            settle(&mut app);
+            wait(&mut app, finished);
+            assert_eq!(table.urls(), [DOC, MAIN, FINAL, A, B, C]);
+            assert_eq!(page_text(&app).trim(), "AB");
+        }
+    }
+
+    #[test]
+    fn a_classic_keeps_the_original_map_across_document_changes() {
+        const MAPPED: &str = "https://example.org/assets/lib.js";
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    DOC,
+                    "text/html",
+                    r#"
+            <base href="/assets/"><p>loading</p>
+            <script type=importmap>{"imports":{"alias":"./lib.js"}}</script>
+            <script>
+              document.querySelector("base").remove();
+              document.querySelector("script").remove();
+              import("alias").then(m=>document.querySelector("p").textContent=m.msg)
+            </script>"#,
+                )
+                .page(MAPPED, JS, "export const msg='ok'"),
+        );
+        let mut app = start(table.clone());
+        wait(&mut app, finished);
+        assert_eq!(table.urls(), [DOC, MAPPED]);
+        assert_eq!(page_text(&app).trim(), "ok");
+    }
+
+    #[test]
+    fn blocked_absent_and_late_mappings_reject_before_loading_a_single_dependency() {
+        const MAP: &str = r#"<script type=importmap>{"imports":{"pkg":"/lib.js"}}</script>"#;
+        const ENTRY: &str = "<script type=module src='/main.js'></script>";
+        for before in [
+            "",
+            "<script type=importmap>{</script>",
+            r#"<script type=importmap>{"imports":{"pkg":null}}</script>"#,
+            r#"<script type=importmap src="/map.json">{"imports":{"pkg":"/lib.js"}}</script>"#,
+            r#"<template><script type=importmap>{"imports":{"pkg":"/lib.js"}}</script></template>"#,
+        ] {
+            let html = format!("<p>loading</p>{before}{ENTRY}{MAP}");
+            let table = Arc::new(Table::default().page(DOC, "text/html", &html).page(
+                MAIN,
+                JS,
+                "import './one.js';import 'pkg'",
+            ));
+            let mut app = start(table.clone());
+            wait(&mut app, finished);
+            assert_eq!(table.urls(), [DOC, MAIN], "{before}");
+        }
+    }
+}
+
 #[test]
 fn inline_classic_imports_a_graph_after_the_first_click() {
     const FIRST: &str = "https://example.org/assets/start.js";

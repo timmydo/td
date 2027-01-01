@@ -26,6 +26,53 @@ fn enabled(table: Table) -> (App, Arc<Table>) {
     (app, table)
 }
 
+#[cfg(test)]
+mod import_map {
+    use super::*;
+    use td_primitives::sha::Sha256;
+
+    const MAP: &str = r#"{"imports":{"widget/client":"https://hop.test/v2/app.js"}}"#;
+    const ENTRY: &[u8] = b"import * as client from 'widget/client';
+        import('widget/client').then(m=>{
+           if (client === m) document.querySelector('p').textContent=m.chart;
+        })";
+
+    fn page(map: &str, hosts: &str, cors: (&str, &str)) -> Table {
+        let mut digest = [0; 44];
+        td_encoding::base64_into(&Sha256::digest(MAP.as_bytes()), &mut digest).unwrap();
+        let hash = std::str::from_utf8(&digest).unwrap();
+        let policy = format!("script-src cdn.other.test {hosts} 'sha256-{hash}'");
+        let markup = format!(
+            "<p>loading</p><script type=importmap>{map}</script>
+            <script type=module src='{SCRIPT}'></script>"
+        );
+        under(&policy, &markup)
+            .reply(SCRIPT, 200, &[JS, GRANT], ENTRY)
+            .reply(FINAL, 200, &[JS, cors], b"export const chart='ready'")
+    }
+
+    #[test]
+    fn a_hashed_map_names_a_shared_module_only_after_site_permission() {
+        let (app, table) = enabled(page(MAP, "hop.test", GRANT));
+        assert_eq!(table.urls(), [HERE, HERE, SCRIPT, FINAL]);
+        assert_eq!(page_text(&app).trim(), "ready");
+        assert_eq!(*table.origins.lock().unwrap(), [GRANT.1, GRANT.1]);
+    }
+
+    #[test]
+    fn a_map_does_not_authorize_itself_or_the_dependency() {
+        for (map, hosts, cors, fetched) in [
+            (format!(" {MAP}"), "hop.test", GRANT, 0),
+            (MAP.into(), "", GRANT, 0),
+            (MAP.into(), "hop.test", NULL, 1),
+        ] {
+            let (app, table) = enabled(page(&map, hosts, cors));
+            assert_eq!(asked_of(&table, FINAL), fetched);
+            assert_eq!(page_text(&app).trim(), "loading");
+        }
+    }
+}
+
 #[test]
 fn imports_use_the_response_base_and_cors_for_each_request() {
     let lib = "https://hop.test/v2/lib.js";

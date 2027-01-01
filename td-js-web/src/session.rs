@@ -15,6 +15,7 @@ use td_html::{
 };
 use td_js::{Begun, EngineOptions, Fault, Outcome, Termination};
 
+mod import_map;
 pub(crate) mod modules;
 use modules::Graph;
 pub use modules::ImportRequest;
@@ -856,12 +857,39 @@ impl Session {
         };
         let mut sources = BudgetVec::new(script)?;
         let mut has_external = false;
+        let mut import_map = None;
+        let mut may_map = external_modules;
         for (id, node) in dom::descendants(&doc, doc.root()) {
             dom::check(host)?;
             let Some(e) = node.element() else { continue };
+            if may_map
+                && e.namespace == Namespace::Html
+                && e.name.as_str() == "script"
+                && e.attribute("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("importmap"))
+                && e.attribute("src").is_none()
+            {
+                may_map = false;
+                if e.attribute("integrity").is_none() {
+                    if let Some(base) = origins.base.as_deref().or(origins.page.as_ref()) {
+                        import_map =
+                            import_map::ImportMap::read(script, &doc, id, base, |bytes| {
+                                let hash = InlineHash::compute(hashes, bytes, digest);
+                                policies
+                                    .iter()
+                                    .flatten()
+                                    .all(|p| p.inline(e.script_nonce(), &hash))
+                            })?;
+                    }
+                }
+                continue;
+            }
             let Some(candidate) = classify(e) else {
                 continue;
             };
+            if candidate.kind == Kind::Module {
+                may_map = false;
+            }
             if crate::script::vacant(&doc, id, &candidate) {
                 continue;
             }
@@ -984,6 +1012,7 @@ impl Session {
             }
         }
         if let Some(graph) = &mut graph {
+            graph.import_map = import_map;
             graph.script_rules = script_rules;
             graph.dependencies =
                 graph.script_rules.is_some() || policies.iter().flatten().all(|p| p.external(None));

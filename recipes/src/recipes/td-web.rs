@@ -7,7 +7,7 @@ use crate::types::Recipe;
 /// td-page, which makes, lays out and paints its pages, and
 /// td-css, td-dom, td-layout and td-svg, which it does that with;
 /// td-picture, the picture path it decodes through, and td-js-web
-/// with td-js and td-h1 for script, td-web-content for process
+/// with td-js and td-h1 for script and td-json for import maps, td-web-content for process
 /// confinement, td-primitives and
 /// td-encoding for inline source hashes), td-fido for website keys, engine for td-png's
 /// checksums, td-inflate for its decoder and DEFLATE
@@ -45,6 +45,7 @@ pub fn recipe() -> Recipe {
             "td-jpeg",
             "td-js",
             "td-js-web",
+            "td-json",
             "td-kv",
             "td-kv-format",
             "td-layout",
@@ -148,6 +149,7 @@ mod tests {
                 "td-jpeg",
                 "td-js",
                 "td-js-web",
+                "td-json",
                 "td-keyboard",
                 "td-kv",
                 "td-kv-format",

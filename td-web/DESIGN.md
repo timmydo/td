@@ -3086,13 +3086,21 @@ policy and credential mode. Imports inherit no element nonce.
 Inline modules remain distinct. `import.meta.url`
 gives the final URL of the module or, for an inline module, the
 document. It includes the query and excludes the fragment. A module
-reference naming a fragment, bare specifiers and import maps are
-unsupported. The same resolver refuses a fragment on an async
-classic URL. This includes empty fragments and both kinds of
-script-created source. A synchronous classic strips a fragment
-before fetching.
+reference naming a fragment is unsupported. The same resolver
+refuses a fragment on an async classic URL. This includes empty
+fragments and both kinds of script-created source. A synchronous
+classic strips a fragment before fetching.
 HTTP admits inline classics and self-contained non-async inline
 modules only.
+
+An admitted HTTPS page can name dependencies with an inline
+`<script type=importmap>` before its first module. The bounded
+`imports` and `scopes` subset in td-js-web/DESIGN.md applies to
+static dependencies, re-exports and dynamic imports. An unmapped
+bare name fails. Maps must pass the page's inline script policy.
+They grant no fetch permission and never rewrite a script element's
+`src`. All mapped requests still pass the site's script permission,
+CSP, redirect and response checks.
 
 An admitted HTTPS page can request more modules with `import()`.
 An inline script resolves against the original document base. An

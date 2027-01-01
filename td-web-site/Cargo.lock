@@ -151,7 +151,16 @@ dependencies = [
  "td-h1",
  "td-html",
  "td-js",
+ "td-json",
  "td-url",
+]
+
+[[package]]
+name = "td-json"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
 ]
 
 [[package]]
