@@ -528,7 +528,13 @@ of the buffer. It computes bounds afresh after any coercion.
 
 Each realm has a child budget under its site process's td-alloc root
 ("Memory"). It covers the arenas, strings, overflow vectors, tables
-and mark stack.
+and mark stack. `Engine::new` uses that budget for all storage.
+`Engine::with_compiler_budget` also accepts an enclosing budget
+for parser storage, the compiler and validator, retained source
+for function text, and shared code including constant and child
+tables. Function objects and runtime values stay on the heap.
+The collector still traces all code references and the last
+owner releases the code.
 
 ## Collection
 
@@ -1859,8 +1865,9 @@ site process a kept page loses its script state.
 The window charges the live document, binding state and resource
 queues to a 32 MiB child of the page budget inside PAGES. A laid
 snapshot belongs to the page. The JS heaps have separate limits
-in the site process. Each main realm shares 64 MiB with its module
-table, which can take up to 32 MiB. A dedicated worker has an 8 MiB
+in the site process. A page's 96 MiB limit covers compilation, shared
+code and the heap. The heap shares 64 MiB with its module table,
+which can take up to 32 MiB. A dedicated worker has an 8 MiB
 heap and a separate 32 MiB table. A 128 MiB root covers all realms,
 protocol storage and control structures. Retired heap slots still
 count. See td-web/DESIGN.md §10 for the aggregate jail terms.

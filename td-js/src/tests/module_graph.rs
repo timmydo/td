@@ -46,6 +46,52 @@ fn run(src: &[(&str, &str)], expected: &str, outcome: Outcome) {
 }
 
 #[test]
+fn compiler_and_installed_code_stay_under_the_enclosing_limit() {
+    let realm = td_alloc::Budget::new(12 << 20).unwrap();
+    let baseline = realm.used();
+    {
+        let heap = realm.child(4 << 20).unwrap();
+        let mut vm = crate::Engine::with_compiler_budget(
+            &heap,
+            &realm,
+            super::run::options(Opts::default()),
+        )
+        .unwrap();
+        let mut h = TestHost::default();
+        let before = realm.used() - heap.used();
+        let script = format!("function digit(){{{}return 42}}", ";".repeat(20000));
+        assert_eq!(
+            vm.run_script(&mut h, script.as_bytes(), 1_000_000),
+            Ok(Outcome::Normal)
+        );
+        // The large syntax tree was discarded. Source stays with the closure.
+        let retained = realm.used() - heap.used() - before;
+        assert!(
+            retained >= script.len() && retained < 256 << 10,
+            "{retained}"
+        );
+        let pressure = heap
+            .charge(heap.limit() - heap.used() - (512 << 10))
+            .unwrap();
+        let source = format!("{}print(digit())", ";".repeat(20000));
+        let graph = Graph(&[("main", &source)]);
+        assert_eq!(
+            vm.run_module(&mut h, &graph, 0, 1_000_000),
+            Ok(Outcome::Normal)
+        );
+        assert_eq!(h.out, "42\n");
+        drop(pressure);
+
+        let _full = realm.charge(realm.limit() - realm.used()).unwrap();
+        assert_eq!(
+            vm.run_script(&mut h, script.as_bytes(), 1_000_000),
+            Err(Termination::OutOfMemory)
+        );
+    }
+    assert_eq!(realm.used(), baseline);
+}
+
+#[test]
 fn pressure_from_large_script_buffers_ends_at_installation() {
     for source in [
         format!("{}function f(){{return 42}}", ";".repeat(40000)),

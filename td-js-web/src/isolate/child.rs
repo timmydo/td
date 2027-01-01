@@ -77,16 +77,18 @@ impl Host for Relay<'_> {
     }
 }
 
-fn budgets(site: &Budget, slot: u8) -> Result<(Budget, Budget)> {
+fn budgets(site: &Budget, slot: u8) -> Result<(Budget, Budget, Budget)> {
     const TABLE: usize = 32 << 20;
     if slot == 0 {
-        // Compilation and the retained module sources share the page's
-        // allowance. A large table must still leave room for execution.
-        let page = site.child(64 << 20)?;
+        // Compiler storage and shared code can use the space left by
+        // runtime data and source, all within the page's ceiling.
+        let compiler = site.child(96 << 20)?;
+        let page = compiler.child(64 << 20)?;
         let table = page.child(TABLE)?;
-        Ok((page, table))
+        Ok((page, table, compiler))
     } else {
-        Ok((site.child(8 << 20)?, site.child(TABLE)?))
+        let worker = site.child(8 << 20)?;
+        Ok((worker.try_clone()?, site.child(TABLE)?, worker))
     }
 }
 
@@ -174,8 +176,8 @@ impl Child {
                 verify: false,
                 print: false,
             };
-            let (budget, modules) = budgets(&b, slot)?;
-            let engine = td_js::Engine::new(&budget, options)?;
+            let (budget, modules, compiler) = budgets(&b, slot)?;
+            let engine = td_js::Engine::with_compiler_budget(&budget, &compiler, options)?;
             self.realms.try_push(Realm {
                 document,
                 slot,
@@ -373,23 +375,47 @@ mod tests {
     }
 
     #[test]
+    fn page_compilation_can_run_with_a_nearly_full_heap() {
+        let site = Budget::new(128 << 20).unwrap();
+        let mut child = Child::new(&site).unwrap();
+        let mut host = crate::tests::Clock::default();
+        let mut reply = Bytes::new(&site).unwrap();
+        child.handle(1, &[0; 12], &mut host, &mut reply).unwrap();
+        assert_eq!(reply.as_slice(), &[0; 4]);
+        let engine = &mut child.realms.first_mut().unwrap().engine;
+        let heap = engine.heap().budget();
+        let _pressure = heap
+            .charge(heap.limit() - heap.used() - (512 << 10))
+            .unwrap();
+        let source = ";".repeat(20_000);
+        let result = engine.run_script(&mut host, source.as_bytes(), 1_000_000);
+        assert_eq!(result, Ok(Outcome::Normal));
+    }
+
+    #[test]
     fn source_and_execution_charges_obey_both_limits() {
         let site = Budget::new(128 << 20).unwrap();
         let initial = site.used();
         {
-            let (page, table) = budgets(&site, 0).unwrap();
+            let (page, table, compiler) = budgets(&site, 0).unwrap();
+            assert_eq!(compiler.limit(), 96 << 20);
             assert_eq!(page.limit(), 64 << 20);
             assert_eq!(table.limit(), 32 << 20);
             let source = table.charge(table.limit() - table.used()).unwrap();
             assert!(table.charge(1).is_err());
             let runtime = page.charge(page.limit() - page.used()).unwrap();
             assert!(page.charge(1).is_err());
+            let code = compiler.charge(compiler.limit() - compiler.used()).unwrap();
+            assert!(compiler.charge(1).is_err());
+            assert!(site.charge(32 << 20).is_err());
+            drop(code);
             drop(source);
             let borrowed = page.charge(24 << 20).unwrap();
             assert!(table.charge(9 << 20).is_err());
             drop(borrowed);
             drop(runtime);
-            let (worker, modules) = budgets(&site, 1).unwrap();
+            let (worker, modules, worker_code) = budgets(&site, 1).unwrap();
+            assert!(worker.ptr_eq(&worker_code));
             assert_eq!(worker.limit(), 8 << 20);
             let held = modules.charge(16 << 20).unwrap();
             assert!(worker.charge(8 << 20).is_err());

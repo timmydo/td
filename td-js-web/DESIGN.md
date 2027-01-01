@@ -26,8 +26,11 @@ ends service even when the child reports success. Overlong import
 specifiers travel as empty strings, which the loader also rejects.
 
 One site child holds at most 160 realms with an aggregate caller budget.
-A document has one 64 MiB page realm including its module table
-and up to four 8 MiB worker heaps numbered in creation order. The child discards its realms
+Each page realm has a 96 MiB ceiling for execution, parsing,
+compilation and shared code. Its runtime heap including the
+module table is limited to 64 MiB within that ceiling. A document
+also has up to four 8 MiB worker heaps numbered in creation order.
+A worker's compilation and code charge its heap. The child discards its realms
 together on document release. Workers cannot inherit the page binding.
 The caller supplies clocks and engine random words inside the child.
 Web Crypto draws use a separate host binding (Navigator and randomness).
@@ -44,7 +47,7 @@ worker slots and absent a host.
 
 The parent supplies admitted module graphs with
 their resolved edges. Each module table has a 32 MiB limit. The page
-table is a child of the page realm budget so that execution can use
+table is a child of the runtime heap budget so that execution can use
 its spare capacity. Worker tables charge the site budget directly.
 Before execution the parent sends only new
 identities, in order, each with its resolved edges and the length of

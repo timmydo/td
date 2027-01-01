@@ -489,6 +489,16 @@ fn oom<E>(_: E) -> Termination {
 impl Engine {
     /// An engine whose heap is held to `budget`, the page's script child.
     pub fn new(budget: &Budget, options: EngineOptions) -> Result<Engine, Termination> {
+        Self::with_compiler_budget(budget, budget, options)
+    }
+
+    /// Charge parsing, compilation and shared code to `compiler`. Supply
+    /// the parent of `budget` to cap runtime data within that total.
+    pub fn with_compiler_budget(
+        budget: &Budget,
+        compiler: &Budget,
+        options: EngineOptions,
+    ) -> Result<Engine, Termination> {
         let mut heap = Heap::new(
             budget,
             HeapOptions {
@@ -509,8 +519,8 @@ impl Engine {
         )?;
         let intrinsics = heap.root(table.into())?;
         let result = heap.root(Value::UNDEFINED)?;
-        let ast = Ast::new(budget).map_err(oom)?;
-        let scratch = Scratch::new(budget).map_err(oom)?;
+        let ast = Ast::new(compiler).map_err(oom)?;
+        let scratch = Scratch::new(compiler).map_err(oom)?;
         let mut engine = Engine {
             heap,
             intrinsics,
@@ -712,7 +722,7 @@ impl Engine {
             };
             anonymous = Some(name);
         }
-        let budget = self.heap.budget.try_clone().map_err(oom)?;
+        let budget = self.ast.nodes.budget().try_clone().map_err(oom)?;
         let mut program = match compile(&self.ast, root, &budget) {
             Ok(p) => p,
             Err(CompileError::OutOfMemory) => return Err(Termination::OutOfMemory),
@@ -991,7 +1001,7 @@ impl Engine {
         referrer: Option<usize>,
     ) -> X<BudgetShared<Code>> {
         let unit = program.units.get(i).ok_or_else(fault)?;
-        let budget = &self.heap.budget;
+        let budget = program.units.budget();
         let mut consts = BudgetVec::with_capacity(budget, values.len()).map_err(oom)?;
         consts.try_extend_from_slice(values).map_err(oom)?;
         let mut children = BudgetVec::with_capacity(budget, unit.children.len()).map_err(oom)?;
