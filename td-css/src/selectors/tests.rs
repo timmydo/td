@@ -2,6 +2,60 @@
 use super::*;
 use crate::test_tree::{tree, Handle, Node};
 
+#[test]
+fn a_cascade_checks_filter_hits_and_refreshes_evicted_keys() {
+    let mut nodes = tree();
+    let memory = crate::memory().unwrap();
+    for (i, node) in nodes.iter_mut().enumerate() {
+        node.key = Some(i * CLASS_BUCKETS);
+    }
+    nodes[3].attrs[0].1 = td_alloc::string_in(&memory, " hot  first\t").unwrap();
+    let element = |index| Handle {
+        nodes: &nodes,
+        index,
+    };
+    let mut budget = MatchBudget::for_cascade();
+    assert!(matches_class(&element(3), "hot", &mut budget).unwrap());
+    let charged = budget.bytes();
+    assert_eq!(class_bit("ae"), class_bit(""));
+    assert!(!matches_class(&element(3), "ae", &mut budget).unwrap());
+    assert_eq!(budget.bytes(), charged);
+    assert_eq!(class_bit("en"), class_bit("hot"));
+    assert!(!matches_class(&element(3), "en", &mut budget).unwrap());
+    assert_eq!(budget.bytes(), 2 * charged);
+    for i in 1..=4 {
+        let _ = matches_class(&element(3 + i), "absent", &mut budget).unwrap();
+    }
+    let before = budget.bytes();
+    assert!(matches_class(&element(3), "first", &mut budget).unwrap());
+    assert_eq!(budget.bytes(), before + charged);
+
+    let mut other = tree();
+    other[3].key = Some(3 * CLASS_BUCKETS);
+    other[3].attrs[0].1 = td_alloc::string_in(&memory, "ae").unwrap();
+    let mut next = MatchBudget::for_cascade();
+    assert!(matches_class(
+        &Handle {
+            nodes: &other,
+            index: 3
+        },
+        "ae",
+        &mut next
+    )
+    .unwrap());
+    let mut public = MatchBudget::new();
+    assert!(!matches_class(&element(3), "ae", &mut public).unwrap());
+    assert!(matches_class(
+        &Handle {
+            nodes: &other,
+            index: 3
+        },
+        "ae",
+        &mut public
+    )
+    .unwrap());
+}
+
 fn matching(input: &str) -> Vec<usize> {
     matching_in(&tree(), input)
 }
@@ -206,6 +260,26 @@ mod relational {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_missing_ancestor_skips_a_large_relative_search() {
+        let subject = Line {
+            index: 1,
+            last: 10_000,
+            deep: true,
+        };
+        let absent = SelectorList::parse(".missing :has(.absent)").unwrap();
+        let mut work = MatchBudget::default();
+        assert_eq!(absent.test(&subject, &mut work), Ok(false));
+        assert!(work.used() < 10);
+        let present = SelectorList::parse("p :has(.container)").unwrap();
+        assert_eq!(present.test(&subject, &mut work), Ok(true));
+        let expensive = SelectorList::parse("p :has(.absent)").unwrap();
+        assert_eq!(
+            expensive.test(&subject, &mut work),
+            Err(Error::Limit("MAX_MATCH_STEPS"))
+        );
     }
 
     #[test]

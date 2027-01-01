@@ -11,6 +11,7 @@ pub(crate) struct Node {
     pub text: bool,
     pub states: Vec<crate::selectors::State>,
     pub html: bool,
+    pub key: Option<usize>,
 }
 
 impl Node {
@@ -30,6 +31,7 @@ impl Node {
             text,
             states: Vec::new(),
             html: true,
+            key: None,
         }
     }
 }
@@ -84,6 +86,9 @@ pub(crate) struct Handle<'a> {
 }
 
 impl Element for Handle<'_> {
+    fn class_key(&self) -> Option<usize> {
+        self.nodes[self.index].key
+    }
     fn state(&self, state: crate::selectors::State) -> bool {
         self.nodes[self.index].states.contains(&state)
     }

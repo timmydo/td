@@ -81,7 +81,10 @@ empty in that model. This is an explicit limitation until the styling
 boundary can address foreign namespaces. It does not remove those nodes
 from the document API.
 
-`ElementRef` implements `td_css::selectors::Element`. Parent, previous/next
+`ElementRef` implements `td_css::selectors::Element`. Its `class_key` is
+the node's arena index, unique in the one document a cascade observes.
+The class attribute stays stable for that computation, including in a
+borrow of a live tree. Parent, previous/next
 sibling and first-child queries are element-only, excluding text and
 comments. `place` answers an element's place among its siblings from
 either end, and among those of its type where its parent's children are

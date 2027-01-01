@@ -1482,20 +1482,25 @@ pub(crate) mod tests {
         assert!(laid.styled().own);
     }
 
+    fn past_compiled_rules(prefix: &str) -> String {
+        // Each list must be valid on its own to exercise set-wide refusal.
+        let mut page = String::from(prefix);
+        let total = td_css::cascade::MAX_COMPILED_RULES + 1;
+        for start in (0..total).step_by(td_css::MAX_RULES) {
+            page.push_str("<style>");
+            for _ in 0..(total - start).min(td_css::MAX_RULES) {
+                page.push_str(".unused{color:red}");
+            }
+            page.push_str("</style>");
+        }
+        page.push_str("<p>text");
+        page
+    }
+
     #[test]
     fn a_refused_cascade_steps_down_to_the_user_agent_sheets() {
         let page = Budget::new(256 << 20).unwrap();
-        // td-css refuses a set past its compiled rules; the page's
-        // selectors are its.
-        let mut sheet = String::new();
-        for group in 0..3 {
-            sheet.push_str("<style>");
-            for n in 0..7000 {
-                sheet.push_str(&format!(".c{group}x{n}{{color:red}}"));
-            }
-            sheet.push_str("</style>");
-        }
-        sheet.push_str("<p>text");
+        let sheet = past_compiled_rules("");
         let made = made(&sheet, WANT, &page).unwrap();
         assert_eq!(made.rung, Rung::UserAgent, "{:?}", made.notes);
         assert!(made.notes.styles.is_some());
@@ -1561,15 +1566,7 @@ pub(crate) mod tests {
         assert_eq!(own.rung, Rung::Own);
         assert!(own.sheets.is_some());
         // A set td-css refuses: rung 2, its sheets let go.
-        let mut heavy = String::from(link);
-        for group in 0..3 {
-            heavy.push_str("<style>");
-            for n in 0..7000 {
-                heavy.push_str(&format!(".c{group}x{n}{{color:red}}"));
-            }
-            heavy.push_str("</style>");
-        }
-        heavy.push_str("<p>text");
+        let heavy = past_compiled_rules(link);
         let made = with_sheets(&heavy, &page).unwrap();
         assert_eq!(made.rung, Rung::UserAgent);
         assert!(made.sheets.is_none());

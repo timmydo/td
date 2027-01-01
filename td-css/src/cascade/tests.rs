@@ -1131,23 +1131,38 @@ fn aggregate_admission_limits_and_context_are_enforced() {
         Err(Error::Limit("MAX_STYLE_BYTES"))
     ));
     let many_rules = "p{}".repeat(crate::MAX_RULES);
-    let mut rule_sheets = vec![(Origin::Author, many_rules.as_str()); 2];
+    let mut rule_sheets = vec![(Origin::Author, many_rules.as_str()); 3];
     assert!(StyleSet::new(&rule_sheets).is_ok());
     rule_sheets.push((Origin::Author, "p{}"));
     assert!(matches!(
         StyleSet::new(&rule_sheets),
         Err(Error::Limit("MAX_COMPILED_RULES"))
     ));
-    let many_declarations = format!("p{{{}}}", "margin:0;".repeat(MAX_DECLARATIONS / 4));
+    let many_declarations = format!("p{{{}}}", "margin:0;".repeat(MAX_COMPILED_DECLARATIONS / 4));
     assert!(StyleSet::new(&[(Origin::Author, &many_declarations)]).is_ok());
     assert!(matches!(
         StyleSet::new(&[
             (Origin::Author, &many_declarations),
             (Origin::Author, "p{color:red}")
         ]),
-        Err(Error::Limit("MAX_DECLARATIONS"))
+        Err(Error::Limit("MAX_COMPILED_DECLARATIONS"))
     ));
     let nodes = tree();
+    let element = Handle {
+        nodes: &nodes,
+        index: 3,
+    };
+    let set = StyleSet::new(&[]).unwrap();
+    let mut inline = td_alloc::BudgetString::new(&crate::memory().unwrap()).unwrap();
+    for _ in 0..MAX_DECLARATIONS / 4 {
+        inline.try_push_str("margin:0;").unwrap();
+    }
+    assert!(set.compute(&element, None, 16.0, &inline).is_ok());
+    inline.try_push_str("--extra:1").unwrap();
+    assert_eq!(
+        set.compute(&element, None, 16.0, &inline),
+        Err(Error::Limit("MAX_DECLARATIONS"))
+    );
     for bad in [f64::NAN, f64::INFINITY, -1.0, MAX_ABSOLUTE_VALUE + 1.0] {
         assert_eq!(
             StyleSet::new(&[]).unwrap().compute(
@@ -1615,19 +1630,12 @@ fn candidate_collection_and_diagnostics_are_bounded() {
     );
     let universal = ":not(.missing)".repeat(200) + "{color:red}";
     let set = StyleSet::new(&vec![(Origin::Author, universal.as_str()); 64]).unwrap();
-    let normal = tree();
-    assert_eq!(
-        set.compute(
-            &Handle {
-                nodes: &normal,
-                index: 3
-            },
-            None,
-            16.0,
-            ""
-        ),
-        Err(Error::Limit("MAX_MATCH_STEPS"))
-    );
+    let mut normal = tree();
+    let compute =
+        |nodes: &[crate::test_tree::Node]| set.compute(&Handle { nodes, index: 3 }, None, 16.0, "");
+    assert_eq!(compute(&normal), Err(Error::Limit("MAX_MATCH_STEPS")));
+    normal[3].key = Some(3);
+    assert_eq!(compute(&normal).unwrap().get(Property::Color), Some(&red()));
 }
 
 #[test]

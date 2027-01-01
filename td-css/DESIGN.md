@@ -137,6 +137,12 @@ logical arguments, inspected bytes and other matching work. A refusal
 propagates even inside negation. The additional counter is local to
 the relative search.
 
+For a bare `:has()` with just one type, id or class to its left across
+a child or descendant combinator, the matcher tests that ancestor
+condition first. No subtree search is needed if it fails. A successful
+ancestor test leaves the relative search anchored at the subject and
+spending the same match budget.
+
 ### Nesting
 
 Each member of a nested selector list may refer to the parent rule
@@ -215,6 +221,17 @@ Callbacks must return promptly; td-css cannot bound time spent inside a
 caller callback beyond what `attribute_count` and `link_attribute_count`
 report. Traversal is budgeted even if a faulty tree cycles.
 
+A caller may give a constant-time `class_key`. Equal keys must denote
+equal class attributes within one computation, including for ancestors,
+siblings and descendants. With no key, the default, each class test
+reads the attribute. With a key, a cascade remembers a 64-bit filter of
+the class words for up to 64 elements. The first test charges and reads
+the whole attribute. Later tests for that key can reject an absent word
+in one step by its length and end bytes. A possible match still reads
+and charges the attribute and compares words exactly. Each of 16 buckets
+holds the last four keys inserted there. Filters live only in the computation,
+never across calls or in a caller's reusable `MatchBudget`.
+
 ### Pseudo-elements
 
 A complex selector may end in `::before` or `::after`, or their CSS 2.2
@@ -277,8 +294,10 @@ with any universal branch is wholly universal. An empty forgiving list
 contributes no key because it cannot match. Keys only select candidates:
 the complete selector list still determines matching and specificity.
 Candidate rule numbers are deduplicated and visited in original order.
-Index construction appends shared key/rule pairs, then sorts each key class
-once. Binary lookup finds its contiguous matching range. Construction is
+Selector lists, their members' compound lists and each compound's
+simple selectors start with room for one entry. This keeps spare
+capacity small across thousands of one-class rules. Index construction
+appends shared key/rule pairs, then sorts each key class once. Binary lookup finds its contiguous matching range. Construction is
 O(entries log entries), without quadratic sorted-map insertion.
 Each target has buckets of its own: an element's, its `::before`'s and
 its `::after`'s, each keyed by the members selecting that target alone,
@@ -1315,7 +1334,7 @@ longer path refused as MAX_INPUT_BYTES even for anonymous layers.
 
 The Err is a set-wide refusal: MAX_SHEETS and MAX_STYLE_BYTES, checked
 before any sheet is parsed; the totals MAX_GROUP_RULES,
-MAX_COMPILED_RULES, MAX_DECLARATIONS per set and MAX_INDEX_ENTRIES, when
+MAX_COMPILED_RULES, MAX_COMPILED_DECLARATIONS and MAX_INDEX_ENTRIES, when
 a sheet that meets no bound alone overfills them; an invalid
 environment; and the memory budget, the compile ceiling every sheet
 spends. A sheet that alone exceeds a total is a set-wide refusal all the
@@ -1327,15 +1346,14 @@ sheets past their own MAX_INPUT_BYTES are left out of MAX_STYLE_BYTES,
 such a set reports MAX_INPUT_BYTES where it once reported
 MAX_STYLE_BYTES.
 
-A shorthand counts toward MAX_DECLARATIONS as the longhands it sets:
-`background` as seven, its colour, its images and the five layer
-longhands ("Computed property set"), each set whatever the declaration
-gives, as a `background` resets an earlier layer longhand. A list of
-`background` declarations alone therefore holds 4,681 of them. The
-twenty sheets GitHub's repository page applied, captured 2026-12-09,
-expand to 31,047 declarations, 1,237 of them layer longhands, 94.7% of
-the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
-43 of them layer longhands.
+Each parsed list counts declarations as written. Compiling active rules
+across sheets and computing inline style both count a shorthand as the
+longhands it sets. Each `background` sets seven, its colour, images and
+five layer longhands ("Computed property set"), even where it only
+resets an earlier layer longhand. A set therefore holds 9,362 such
+declarations alone and a single inline style 4,681. Custom properties
+also count, one each. The independent per-list and inline bounds still
+apply to a page with room left in its set.
 
 | Constant | Limit and accounting |
 |---|---|
@@ -1344,7 +1362,7 @@ the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
 | MAX_TOKENS | 131,072 emitted tokens per input, whitespace included |
 | MAX_NESTING | 32 function/block levels, also on skipped syntax |
 | MAX_RULES | 8,192 rules per syntax rule list or children per style block |
-| MAX_COMPILED_RULES | 16,384 active compiled rules per style set |
+| MAX_COMPILED_RULES | 24,576 active compiled rules per style set |
 | MAX_GROUP_RULES | 32,768 visited rules across top-level, nested style and media/supports/layer lists per style set, inactive lists included |
 | MAX_GROUP_DEPTH | 16 levels of child styles and media/supports/layer groups |
 | MAX_CONDITION_PARTS | 2,048 component values, whitespace and nested contents included, per condition prelude or public query |
@@ -1354,7 +1372,8 @@ the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
 | MAX_SIZES_BYTES | 4 KiB per `sizes` attribute given to `source_size` |
 | MAX_SIZES_ENTRIES | 64 comma-separated entries per `sizes` attribute |
 | MAX_MEDIA_BYTES | 4 KiB per media attribute given to `media_matches_with_budget` |
-| MAX_DECLARATIONS | 32,768 declarations per list, expanded declarations per style set, and expanded inline declarations per compute call; `background` expands to seven (above) |
+| MAX_DECLARATIONS | 32,768 declarations per list and expanded inline declarations per compute call |
+| MAX_COMPILED_DECLARATIONS | 98,304 expanded declarations across active rules per style set |
 | MAX_SELECTORS | 256 selector-list members, including nested lists |
 | MAX_SELECTOR_PARTS | 1,024 simple selectors and combinators per parsed list |
 | MAX_SELECTOR_DEPTH | 8 levels of logical functions and parent references combined |
@@ -1710,14 +1729,39 @@ change because unrelated work is removed and candidate gathering is
 charged. The 5,000-rule fixture succeeds with zero candidates while its
 unindexed reference still exhausts the budget.
 
+### Multi-sheet application pages
+
+A td-web replay of logged-out GitHub captures from 2027-01-01 at
+1440×1000, with scripts from other sites off, includes the user-agent
+sheets and both the first cascade and the window-sized one. The counts
+are the largest compiled sets and the most match steps observed for
+one element over the two passes.
+
+| Page | Sheets | Active rules | Expanded declarations | Most steps |
+|---|---:|---:|---:|---:|
+| timmydo/td Contributors | 23 | 15,956 | 53,149 | 62,060 |
+| timmydo/td | 24 | 16,579 | 55,820 | 97,251 |
+| timmydo/td issues | 29 | 18,043 | 63,446 | 61,237 |
+| rust-lang/rust | 24 | 16,579 | 55,820 | 65,210 |
+
+The independent active rule and declaration totals admit these sets
+within td-web's 40 MiB sheets term. A separate compile fixture fits
+24,576 simple class rules expanding a margin apiece to 98,304
+longhands in 40 MiB. More complex rules may exhaust memory first.
+The largest match on Contributors
+without the class filter and the ancestor check took 209,895 steps
+with the per-call ceiling lifted for measurement. The same captures
+with eight four-entry buckets in place of sixteen reached 138,464
+steps on rust-lang/rust. All four fit the ordinary 150,000-step
+ceiling with sixteen buckets.
+
 ### Conditional workload
 
-The same corpus also runs with desktop screen (1280×720, 1 dppx, light),
+The eight original captures also run with desktop screen (1280×720, 1 dppx, light),
 mobile screen (375×812, 2 dppx, dark), and print (800×1100, 3 dppx, light),
 all without reduced motion. Every sheet set and every element completes.
-GitHub's desktop set needs 8,259 compiled rules, exceeding the former
-8,192 aggregate cap; MAX_COMPILED_RULES is therefore 16,384 while the
-per-list syntax bound remains 8,192. False groups still contribute to
+GitHub's desktop set needs 8,259 compiled rules across lists, above
+the per-list syntax bound of 8,192. False groups still contribute to
 the independent visited-rule and nesting bounds. Matching stays at
 150,000 steps; the largest measured call is 107,059.
 

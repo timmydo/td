@@ -580,6 +580,9 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
             .find(|a| a.namespace == AttributeNamespace::None && a.name.eq_ignore_ascii_case(name))
             .map(|a| a.value.as_str())
     }
+    fn class_key(&self) -> Option<usize> {
+        Some(self.id.index())
+    }
     #[inline]
     fn attribute_count(&self) -> usize {
         self.element.attributes.len()

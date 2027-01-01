@@ -423,17 +423,15 @@ mod cases {
         assert!(!s.same(&size("background-size: auto 1px")));
     }
 
-    /// `background` counts its seven longhands toward MAX_DECLARATIONS,
-    /// so a set holds 4,681 of them and refuses one more, whole.
+    /// All seven longhands spend the style set's declaration budget.
     #[test]
     fn the_shorthand_counts_seven_declarations() {
-        let most = crate::MAX_DECLARATIONS / 7;
-        assert_eq!(most, 4681);
+        let most = crate::cascade::MAX_COMPILED_DECLARATIONS / 7;
         let sheet = |n: usize| format!("a {{ {} }}", "background: red;".repeat(n));
         assert!(StyleSet::new(&[(Origin::Author, &sheet(most))]).is_ok());
         assert!(matches!(
             StyleSet::new(&[(Origin::Author, &sheet(most + 1))]),
-            Err(crate::Error::Limit("MAX_DECLARATIONS"))
+            Err(crate::Error::Limit("MAX_COMPILED_DECLARATIONS"))
         ));
     }
 }

@@ -26,6 +26,63 @@ fn query<'q>(
         .map(|(tree, _)| tree)
 }
 #[test]
+fn many_icon_rules_test_the_same_ancestor_classes() {
+    let memory = Budget::new(128 * 1024).unwrap();
+    let mut css = td_alloc::BudgetString::new(&memory).unwrap();
+    for _ in 0..1500 {
+        css.try_push_str(".unrelated .icon { color: red }").unwrap();
+    }
+    css.try_push_str(".here .icon { color: blue } .hide .icon { color: red }")
+        .unwrap();
+    let sheet = StyleSet::new(&[(Origin::Author, &css)]).unwrap();
+    for (classes, red) in [("here", 0), ("hide", 255)] {
+        let mut html = td_alloc::BudgetString::copy(&memory, "<div class='").unwrap();
+        for _ in 0..12 {
+            html.try_push_str("long-class ").unwrap();
+        }
+        html.try_push_str(classes).unwrap();
+        html.try_push_str("'><svg id=s class=icon></svg></div>")
+            .unwrap();
+        let doc = td_html::document::parse(&html).unwrap();
+        let tree = HtmlTree::new(&doc).unwrap();
+        let mut stats = td_css::ComputeStats::default();
+        let icon = sheet
+            .compute_with_stats(&subject(&tree, "s"), None, 16., "", &mut stats)
+            .unwrap();
+        assert_eq!(icon.color().red, red);
+        assert_eq!(icon.color().blue, 255 - red);
+        assert!(stats.match_steps < td_css::selectors::MAX_MATCH_STEPS / 2);
+    }
+}
+
+#[test]
+fn class_filters_do_not_survive_a_change_of_element_or_tree() {
+    let css =
+        ".absent .leaf { color: green } .outer .leaf { color: blue } .other .leaf { color: red }";
+    let sheet = StyleSet::new(&[(Origin::Author, css)]).unwrap();
+    let memory = Budget::new(16 << 10).unwrap();
+    for (class, expected) in [("outer", (0, 255)), ("other", (255, 0))] {
+        let mut html = td_alloc::BudgetString::copy(&memory, "<div class=").unwrap();
+        html.try_push_str(class).unwrap();
+        html.try_push_str(">").unwrap();
+        // More ancestors than the filter holds. The last class test
+        // must still compare words even when their filter bits agree.
+        for _ in 0..80 {
+            html.try_push_str("<div class=deep>").unwrap();
+        }
+        html.try_push_str("<span id=end class=leaf></span>")
+            .unwrap();
+        let doc = td_html::document::parse(&html).unwrap();
+        let tree = HtmlTree::new(&doc).unwrap();
+        let color = sheet
+            .compute(&subject(&tree, "end"), None, 16., "")
+            .unwrap()
+            .color();
+        assert_eq!((color.red, color.blue), expected);
+    }
+}
+
+#[test]
 fn relational_rules_cannot_read_private_defaults_from_the_render_tree() {
     let doc = td_html::document::parse(
         "<form id=f><input id=p type=PASSWORD value=secret>

@@ -35,6 +35,11 @@ pub trait Element: Copy {
     /// element's matched ASCII case-insensitively, another's exactly
     /// (Selectors 4 §6.1, HTML "Case-sensitivity of selectors").
     fn attribute(&self, name: &str) -> Option<&str>;
+    /// Equal keys must have the same class attribute throughout one
+    /// style computation. None skips the class filter.
+    fn class_key(&self) -> Option<usize> {
+        None
+    }
     /// How many attributes one `attribute` lookup may compare; every lookup
     /// is charged for them, a step per `ATTRIBUTES_PER_STEP`.
     fn attribute_count(&self) -> usize {
@@ -280,10 +285,14 @@ pub(crate) const ATTRIBUTES_PER_STEP: usize = 4;
 /// the byte charge every inspected string takes.
 pub(crate) const FOLDED_SEARCH_BYTES_PER_STEP: usize = 4;
 
+const CLASS_BUCKETS: usize = 16;
+type ClassFilters = [[Option<(usize, u64)>; 4]; CLASS_BUCKETS];
+
 /// One element's match limit.
 pub struct MatchBudget {
     remaining: usize,
     bytes: usize,
+    classes: Option<ClassFilters>,
 }
 
 impl Default for MatchBudget {
@@ -297,6 +306,15 @@ impl MatchBudget {
         Self {
             remaining: MAX_MATCH_STEPS,
             bytes: 0,
+            classes: None,
+        }
+    }
+
+    // Only a single cascade is guaranteed to stay within one tree.
+    pub(crate) fn for_cascade() -> Self {
+        Self {
+            classes: Some([[None; 4]; CLASS_BUCKETS]),
+            ..Self::new()
         }
     }
 
@@ -561,7 +579,8 @@ fn parse_list(
     if forgiving && !any_value(values) {
         return Err(Error::InvalidSelector);
     }
-    let mut selectors = BudgetVec::new(&budget.memory)?;
+    // Most lists hold one member of one compound with one simple.
+    let mut selectors = td_alloc::BudgetVec::with_capacity(&budget.memory, 1)?;
     for member in values.split(|v| v.delim(',')) {
         budget.member()?;
         match parse_complex(syntax::trim(member), depth, budget) {
@@ -629,7 +648,7 @@ fn parse_complex(
     budget: &mut CompileBudget,
 ) -> Result<Option<Complex>, Error> {
     let mut cursor = Cursor::new(values);
-    let mut parts = BudgetVec::new(&budget.memory)?;
+    let mut parts = td_alloc::BudgetVec::with_capacity(&budget.memory, 1)?;
     let mut specificity = Specificity::default();
     let mut relation = if budget.relative_depth == Some(depth) {
         budget.part()?;
@@ -642,7 +661,7 @@ fn parse_complex(
         if parts.len() == MAX_COMPOUNDS {
             return Err(Error::Limit("MAX_COMPOUNDS"));
         }
-        let mut simples = BudgetVec::new(&budget.memory)?;
+        let mut simples = td_alloc::BudgetVec::with_capacity(&budget.memory, 1)?;
         let leading = depth == 0
             && parts.is_empty()
             && budget.parent.is_some()
@@ -761,7 +780,7 @@ fn parse_complex(
                     budget.part()?;
                     let parent = budget.parent.as_ref().ok_or(Error::InvalidContext)?;
                     specificity = specificity.add(parent.specificity);
-                    let mut simples = BudgetVec::new(&budget.memory)?;
+                    let mut simples = td_alloc::BudgetVec::with_capacity(&budget.memory, 1)?;
                     simples.try_push(parent.reference()?)?;
                     let first = parts.first_mut().ok_or(Error::InvalidContext)?;
                     first.relation = Some(Combinator::Descendant);
@@ -1133,6 +1152,59 @@ pub(crate) fn attribute<'a, E: Element>(
         .transpose()
 }
 
+// A constant-time negative test. A set bit still needs the exact test.
+fn class_bit(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let first = usize::from(bytes.first().copied().unwrap_or_default());
+    let last = usize::from(bytes.last().copied().unwrap_or_default());
+    1 << ((name.len() ^ (first * 7) ^ last) & 63)
+}
+
+fn matches_class<E: Element>(
+    element: &E,
+    name: &str,
+    budget: &mut MatchBudget,
+) -> Result<bool, Error> {
+    let key = budget.classes.as_ref().and_then(|_| element.class_key());
+    if let Some(key) = key {
+        let slot = key % CLASS_BUCKETS;
+        let saved = budget
+            .classes
+            .as_ref()
+            .and_then(|filters| filters.get(slot))
+            .and_then(|bucket| bucket.iter().flatten().find(|(old, _)| *old == key));
+        if let Some((_, mask)) = saved {
+            if mask & class_bit(name) == 0 {
+                return Ok(false);
+            }
+        } else {
+            let mut found = false;
+            let mut mask = 0;
+            if let Some(classes) = attribute(element, "class", budget)? {
+                for word in classes.split(html_space).filter(|word| !word.is_empty()) {
+                    mask |= class_bit(word);
+                    found |= word == name;
+                }
+            }
+            if let Some(bucket) = budget
+                .classes
+                .as_mut()
+                .and_then(|filters| filters.get_mut(slot))
+            {
+                bucket.rotate_right(1);
+                if let Some(entry) = bucket.first_mut() {
+                    *entry = Some((key, mask));
+                }
+            }
+            return Ok(found);
+        }
+    }
+    Ok(
+        attribute(element, "class", budget)?
+            .is_some_and(|s| s.split(html_space).any(|c| c == name)),
+    )
+}
+
 pub(crate) fn html_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
 }
@@ -1307,12 +1379,37 @@ fn matches_complex<E: Element>(
     let Some((part, previous)) = parts.split_last() else {
         return Ok(false);
     };
-    if !matches_compound(part, element, budget)? {
-        return Ok(false);
-    }
     let Some(relation) = part.relation else {
-        return Ok(true);
+        return matches_compound(part, element, budget);
     };
+    // For a selector like .panel :has(.active), check the simple
+    // ancestor before searching a possibly large subtree.
+    if let (
+        [Simple::Logical {
+            kind: Logical::Has, ..
+        }],
+        [ancestor],
+        Combinator::Descendant | Combinator::Child,
+    ) = (part.simples.as_slice(), previous, relation)
+    {
+        if matches!(
+            ancestor.simples.as_slice(),
+            [Simple::Class(_) | Simple::Id(_) | Simple::Type(_)]
+        ) {
+            return Ok(matches_previous(previous, relation, element, budget)?
+                && matches_compound(part, element, budget)?);
+        }
+    }
+    Ok(matches_compound(part, element, budget)?
+        && matches_previous(previous, relation, element, budget)?)
+}
+
+fn matches_previous<E: Element>(
+    previous: &[Part],
+    relation: Combinator,
+    element: &E,
+    budget: &mut MatchBudget,
+) -> Result<bool, Error> {
     let mut current = *element;
     loop {
         budget.step()?;
@@ -1469,8 +1566,7 @@ fn matches_simple<E: Element>(
         Simple::Parent(parent) => parent.list.test(element, budget)?,
         Simple::Type(name) => checked(element.tag_name(), budget)?.eq_ignore_ascii_case(name),
         Simple::Id(name) => attribute(element, "id", budget)? == Some(name.as_str()),
-        Simple::Class(name) => attribute(element, "class", budget)?
-            .is_some_and(|s| s.split(html_space).any(|c| c == name.as_str())),
+        Simple::Class(name) => matches_class(element, name, budget)?,
         Simple::Attribute(test) => {
             // Filter before lookup. Even a length charge can reveal a private default.
             if test.name.eq_ignore_ascii_case("value")

@@ -15,7 +15,8 @@ mod layers;
 pub use index::MAX_INDEX_ENTRIES;
 pub use layers::{valid_layer_name, ImportScope};
 
-pub const MAX_COMPILED_RULES: usize = 16_384;
+pub const MAX_COMPILED_RULES: usize = 24_576;
+pub const MAX_COMPILED_DECLARATIONS: usize = MAX_COMPILED_RULES * 4;
 pub const MAX_GROUP_DEPTH: usize = 16;
 pub const MAX_GROUP_RULES: usize = 32_768;
 
@@ -217,7 +218,7 @@ struct Work {
 impl Work {
     fn new(memory: &Budget) -> Result<Self, Error> {
         Ok(Self {
-            budget: MatchBudget::new(),
+            budget: MatchBudget::for_cascade(),
             substitution: variables::Budget::new(memory)?,
             stats: ComputeStats::default(),
             #[cfg(test)]
@@ -1139,16 +1140,16 @@ impl<'a> Compiler<'a> {
         let mut custom = BudgetVec::new(&memory)?;
         for declaration in input {
             if let Some(value) = variables::parse(declaration, &memory)? {
-                if self.declarations == MAX_DECLARATIONS {
-                    return Err(self.exceeded("MAX_DECLARATIONS"));
+                if self.declarations == MAX_COMPILED_DECLARATIONS {
+                    return Err(self.exceeded("MAX_COMPILED_DECLARATIONS"));
                 }
                 self.declarations += 1;
                 custom.try_push(value)?;
                 continue;
             }
             for value in values::parse_declaration(declaration, self.sheet, &memory)? {
-                if self.declarations == MAX_DECLARATIONS {
-                    return Err(self.exceeded("MAX_DECLARATIONS"));
+                if self.declarations == MAX_COMPILED_DECLARATIONS {
+                    return Err(self.exceeded("MAX_COMPILED_DECLARATIONS"));
                 }
                 self.declarations += 1;
                 declarations.try_push(value)?;

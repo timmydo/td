@@ -57,6 +57,45 @@ fn color(sheets: &[Sheet<'_>], environment: &Environment) -> Option<V> {
     color_of(&set)
 }
 
+#[test]
+fn simple_rules_fit_a_bounded_compile_budget() {
+    let memory = Budget::new(18 << 20).unwrap();
+    let mut source = td_alloc::BudgetString::new(&crate::memory().unwrap()).unwrap();
+    for _ in 0..2048 {
+        source.try_push_str(".item{color:red}").unwrap();
+    }
+    let sheets = [sheet(Origin::Author, &source); 8];
+    let (set, refused) = StyleSet::from_sheets(&sheets, &Environment::default(), &memory).unwrap();
+    assert!(refused.is_empty());
+    assert_eq!(set.rules.len(), 16_384);
+}
+
+#[test]
+fn a_margin_per_active_rule_fits_the_browser_sheet_budget() {
+    let memory = Budget::new(40 << 20).unwrap();
+    let mut source = td_alloc::BudgetString::new(&memory).unwrap();
+    for _ in 0..4096 {
+        source.try_push_str(".item{margin:0}").unwrap();
+    }
+    let sheets = [sheet(Origin::Author, &source); 6];
+    let (set, refused) = StyleSet::from_sheets(&sheets, &Environment::default(), &memory).unwrap();
+    assert!(refused.is_empty());
+    assert_eq!(set.rules.len(), 24_576);
+}
+
+#[test]
+fn many_author_sheets_share_the_compiled_declaration_budget() {
+    let mut margins = td_alloc::BudgetString::copy(&crate::memory().unwrap(), ".other{").unwrap();
+    for _ in 0..420 {
+        margins.try_push_str("margin:0;").unwrap();
+    }
+    margins.try_push_str("}").unwrap();
+    let mut sheets = [sheet(Origin::Author, &margins); 22];
+    sheets[0] = sheet(Origin::Author, "p{color:red}");
+    sheets[21] = sheet(Origin::Author, "p{color:blue}");
+    assert_eq!(color(&sheets, &Environment::default()), Some(blue()));
+}
+
 /// Sheets each meeting one per-sheet bound alone (DESIGN.md §5): the bound,
 /// the text and its media lists.
 fn per_sheet_refusals() -> Vec<(&'static str, String, Vec<String>)> {
@@ -278,7 +317,7 @@ fn a_set_wide_refusal_is_the_error() {
         [(2, Origin::Author, Error::Limit("MAX_INPUT_BYTES"))]
     );
     let rules = "p{}".repeat(crate::MAX_RULES);
-    let mut sheets = vec![sheet(Origin::Author, &rules); 2];
+    let mut sheets = vec![sheet(Origin::Author, &rules); 3];
     assert!(compile_at(&sheets, &environment).is_ok());
     sheets.push(sheet(Origin::Author, "p{}"));
     assert_eq!(
@@ -295,7 +334,7 @@ fn a_set_wide_refusal_is_the_error() {
         compile_at(&sheets, &environment).map(drop),
         Err(Error::Limit("MAX_GROUP_RULES"))
     );
-    let declarations = format!("p{{{}}}", "margin:0;".repeat(MAX_DECLARATIONS / 4));
+    let declarations = format!("p{{{}}}", "margin:0;".repeat(MAX_COMPILED_DECLARATIONS / 4));
     assert!(compile_at(&[sheet(Origin::Author, &declarations)], &environment).is_ok());
     assert_eq!(
         compile_at(
@@ -306,7 +345,7 @@ fn a_set_wide_refusal_is_the_error() {
             &environment
         )
         .map(drop),
-        Err(Error::Limit("MAX_DECLARATIONS"))
+        Err(Error::Limit("MAX_COMPILED_DECLARATIONS"))
     );
     let negative = Environment {
         width: -1.0,
@@ -411,7 +450,7 @@ fn a_sheet_refused_part_way_is_rolled_back_whole() {
         tails[0]
     );
     let first = [(0, Origin::Author, Error::Limit("MAX_GROUP_DEPTH"))];
-    let declarations = format!("p{{{}}}", "margin:0;".repeat(MAX_DECLARATIONS / 4));
+    let declarations = format!("p{{{}}}", "margin:0;".repeat(MAX_COMPILED_DECLARATIONS / 4));
     let sheets = [
         sheet(Origin::Author, &spent),
         sheet(Origin::Author, &declarations),
@@ -795,7 +834,10 @@ fn a_sheet_tripping_a_total_is_refused_alone_or_the_set_is() {
     // Each case: good sheets filling a total but for a little, then what
     // overfills it on its way to a bound of its own, and the same text
     // without that bound.
-    let declarations = format!("p{{{}}}", "margin:0;".repeat(MAX_DECLARATIONS / 4 - 3));
+    let declarations = format!(
+        "p{{{}}}",
+        "margin:0;".repeat(MAX_COMPILED_DECLARATIONS / 4 - 3)
+    );
     let five_margins = format!("p{{{}}}", "margin:0;".repeat(5));
     let rules = "p{}".repeat(crate::MAX_RULES);
     let fewer = "p{}".repeat(crate::MAX_RULES - 2);
@@ -803,8 +845,16 @@ fn a_sheet_tripping_a_total_is_refused_alone_or_the_set_is() {
     let walked = "@media print{p{}}".repeat(256);
     let rest = "@media print{p{}}".repeat(766);
     let cases: [(&str, Vec<&str>, &str); 3] = [
-        ("MAX_DECLARATIONS", vec![&declarations], &five_margins),
-        ("MAX_COMPILED_RULES", vec![&rules, &fewer], &five_rules),
+        (
+            "MAX_COMPILED_DECLARATIONS",
+            vec![&declarations],
+            &five_margins,
+        ),
+        (
+            "MAX_COMPILED_RULES",
+            vec![&rules, &rules, &fewer],
+            &five_rules,
+        ),
         (
             "MAX_GROUP_RULES",
             [vec![walked.as_str(); MAX_SHEETS - 3], vec![&rest]].concat(),
