@@ -19261,7 +19261,7 @@ mod tests {
         let mut app = app_over(gate.clone());
         // The gate, not the wait, makes the sheet late or in time: the
         // wait is long enough for a loaded host's debug build to see the
-        // status row within it and to fetch the reload's sheet within it.
+        // status row within it.
         app.style_wait = std::time::Duration::from_secs(3);
         type_address(&mut app, "example.org");
         // The page shown meanwhile is the one before, the status row
@@ -19289,6 +19289,7 @@ mod tests {
         slots_free(&app);
         // A reload asks for it again; answered in time, it applies.
         release.send(()).unwrap();
+        app.style_wait = WAIT;
         key(&mut app, "C-r");
         settle(&mut app);
         assert_eq!(page_text(&app), "");
@@ -19355,6 +19356,7 @@ mod tests {
             release.send(()).unwrap();
         }
         slots_free(&app);
+        app.style_wait = WAIT;
         key(&mut app, "C-r");
         settle(&mut app);
         assert_eq!(page_text(&app), "");
@@ -19376,9 +19378,9 @@ mod tests {
         tarpit: Vec<String>,
         workers: Mutex<usize>,
         free: std::sync::Condvar,
-        /// Each request as it was served, and how long it waited for a
-        /// worker.
-        served: Mutex<Vec<(String, std::time::Duration)>>,
+        /// Each request as it was served, and how many others were being
+        /// served when it got its worker.
+        served: Mutex<Vec<(String, usize)>>,
     }
 
     impl Fetcher for Service {
@@ -19388,12 +19390,10 @@ mod tests {
             while *workers >= subresource::SERVICE_WORKERS {
                 workers = self.free.wait(workers).unwrap();
             }
+            let others = *workers;
             *workers += 1;
             drop(workers);
-            self.served
-                .lock()
-                .unwrap()
-                .push((url.into(), came.elapsed()));
+            self.served.lock().unwrap().push((url.into(), others));
             let answer = if self.tarpit.iter().any(|tarpit| tarpit == url) {
                 // A worker held to the deadline asked for, or for good.
                 let until = ask
@@ -19436,7 +19436,9 @@ mod tests {
             served: Mutex::new(Vec::new()),
         });
         let mut app = app_over(service.clone());
-        app.style_wait = std::time::Duration::from_millis(1500);
+        // The time a busy machine has to ask for the sheets and to show the
+        // next page while they hold their slots.
+        app.style_wait = std::time::Duration::from_secs(5);
         type_address(&mut app, "example.org/t");
         let deadline = std::time::Instant::now() + WAIT;
         let tarpits = |service: &Service| {
@@ -19455,20 +19457,19 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         // Every subresource slot held by the tarpit: a navigation is
-        // served at once, a worker its own.
-        let started = std::time::Instant::now();
+        // served at once, a worker its own, and shown while they are.
         typed(&mut app, "example.org/n");
+        assert_eq!(app.slots.out(), subresource::MAX_SUBRESOURCES);
         assert_eq!(page_text(&app), "next");
-        let waited = service
+        let others = service
             .served
             .lock()
             .unwrap()
             .iter()
             .find(|(url, _)| url.ends_with("/n"))
-            .map(|(_, waited)| *waited)
+            .map(|(_, others)| *others)
             .unwrap();
-        assert!(waited < std::time::Duration::from_millis(200), "{waited:?}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(others, subresource::MAX_SUBRESOURCES);
         // The tarpit's fetches end at its STYLE_WAIT, given up by the
         // service, and so free their slots and workers; the two it never
         // asked are never asked.
@@ -19476,7 +19477,8 @@ mod tests {
         let served = service.served.lock().unwrap().clone();
         let asked = served.iter().filter(|(url, _)| url.contains("/t")).count();
         assert_eq!(asked, 1 + subresource::MAX_SUBRESOURCES, "{served:?}");
-        // So a page after it is styled within its own wait.
+        // So a page after it is styled.
+        app.style_wait = WAIT;
         typed(&mut app, "example.org/s");
         assert_eq!(page_text(&app), "");
         assert_eq!(notes(&mut app), "");

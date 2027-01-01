@@ -4776,10 +4776,9 @@ navigations are never held: measured with a model of the service's
 workers (`SERVICE_WORKERS`) and a page of two more sheets than
 slots, whose origins never answer
 (`a_page_of_tarpit_sheets_never_holds_a_navigation_back`), the next
-navigation is served at once and its page shown within the test's
-1 s, the slots free at the tarpit's wait; at the four workers the
-service had before, the same navigation waited 1.5 s, the whole of that
-test's wait. A sheet slower than `STYLE_WAIT` is never applied, since
+navigation is served while every slot is held, and its page shown
+before one is free; the slots free at the tarpit's wait. With no more
+workers than slots the navigation would wait that long. A sheet slower than `STYLE_WAIT` is never applied, since
 its fetch is given up there; a reload asks again. The cost is the
 service's: eight threads more than its default four, outside td-web's
 jail (§3), each counted request's memory bounded as the service bounds
