@@ -329,15 +329,23 @@ fn a_killed_child_is_a_failure_at_the_client() {
 #[test]
 fn the_socket_and_signer_never_reach_a_child() {
     let server = start("");
-    // Only the shell's own redirection of a directory listing would add anything,
-    // so walk /proc/self/fd with a glob.
-    let output = server.run("cd /proc/self/fd && echo *");
-    let fds = stdout(&output);
-    let listed: Vec<&str> = fds.split_whitespace().collect();
-    assert!(
-        listed.iter().all(|fd| matches!(*fd, "0" | "1" | "2" | "3")),
-        "{fds}"
+    // The shell itself may hold the directory it is in or lists, under any number.
+    // Built-ins only, as `/bin` may be empty.
+    let output = server.run(
+        "cd /proc/self/fd && for f in *; do \
+         if test -p $f; then echo $f pipe; elif test -d $f; then echo $f directory; \
+         elif test -L $f; then echo $f other; else echo $f closed; fi; done",
     );
+    let fds = stdout(&output);
+    assert!(fds.lines().count() >= 3, "{fds}");
+    for line in fds.lines() {
+        let allowed = match line.split_once(' ') {
+            Some(("0" | "1" | "2", kind)) => kind == "pipe",
+            Some((_, kind)) => matches!(kind, "directory" | "closed"),
+            None => false,
+        };
+        assert!(allowed, "{fds}");
+    }
     for (name, wanted) in [("0", "pipe:"), ("1", "pipe:"), ("2", "pipe:")] {
         let output = server.run(&format!(
             "cd /proc/self/fd; if test -p {name}; then echo {wanted}; else echo other; fi"
@@ -1584,22 +1592,14 @@ fn a_peers_orderly_goodbye_before_authentication_is_no_error_line() {
     assert!(!server.log().contains("died by"), "{}", server.log());
 }
 
-/// `ssh h yes | head -1`: the client says eow, and the program gets its SIGPIPE.
+/// `ssh h yes | head -1`: the client says eow, and the program's next write fails.
 #[test]
 fn a_client_whose_stdout_closes_ends_the_program_writing_to_it() {
     let server = start("");
-    let cat = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|dir| dir.join("cat"))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-        .unwrap();
-    std::os::unix::fs::symlink(std::path::absolute(cat).unwrap(), server.home.join("cat")).unwrap();
     let mut child = server
         .ssh("client")
         .arg(format!("{USER}@127.0.0.1"))
-        .arg("exec ./cat /dev/zero")
+        .arg("while echo 0123456789abcdef; do :; done")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1619,8 +1619,9 @@ fn a_client_whose_stdout_closes_ends_the_program_writing_to_it() {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    // The program died of the signal, which reads as a failure, as OpenSSH's does.
-    assert_eq!(status.code(), Some(255));
+    // A shell that dies of SIGPIPE reads as a failure, as OpenSSH's does; td-sh, which
+    // ignores the signal, says 128 + SIGPIPE.
+    assert!(matches!(status.code(), Some(255 | 141)), "{status:?}");
 }
 
 /// Eow stops stdout only. The program goes on, what it writes to stderr still comes,
