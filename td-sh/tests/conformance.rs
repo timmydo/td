@@ -4114,23 +4114,9 @@ fn an_interrupt_is_not_confined_to_a_clone() -> Result<(), Box<dyn std::error::E
     assert_eq!(String::from_utf8_lossy(&out.stdout), "AFTER\n");
     assert_eq!(out.status.code(), Some(0));
 
-    // A child that dies of SIGINT is only the shell's own interrupt if the shell
-    // would have DIED of one. Under `trap '' INT` it would not -- and the child
-    // has to RESET the signal to die of it at all, since it inherits the ignore,
-    // which is why the case above cannot reach this arm and this one can. Drop
-    // the disposition half of that test and the shell aborts here instead.
-    let out = std::process::Command::new(&shell)
-        .args([
-            "-c",
-            &format!("trap '' INT; env --default-signal=INT {dies}; echo status=$?; echo AFTER"),
-        ])
-        .output()?;
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "status=130\nAFTER\n",
-        "a child's death by SIGINT ended a shell that had asked to be uninterruptible"
-    );
-    assert_eq!(out.status.code(), Some(0));
+    // A child that RESETS the signal it inherits ignored does die of it, and that
+    // is not the shell's interrupt either. No host tool is sure to do that: see
+    // `a_child_that_resets_the_interrupt_dies_of_it_alone` in process.rs.
 
     // And the ignore is the ENCLOSING shell's to hold, which a clone can move
     // out from under: `trap - INT` inside one resets the disposition for the

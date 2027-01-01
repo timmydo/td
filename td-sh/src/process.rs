@@ -3409,6 +3409,41 @@ mod tests {
         }
     }
 
+    /// The same of a whole script under `trap '' INT`. Its child starts with the
+    /// ignore, so it has to put the default back to die of the signal at all.
+    /// This program is that child: few hosts have one that can.
+    #[test]
+    fn a_child_that_resets_the_interrupt_dies_of_it_alone() {
+        use crate::{exec, sys};
+        const CHILD: &str = "TD_SH_TEST_RESETS_INTERRUPT";
+        if std::env::var_os(CHILD).is_some() {
+            let was = sys::signal_set(super::SIGINT, sys::Disposition::Default);
+            assert_eq!(was, Ok(Some(sys::Disposition::Ignore)));
+            let sent = std::process::Command::new("/bin/sh")
+                .args(["-c", "kill -INT $PPID"])
+                .status();
+            panic!("outlived its interrupt: {sent:?}");
+        }
+        if !super::alone(a_child_that_resets_the_interrupt_dies_of_it_alone) {
+            return;
+        }
+        let script = format!(
+            "trap '' INT; {CHILD}=1 \"$CHILD\" --exact \
+             process::tests::a_child_that_resets_the_interrupt_dies_of_it_alone \
+             > /dev/null 2>&1; echo status=$?; echo AFTER"
+        );
+        let child = std::env::current_exe().unwrap();
+        let (status, out, err) = super::capturing(|sh| {
+            assert!(sh.set_var("CHILD", child.to_str().unwrap()).is_ok());
+            exec::run_program(sh, &script)
+        });
+        assert_eq!(
+            (status, out.as_str(), err.as_str()),
+            (0, "status=130\nAFTER\n", ""),
+            "a child's death by SIGINT ended a shell that had asked to be uninterruptible"
+        );
+    }
+
     /// A child of a prompt gets SIGINT at its default without the prompt being
     /// there itself, where the key would end the session.
     #[test]
