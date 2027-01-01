@@ -12057,6 +12057,11 @@ mod tests {
         rt.set_description(term, Some("a\u{301}".repeat(600)));
         let combining = rt.window_excerpts(&choices, b"13", true).unwrap();
         assert!(combining.contains(&"a\u{301}".repeat(600)) && !combining.contains("[truncated]"));
+        rt.set_description(term, Some("a\"\\\n\u{1b}\u{202e}\u{e0041}\u{301}".into()));
+        assert!(rt
+            .window_excerpts(&choices, b"13", true)
+            .unwrap()
+            .contains("\"a\\\"\\\\\\n\\u{1b}\\u{202e}\\u{e0041}\u{301}\""));
         rt.set_description(term, Some("Terminal view 9\n1 Test output".into()));
         for bad in [b"1".as_slice(), b"11", b"20", b"1a", b"12345"] {
             assert!(rt.window_excerpts(&choices, bad, true).is_err());

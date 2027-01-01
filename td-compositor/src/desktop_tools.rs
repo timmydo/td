@@ -2,6 +2,26 @@
 //! observations on either the physical or remote desktop.
 use super::*;
 
+/// `text` for between quotes on one line: what could end the quote, start a line or
+/// hide is escaped. `str::escape_debug` also escapes combining marks, which are text.
+fn quoted(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().flat_map(|c| {
+        let escape =
+            matches!(c, '"' | '\\' | '\u{E0000}'..='\u{E0FFF}') || crate::control::hidden(c);
+        let escaped = escape.then(|| c.escape_debug());
+        escaped.into_iter().flatten().chain((!escape).then_some(c))
+    })
+}
+
+struct Quoted<'a>(&'a str);
+
+impl std::fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        quoted(self.0).try_for_each(|c| f.write_char(c))
+    }
+}
+
 impl Runtime {
     // Same public tile eligibility as a requested native observation.
     pub(crate) fn visible_sample(&self, tag: u8) -> Option<String> {
@@ -1376,7 +1396,7 @@ impl Runtime {
                 let part = text
                     .get(..text.floor_char_boundary(mid))
                     .ok_or_else(String::new)?;
-                if part.escape_debug().map(char::len_utf8).sum::<usize>() <= limit {
+                if quoted(part).map(char::len_utf8).sum::<usize>() <= limit {
                     end = mid;
                 } else {
                     upper = mid - 1;
@@ -1388,10 +1408,7 @@ impl Runtime {
             crate::allocation::write_fmt_in(
                 &self.admission,
                 &mut excerpts,
-                format_args!(
-                    "Window {number} {label} \"{}\"{suffix}\n",
-                    excerpt.escape_debug()
-                ),
+                format_args!("Window {number} {label} \"{}\"{suffix}\n", Quoted(excerpt)),
             )
             .map_err(|_| String::new())?;
         }

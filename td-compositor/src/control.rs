@@ -2471,7 +2471,7 @@ fn decode_grant_answer_in(
 /// A control character, or one that reorders or hides the text around
 /// it: what a grant's directory never holds once root's validator
 /// admitted it.
-fn hidden(character: char) -> bool {
+pub(crate) fn hidden(character: char) -> bool {
     character.is_control()
         || matches!(
             character,
