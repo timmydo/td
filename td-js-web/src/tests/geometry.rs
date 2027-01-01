@@ -77,6 +77,28 @@ fn svg_measurements_require_host_geometry() {
     assert_eq!(s.errors(), 0);
 }
 
+#[test]
+fn svg_font_size_is_live_on_attached_text_without_a_retained_style() {
+    let mut h = Layout::default();
+    let s=start(&mut h,r#"<svg id="chart"><text id="label" font-size="12">tick</text></svg><script>
+    const label=document.getElementById("label"), chart=document.getElementById("chart");
+    const style=getComputedStyle(label);
+    if(style.fontSize!=="12px" || style.getPropertyValue("FONT-SIZE")!=="12px")throw 1;
+    if(style.length!==1 || style.item(0)!=="font-size" || style[0]!=="font-size" || style.item(1)!=="" || style.width!=="")throw 2;
+    label.style.fontSize="0.7em";
+    if(style.fontSize!=="11.2px")throw 3;
+    label.textContent="";
+    if(style.fontSize!=="11.2px")throw 4;
+    label.remove();
+    if(style.length!==0 || style.fontSize!=="")throw 5;
+    label.removeAttribute("font-size");
+    label.removeAttribute("style");
+    chart.appendChild(label);
+    if(style.fontSize!=="16px")throw 6;
+    </script>"#).unwrap();
+    assert_eq!(s.errors(), 0);
+}
+
 #[derive(Default)]
 struct Layout {
     viewport: Option<td_css::conditions::Environment>,

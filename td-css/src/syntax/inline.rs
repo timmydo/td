@@ -352,6 +352,15 @@ impl Writer<'_> {
     }
 }
 
+/// Serialize one resolved CSS length, including its unit.
+pub fn write_pixels(n: f64, out: &mut BudgetString) -> Result<(), Error> {
+    out.clear();
+    if n.abs() > f64::from(u32::MAX) {
+        return Err(Error::InvalidContext);
+    }
+    Writer(out).px(n)
+}
+
 // Serialize the cascade's typed values. Used lengths come from the
 // layout caller, which alone knows the percentage basis and box type.
 impl crate::ComputedStyle {
@@ -362,14 +371,11 @@ impl crate::ComputedStyle {
         out: &mut BudgetString,
     ) -> Result<(), Error> {
         use crate::values::{ComputedValue as V, Family, Length};
+        if let Some(n) = used_px {
+            return write_pixels(n, out);
+        }
         out.clear();
         let mut w = Writer(out);
-        if let Some(n) = used_px {
-            if n.abs() > f64::from(u32::MAX) {
-                return Err(Error::InvalidContext);
-            }
-            return w.px(n);
-        }
         match self.get(property).ok_or(Error::InvalidContext)? {
             V::Keyword(s) => w.emit(s),
             V::Number(n) if property == crate::Property::LineHeight => {

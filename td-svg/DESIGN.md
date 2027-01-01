@@ -127,7 +127,9 @@ The origin uses single absolute x, y, dx and dy. Text-anchor (start,
 middle or end) and font-size come from the text element's attributes
 and inline declarations. The base and default size is 16 user units.
 This does not handle inherited styles, per-span positions, bidi or
-shaping. Empty runs have the zero box.
+shaping. Empty runs have the zero box. `label_font_size` reads just
+the font size of a text element at the same work bound, independent
+of the label's content.
 
 ## 3. The model
 

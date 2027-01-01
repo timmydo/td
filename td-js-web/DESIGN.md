@@ -2518,7 +2518,10 @@ dimensions from the current layout. `getComputedStyle(element)` gives
 a fresh read-only CSSStyleDeclaration that reads it again on each
 query. Nonempty pseudo-element arguments are unsupported. A node
 without a retained style, including an unlaid or detached node,
-gives an empty declaration. The binding reads no visited state.
+gives an empty declaration, with one exception. Attached SVG text
+with no retained style exposes just font-size, in pixels, from the
+same local metrics as getBBox. This works for empty labels too.
+The binding reads no visited state.
 
 Indices enumerate td-css longhands in roster order. Custom properties
 can be read by exact name. The other property names fold ASCII case.

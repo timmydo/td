@@ -1495,7 +1495,9 @@ supply a BudgetString to
 `ComputedStyle::write_property` for one longhand. The caller can
 supply an already resolved length in CSS px where layout determines
 the used value. This length must be finite with magnitude at most
-u32::MAX. Without it, lengths retain unresolved percentages. Lengths
+u32::MAX. `syntax::write_pixels` writes that length directly with the
+same unit and precision. Without a used length, values retain
+unresolved percentages. Lengths
 constrained to nonnegative values clamp when both terms are nonpositive.
 Unitless line heights use the computed font size and clamp at
 MAX_ABSOLUTE_VALUE. Numbers round to

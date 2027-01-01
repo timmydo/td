@@ -289,27 +289,51 @@ impl Dom {
             }
         }
         check(host)?;
-        let resolved = host.computed_style(crate::LayoutSource(self), id, call)?;
-        if length || indexed.is_some() || resolved.is_none() {
-            let present = resolved.is_some();
+        let Some(value) = host.computed_style(crate::LayoutSource(self), id, call)? else {
             check(host)?;
+            // An inline label has no HTML style box. Read its own size
+            // with the same metrics as getBBox, even before it has ink.
+            let label = self
+                .tree
+                .node(id)
+                .and_then(|n| n.element())
+                .filter(|e| e.namespace == Namespace::Svg && e.name.as_str() == "text");
+            let attached = label.is_some() && self.attached_element(host, call, id)?;
             if length {
-                return Ok(Some(Reply::Number(if present {
-                    Property::ALL.len() as f64
-                } else {
-                    0.0
-                })));
+                return Ok(Some(Reply::Number(if attached { 1.0 } else { 0.0 })));
             }
-            if let Some(p) = indexed {
-                return Ok(Some(if present {
-                    Reply::Text(p.name())
+            if item {
+                return Ok(Some(if attached && call.number(3)? == 0.0 {
+                    Reply::Text(Property::FontSize.name())
                 } else {
                     Reply::Undefined
                 }));
             }
-            return Ok(Some(Reply::Text("")));
+            let Some(label) = label.filter(|_| attached && property == Some(Property::FontSize))
+            else {
+                return Ok(Some(Reply::Text("")));
+            };
+            let (result, spent) = td_svg::label_font_size(label, self.tree.budget());
+            call.charge(spent as u32);
+            check(host)?;
+            let size = match result {
+                Ok(size) => size,
+                Err(td_svg::Error::Memory) => return Err(Termination::OutOfMemory.into()),
+                Err(_) => return Err(LIMIT),
+            };
+            td_css::syntax::write_pixels(size, &mut self.scratch).map_err(css_error)?;
+            call.charge(self.scratch.len() as u32);
+            return Ok(None);
+        };
+        if length || indexed.is_some() {
+            let result = if let Some(p) = indexed {
+                Reply::Text(p.name())
+            } else {
+                Reply::Number(Property::ALL.len() as f64)
+            };
+            check(host)?;
+            return Ok(Some(result));
         }
-        let value = resolved.ok_or(BAD)?;
         let result = if let Some(p) = property {
             value
                 .style

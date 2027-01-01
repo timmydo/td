@@ -74,7 +74,7 @@ fn finite(value: f64) -> f64 {
 }
 
 impl Dom {
-    fn attached_element(
+    pub(super) fn attached_element(
         &self,
         host: &mut dyn PageHost,
         call: &mut Binding<'_>,

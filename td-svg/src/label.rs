@@ -15,11 +15,20 @@ pub fn object_bounds(
     id: NodeId,
     memory: &Budget,
 ) -> (Result<Option<Rect>, Error>, u64) {
+    measure(|work| bounds(doc, id, memory, work))
+}
+
+/// Size in user units, including when the text has no ink or is empty.
+pub fn label_font_size(element: &Element, memory: &Budget) -> (Result<f64, Error>, u64) {
+    measure(|work| metrics(element, memory, work).map(|(size, _)| size))
+}
+
+fn measure<T>(read: impl FnOnce(&Work) -> Result<T, Error>) -> (Result<T, Error>, u64) {
     let work = Work {
         used: core::cell::Cell::new(0),
         limit: MAX_BOUNDS_WORK,
     };
-    let result = bounds(doc, id, memory, &work);
+    let result = read(&work);
     (result, work.used().min(MAX_BOUNDS_WORK))
 }
 

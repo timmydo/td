@@ -1,7 +1,7 @@
 //! CSS Syntax Level 3 (2021), Unicode input and bounded owned output.
 
 mod inline;
-pub use inline::InlineStyle;
+pub use inline::{write_pixels, InlineStyle};
 
 use crate::{
     Error, MAX_DECLARATIONS, MAX_INPUT_BYTES, MAX_NESTING, MAX_RULES, MAX_TOKENS, MAX_TOKEN_BYTES,
