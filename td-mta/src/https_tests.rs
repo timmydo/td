@@ -318,6 +318,8 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
                 wait(|| handshakes.available() == 1);
                 clock.1.fetch_add(2_500, Ordering::Relaxed);
                 for _ in 0..20 {
+                    // The one before has its answer before its permit is back.
+                    wait(|| handshakes.available() == 1);
                     client(address, &lease, &clock).abort();
                 }
                 slow.set_nonblocking(true).unwrap();
@@ -355,9 +357,11 @@ fn https_enforces_auth_origin_framing_revocation_and_idle_deadlines() {
                 });
                 let tls_before = crate::performance::snapshot(crate::performance::Phase::HttpTls).unwrap();
                 let mut queued = client(address, &lease, &clock);
+                // An answer shows that the handshake is counted.
+                let refused = request(&mut queued, b"GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n");
+                assert!(refused.starts_with("HTTP/1.1 421"), "{refused}");
                 queued.abort();
                 release.join().unwrap();
-                std::thread::sleep(Duration::from_millis(50));
                 let tls_after = crate::performance::snapshot(crate::performance::Phase::HttpTls).unwrap();
                 assert!(tls_after.calls > tls_before.calls);
                 assert!(tls_after.total_us > tls_before.total_us);
