@@ -644,25 +644,7 @@ impl StyleSet {
             custom_candidates.try_push((declaration, *priority))?;
         }
         work.stats.custom_declarations = custom_candidates.len();
-        custom_candidates.sort_unstable_by(|(a, x), (b, y)| a.name.cmp(&b.name).then(x.cmp(y)));
-        // Each name's last candidate has the highest priority and wins.
-        let mut custom_local = BudgetMap::new(&memory)?;
-        let mut winners_of = custom_candidates.iter().peekable();
-        while let Some((declaration, _)) = winners_of.next() {
-            if winners_of
-                .peek()
-                .is_some_and(|(next, _)| next.name == declaration.name)
-            {
-                continue;
-            }
-            if custom_local.len() == variables::MAX_CUSTOM_PROPERTIES {
-                return Err(Error::Limit("MAX_CUSTOM_PROPERTIES"));
-            }
-            custom_local.try_insert(
-                declaration.name.try_clone()?,
-                declaration.value.try_clone()?,
-            )?;
-        }
+        let custom_local = variables::winners(&mut custom_candidates, &memory)?;
         work.stats.local_custom_properties = custom_local.len();
         let custom = variables::compute(
             custom_local,

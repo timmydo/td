@@ -1506,8 +1506,9 @@ impl Tree {
     /// Drawing `id` appended to `out` as markup td-svg reads back as the
     /// same tree: its SVG elements with their names as stored, each
     /// attribute with its prefix, values and text escaped, comments and
-    /// what is not SVG (`foreignObject`'s contents, an integration
-    /// point's HTML) left out. Each node visited counts a byte against
+    /// non-SVG content left out except a script-added HTML style's
+    /// direct text and attributes outside integration points.
+    /// Each node visited counts a byte against
     /// `most` beside the bytes written, so a subtree that writes little
     /// is bounded too. Refused, `out` is cut back to what it held.
     pub fn svg_markup(
@@ -1663,6 +1664,32 @@ fn write_drawing(
                     .filter(|_| e.name.as_str() != "foreignObject");
                 writer.open(e, child.is_none())?;
                 child
+            }
+            // A script can insert an HTML style into the SVG tree. Keep
+            // its direct text in this closed drawing, never a page sheet.
+            NodeKind::Element(e)
+                if e.namespace == Namespace::Html
+                    && e.name.as_str() == "style"
+                    && node
+                        .parent()
+                        .and_then(|p| document.node(p)?.element())
+                        .is_some_and(|parent| {
+                            parent.namespace == Namespace::Svg
+                                && !matches!(
+                                    parent.name.as_str(),
+                                    "title" | "desc" | "foreignObject"
+                                )
+                        }) =>
+            {
+                writer.open(e, false)?;
+                for (_, child) in document.children(id) {
+                    writer.visit()?;
+                    if let Some(text) = child.text() {
+                        writer.escaped(text, false)?;
+                    }
+                }
+                writer.close(e)?;
+                None
             }
             NodeKind::Text(text) => {
                 writer.escaped(text.as_str(), false)?;

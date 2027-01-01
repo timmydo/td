@@ -556,22 +556,31 @@ pub(crate) fn declare(
             Property::Fill | Property::Stroke | Property::Color | Property::StopColor
         )
     }) {
-        if matches!(value,[Component::Function{name,..}] if name.eq_ignore_ascii_case("var")) {
-            let Some(resolved) = properties.resolve_value(value, |n| reader.work.charge(n))? else {
-                return Ok(None);
-            };
-            // The embedding style can supply a color, never a paint server.
-            let paint = matches!(property, Property::Fill | Property::Stroke);
-            if paint && keyword(resolved).is_some_and(|s| s.eq_ignore_ascii_case("none")) {
-                return Ok(Some(Value::Paint(PaintSpec::None)));
-            }
-            return Ok(color(resolved)?.map(|c| {
-                if paint {
-                    Value::Paint(PaintSpec::Color(c))
-                } else {
-                    Value::Color(c)
+        if matches!(value, [Component::Function { .. }]) {
+            use td_css::variables::Substitution;
+            let mut budget = td_css::variables::Budget::limited(reader.memory, reader.work.left())
+                .map_err(css)?;
+            let result = budget.resolve(properties, value);
+            reader.work.charge(budget.spent())?;
+            match result.map_err(css)? {
+                Substitution::Unchanged => (),
+                Substitution::Invalid => return Ok(None),
+                Substitution::Tokens(tokens) => {
+                    let resolved = trimmed(&tokens);
+                    // The embedding style can supply a color, never a paint server.
+                    let paint = matches!(property, Property::Fill | Property::Stroke);
+                    if paint && keyword(resolved).is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+                        return Ok(Some(Value::Paint(PaintSpec::None)));
+                    }
+                    return Ok(color(resolved)?.map(|c| {
+                        if paint {
+                            Value::Paint(PaintSpec::Color(c))
+                        } else {
+                            Value::Color(c)
+                        }
+                    }));
                 }
-            }));
+            }
         }
     }
     let word = keyword(value);
@@ -792,6 +801,46 @@ pub(crate) struct Sheets<'s> {
     rules: BudgetVec<(Span, Span)>,
 }
 
+fn root_palette(rule: &Rule) -> bool {
+    matches!(trimmed(rule.prelude()),
+        [Component::Token(Token::Delim(':')), Component::Token(Token::Ident(name))]
+            if name.eq_ignore_ascii_case("root"))
+}
+
+/// Restrict variables to this drawing. Only plain :root declarations
+/// set its palette, irrespective of where they appear in the sheets.
+pub(crate) fn palette(
+    sheets: &[Parsed<BudgetVec<Rule>>],
+    inherited: Option<&crate::CustomProperties>,
+    memory: &Budget,
+    work: &Work,
+) -> Result<Option<crate::CustomProperties>, Error> {
+    let mut local = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
+    for rule in sheets.iter().flat_map(|sheet| sheet.value().iter()) {
+        if rule.at_name().is_some() || rule.block().is_none() {
+            continue;
+        }
+        work.charge(rule.prelude().len().saturating_add(1))?;
+        if !root_palette(rule) {
+            continue;
+        }
+        let declarations = rule.declarations().map_err(css)?.into_inner();
+        work.charge(declarations.len())?;
+        for d in declarations {
+            if d.name().starts_with("--") {
+                local.try_push(d).map_err(|_| Error::Memory)?;
+            }
+        }
+    }
+    if local.is_empty() {
+        return Ok(None);
+    }
+    let mut budget = td_css::variables::Budget::limited(memory, work.left()).map_err(css)?;
+    let result = budget.overlay(inherited, &local);
+    work.charge(budget.spent())?;
+    result.map(Some).map_err(css)
+}
+
 /// The sheets' qualified rules; at-rules (`@import` among them) are
 /// dropped. Each rule's declarations are read here, once.
 pub(crate) fn read_sheets<'s>(
@@ -805,7 +854,7 @@ pub(crate) fn read_sheets<'s>(
     let qualified = sheets
         .iter()
         .flat_map(|sheet| sheet.value().iter())
-        .filter(|rule| rule.at_name().is_none() && rule.block().is_some());
+        .filter(|rule| rule.at_name().is_none() && rule.block().is_some() && !root_palette(rule));
     for rule in qualified {
         let declarations = rule.declarations().map_err(css)?;
         let (mut normal, mut important) = (Dense::EMPTY, Dense::EMPTY);

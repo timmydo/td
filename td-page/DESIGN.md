@@ -1035,7 +1035,11 @@ appends a drawing to the caller's `out` (td-alloc/DESIGN.md's growable
 caller storage) as markup td-svg reads back as the same tree, td-svg's
 reader being td-html's:
 
-- skip script-created subtrees whose element name cannot be written
+- a script may append an HTML `style` under an SVG element. Outside
+  integration points write it as a drawing `style`, keeping only its
+  direct text and attributes. Its sheet stays in the closed drawing.
+  Nothing in it enters the page's style set or starts a fetch.
+- skip other script-created subtrees whose element name cannot be written
   back in SVG foreign content with its original spelling, including
   names that switch the parser to HTML (`svg_tag_round_trips`).
   Write each remaining SVG element by its name as stored, which td-html's foreign

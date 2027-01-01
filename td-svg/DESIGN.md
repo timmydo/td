@@ -444,12 +444,17 @@ A rule matched by several selectors applies once, at its last place.
 currentColor` is the parent's color.
 
 For an inline drawing, `parse_spent_with_properties` can take the
-computed custom properties of the root's page box. A whole `var()`
-value of `color`, `fill`, `stroke` or `stop-color` may resolve to a
-color, including `currentColor`, or for a paint to `none`. A reference
-cannot supply a paint server. Missing values can fall back through
-another whole `var()`. Local custom declarations and substitution in
-part of a value are outside this subset. An image ignores this map.
+computed custom properties of the root's page box. An image ignores
+that map. In either case, custom declarations in a plain `:root` rule
+of the drawing's own sheets supply its local palette. They follow
+importance and source order, with cycles and fallbacks resolved by
+td-css. The palette stays in this drawing. No other selector or
+individual element sets variables inside a drawing.
+
+`color`, `fill`, `stroke` and `stop-color` may use `var()` alone
+or within a color function such as `color-mix()`. A substituted
+value must be a color, including `currentColor`, or for a paint
+`none`. A reference cannot supply a paint server.
 
 **Sheets.** Each text child of each SVG `<style>` is one sheet, parsed
 by td-css's syntax, when two conditions hold:
@@ -582,9 +587,10 @@ the host), is held by the bytes its caller lets it read. A unit is:
 - one attribute passed, and one byte of an attribute's value read;
 - one byte of a sheet;
 - one declaration or component read, and one value applied;
-- a component per variable scan, one byte of the name per lookup step
-  and one unit per stored token byte read from a computed variable
-  (td-css/DESIGN.md, “Custom properties and substitution”);
+- one rule and each component of its prelude in the palette scan.
+  Palette creation and substitution borrow the remaining work and
+  spend td-css's metered units (td-css/DESIGN.md, “Custom properties
+  and substitution”), even on refusal;
 - one selector tried, one byte of a `class` searched for one, and one
   byte of a key per step of a binary search (an id or a selector key);
 - one entry per step of a sort, ⌈log2⌉ steps: the ids, the selectors,

@@ -100,6 +100,38 @@ fn inline_chart_variables_follow_the_page_and_repaint_at_the_same_size() {
     assert_eq!(table.urls(), [HERE]);
 }
 
+#[test]
+fn inline_svg_palettes_mix_colors_without_leaking_into_the_page() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r##"
+    <style>body { margin:0; --base: blue }</style>
+    <body>
+    <svg width="24" height="24">
+      <defs id="target"></defs>
+      <rect width="24" height="24" fill="color-mix(in srgb, var(--shade) 50%, white)"/>
+    </svg>
+    <svg width="24" height="24">
+      <rect width="24" height="24" fill="var(--shade,red)"/>
+    </svg>
+    <script>
+      const style=document.createElement("style");
+      style.textContent='@import "/skip.css"; :root {--shade:var(--base); --ignored:url(/skip.png)} body{display:none}';
+      document.getElementById("target").appendChild(style);
+    </script>"##,
+    );
+    pictured(&mut app);
+    let nodes = picture_nodes(&app);
+    assert_eq!(nodes.len(), 2);
+    let pixels = window_pixels(&mut app);
+    let at = |i: usize| pixel(&app, &pixels, picture_point(&app, nodes[i]));
+    assert_eq!(at(0), [255, 128, 128, 255]);
+    assert_eq!(at(1), [0, 0, 255, 255]);
+    assert_eq!(table.urls(), [HERE]);
+}
+
 mod compatibility;
 mod computed;
 mod controls;

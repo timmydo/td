@@ -835,6 +835,31 @@ fn defined_tokens_spend_the_inline_readers_work() {
 }
 
 #[test]
+fn root_palette_uses_local_priority_and_fallbacks_within_one_drawing() {
+    let markup=svg("<style>:root {--a: blue!important;--b:var(--a);--bad:var(--bad)}\
+                    @supports (color: red){:root {--a:red!important}}\
+                    .red {fill:var(--bad,red)}</style>\
+                    <style>:root {--a:red;--last:red;--last:blue}</style>\
+                    <rect width='3' height='3' fill='var(--b)'/>\
+                    <rect width='3' height='3' fill='var(--last)'/>\
+                    <rect width='3' height='3' class='red'/>\
+                    <rect width='3' height='3' fill='var(--none,color-mix(in srgb, var(--b) 50%, transparent))'/>");
+    let (drawing, work) = parse_spent(&markup, &budget(), Options::default());
+    let rects = shapes(&drawing.unwrap());
+    assert_eq!(fill_color(&rects[0]), Some(BLUE));
+    assert_eq!(fill_color(&rects[1]), Some(BLUE));
+    assert_eq!(fill_color(&rects[2]), Some(RED));
+    assert_eq!(fill_color(&rects[3]), Some(Rgba { alpha: 128, ..BLUE }));
+    let options = Options {
+        max_work: work - 1,
+        ..Options::default()
+    };
+    assert!(
+        matches!(parse_spent(&markup,&budget(),options),(Err(Error::Limit(Limit::Work)),n) if n==work-1)
+    );
+}
+
+#[test]
 fn only_inline_colors_can_use_the_pages_variable_context() {
     let memory = budget();
     let vars = page_variables("--text:red;--img:url(#g)");
@@ -3741,13 +3766,14 @@ fn a_cached_geometry_still_marks_its_viewport() {
 #[test]
 fn the_work_of_small_documents_is_pinned() {
     let pins: &[(&str, u64)] = &[
-        // Sheets: their rules, declarations, preludes and spans applied,
+        // Sheets: palette scan (three rules and six prelude components),
+        // their rules, declarations, preludes and spans applied,
         // matching and its sorts, and a `style` attribute's declarations.
         (
             "<style>rect{fill:red;stroke:blue}.a,#b{fill:green !important}*{opacity:.5}</style>\
              <rect id='b' class='a' width='1' height='1' style='stroke-width:2;fill:red'/>\
              <rect class='a' width='2' height='2'/>",
-            784,
+            793,
         ),
         // Gradients: a chain of two links, a miss per viewport.
         (

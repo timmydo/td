@@ -395,11 +395,22 @@ compute it on demand. A collision could keep old pixels. Interning
 continues to use its own keyed buckets and exact equality.
 
 A caller drawing an embedded document can share the computed map with
-`ComputedStyle::custom_properties`. `resolve_value` borrows a whole
-value, following nested whole-value `var()` fallbacks. The input is
-already parsed and charged by the caller. Fallback scans, lookup steps
-by key length and every use of stored token bytes spend its work
-allowance. The consumer supplies the property grammar.
+`ComputedStyle::custom_properties`. `variables::Budget::limited`
+takes its memory and work allowances. `overlay` applies equal-specificity
+custom declarations in importance and source order, reusing the cascade's
+winner selection and cycle resolution. `resolve` expands token references
+in a parsed value, distinguishing unchanged and invalid values from
+substituted tokens. The consumer charges the original syntax and
+supplies the property grammar.
+
+`spent` includes the step that exceeds the allowance. Argument and
+fallback scans spend one per component before inspecting each slice,
+including nested and unused fallbacks. Each substitution
+step costs one plus its payload bytes, with referenced names also charged
+by length for the maximum binary search depth of the map. An overlay
+charges the names plus one per sort step and, when merging, the inherited
+entry count and stored bytes. The ordinary CSS component, byte and depth
+limits still apply.
 
 ### Conditional rules
 

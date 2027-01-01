@@ -5546,7 +5546,9 @@ size in the corner, a user unit to a CSS px) and in that `color`, which
 its `currentColor` is. If the drawing may use variables, both the
 batch and a repaint share its box's computed custom properties for
 td-svg's color references. Only that immutable map is needed from
-the cascade. It keeps no body: painted again at its box, it is
+the cascade. The drawing's own `:root` palette, including a style
+inserted under SVG definitions by a script, stays local to its
+reader (td-page/DESIGN.md §6 and td-svg/DESIGN.md, “Cascade”). It keeps no body: painted again at its box, it is
 written out again from the tree (`Source::Drawing`), charged to
 painting again's reading as any SVG's is. A drawing refused, by those
 budgets, td-svg or the term, is blank: no placeholder frame, as a

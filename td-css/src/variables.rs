@@ -62,47 +62,6 @@ impl CustomProperties {
             bytes: self.bytes,
         })
     }
-    /// Borrow the computed tokens for a whole-value var(), following
-    /// nested whole-value fallbacks. The caller parses its own grammar.
-    /// The caller has charged for parsing the input. Charge again for
-    /// fallback scans, lookups and each use of a stored value.
-    pub fn resolve_value<'a, E>(
-        &'a self,
-        mut value: &'a [Component],
-        mut charge: impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<Option<&'a [Component]>, E> {
-        // Invalid fallbacks invalidate a reference even when unused.
-        if inspect_inner(value, true, &mut charge)?.is_none() {
-            return Ok(None);
-        }
-        loop {
-            charge(value.len())?;
-            let trimmed = syntax::trim(value);
-            let [Component::Function { name, values }] = trimmed else {
-                return Ok(Some(trimmed));
-            };
-            if !name.eq_ignore_ascii_case("var") {
-                return Ok(Some(trimmed));
-            }
-            charge(values.len())?;
-            let Some((key, fallback)) = args(values) else {
-                return Ok(None);
-            };
-            let steps = (usize::BITS - self.entries.len().leading_zeros()) as usize + 1;
-            charge(key.len().saturating_add(1).saturating_mul(steps))?;
-            if let Some(entry) = self.entries.get(key) {
-                if let Some(tokens) = &entry.value {
-                    charge(entry.bytes)?;
-                    return Ok(Some(syntax::trim(tokens)));
-                }
-            }
-            let Some(rest) = fallback else {
-                return Ok(None);
-            };
-            value = rest;
-        }
-    }
-
     pub(crate) fn get(&self, name: &str) -> Option<&[Component]> {
         self.entries
             .get(name)
@@ -128,23 +87,103 @@ pub(crate) struct Pending {
     /// The sheet declaring it, as `values::parse_declaration` takes it.
     pub sheet: Option<u16>,
 }
-pub(crate) struct Budget {
+/// Result of checking and expanding a parsed value.
+pub enum Substitution {
+    Unchanged,
+    Invalid,
+    Tokens(BudgetVec<Component>),
+}
+
+/// The custom-property cascade and token substitution for one element.
+/// A reader of an embedded document can also bound the work it lends.
+pub struct Budget {
     pub(crate) memory: td_alloc::Budget,
-    pub components: usize,
-    pub bytes: usize,
+    pub(crate) components: usize,
+    pub(crate) bytes: usize,
     /// Inherited entries copied into a changed map, outside the charges.
-    pub copies: usize,
+    pub(crate) copies: usize,
+    spent: usize,
+    limit: usize,
 }
 impl Budget {
     pub(crate) fn new(memory: &td_alloc::Budget) -> Result<Self, Error> {
+        Self::limited(memory, usize::MAX)
+    }
+
+    pub fn limited(memory: &td_alloc::Budget, limit: usize) -> Result<Self, Error> {
         Ok(Self {
             memory: memory.try_clone()?,
             components: 0,
             bytes: 0,
             copies: 0,
+            spent: 0,
+            limit,
         })
     }
+
+    /// The attempted charge, including a step refused past the limit.
+    pub fn spent(&self) -> usize {
+        self.spent
+    }
+
+    fn spend(&mut self, units: usize) -> Result<(), Error> {
+        self.spent = self.spent.saturating_add(units);
+        if self.spent > self.limit {
+            return Err(Error::Limit("MAX_SUBSTITUTION_WORK"));
+        }
+        Ok(())
+    }
+
+    /// Apply custom declarations of equal specificity in source order.
+    /// The caller has already charged the sheet and its syntax.
+    pub fn overlay(
+        &mut self,
+        parent: Option<&CustomProperties>,
+        declarations: &[Declaration],
+    ) -> Result<CustomProperties, Error> {
+        let mut parsed = BudgetVec::new(&self.memory)?;
+        let steps = (usize::BITS - declarations.len().leading_zeros()) as usize + 1;
+        for (i, d) in declarations.iter().enumerate() {
+            self.spend(d.name().len().saturating_add(1).saturating_mul(steps))?;
+            if !is_name(d.name()) || self.inspect(d.value())?.is_none() {
+                continue;
+            }
+            if let Some(item) = parse_inspected(d, &self.memory)? {
+                parsed.try_push((item, i))?;
+            }
+        }
+        let mut candidates = td_alloc::BudgetVec::with_capacity(&self.memory, parsed.len())?;
+        for (item, order) in parsed.iter() {
+            candidates.try_push((item, (item.important, *order)))?;
+        }
+        let winners = winners(&mut candidates, &self.memory)?;
+        if let Some(parent) = parent.filter(|_| !winners.is_empty()) {
+            self.spend(parent.bytes.saturating_add(parent.entries.len()))?;
+        }
+        compute(winners, parent, self)
+    }
+
+    /// Expand an already parsed value using the computed map. An invalid
+    /// reference invalidates the whole value, including unused fallbacks.
+    pub fn resolve(
+        &mut self,
+        custom: &CustomProperties,
+        values: &[Component],
+    ) -> Result<Substitution, Error> {
+        match self.inspect(values)? {
+            None => Ok(Substitution::Invalid),
+            Some(false) => Ok(Substitution::Unchanged),
+            Some(true) => Ok(substitute(values, custom, self)?
+                .map_or(Substitution::Invalid, Substitution::Tokens)),
+        }
+    }
+
+    fn inspect(&mut self, values: &[Component]) -> Result<Option<bool>, Error> {
+        inspect_inner(values, true, 0, &mut |n| self.spend(n))
+    }
+
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
+        self.spend(bytes.saturating_add(1))?;
         if self.components == MAX_SUBSTITUTION_COMPONENTS {
             return Err(Error::Limit("MAX_SUBSTITUTION_COMPONENTS"));
         }
@@ -158,6 +197,32 @@ impl Budget {
         Ok(())
     }
 }
+pub(crate) fn winners<P: Ord>(
+    candidates: &mut [(&CustomDeclaration, P)],
+    memory: &td_alloc::Budget,
+) -> Result<BudgetMap<Text, CustomSpecified>, Error> {
+    candidates.sort_unstable_by(|(a, x), (b, y)| a.name.cmp(&b.name).then(x.cmp(y)));
+    // Each name's last candidate has the highest priority and wins.
+    let mut local = BudgetMap::new(memory)?;
+    let mut ordered = candidates.iter().peekable();
+    while let Some((declaration, _)) = ordered.next() {
+        if ordered
+            .peek()
+            .is_some_and(|(next, _)| next.name == declaration.name)
+        {
+            continue;
+        }
+        if local.len() == MAX_CUSTOM_PROPERTIES {
+            return Err(Error::Limit("MAX_CUSTOM_PROPERTIES"));
+        }
+        local.try_insert(
+            declaration.name.try_clone()?,
+            declaration.value.try_clone()?,
+        )?;
+    }
+    Ok(local)
+}
+
 pub(crate) fn is_name(name: &str) -> bool {
     name.starts_with("--") && name.len() > 2
 }
@@ -172,19 +237,21 @@ fn args(values: &[Component]) -> Option<(&str, Option<&[Component]>)> {
 }
 /// None means syntactically invalid; Some records whether var occurs.
 pub(crate) fn inspect(values: &[Component]) -> Option<bool> {
-    inspect_inner(
-        values,
-        true,
-        &mut |_| Ok::<_, core::convert::Infallible>(()),
-    )
+    inspect_inner(values, true, 0, &mut |_| {
+        Ok::<_, core::convert::Infallible>(())
+    })
     .ok()
     .flatten()
 }
 fn inspect_inner<E>(
     values: &[Component],
     top: bool,
+    depth: usize,
     charge: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Option<bool>, E> {
+    if depth > MAX_NESTING {
+        return Ok(None);
+    }
     charge(values.len())?;
     let mut found = false;
     for c in values {
@@ -207,7 +274,7 @@ fn inspect_inner<E>(
             }
             _ => continue,
         };
-        let Some(nested) = inspect_inner(inner, top, charge)? else {
+        let Some(nested) = inspect_inner(inner, top, depth + 1, charge)? else {
             return Ok(None);
         };
         found |= nested;
@@ -221,6 +288,12 @@ pub(crate) fn parse(
     if !is_name(declaration.name()) || inspect(declaration.value()).is_none() {
         return Ok(None);
     }
+    parse_inspected(declaration, memory)
+}
+fn parse_inspected(
+    declaration: &Declaration,
+    memory: &td_alloc::Budget,
+) -> Result<Option<CustomDeclaration>, Error> {
     let values = declaration.value();
     let wide = match values {
         [v] => v.ident(),
@@ -332,6 +405,7 @@ fn dependencies(
         match c {
             Component::Function { name, values } => {
                 if name.eq_ignore_ascii_case("var") {
+                    budget.spend(values.len())?;
                     if let Some((name, _)) = args(values) {
                         out.try_push(syntax::text(&budget.memory, name)?)?;
                     }
@@ -602,10 +676,16 @@ fn expand<'a, F: Fn(&str) -> Option<&'a [Component]>>(
         budget.charge(own_bytes(c))?;
         match c {
             Component::Function { name, values } if name.eq_ignore_ascii_case("var") => {
+                budget.spend(values.len())?;
                 let Some((name, fallback)) = args(values) else {
                     return Ok(None);
                 };
                 budget.charge(name.len())?;
+                // Each comparison in a binary search can read the key.
+                budget.spend(
+                    name.len()
+                        .saturating_mul(MAX_CUSTOM_PROPERTIES.ilog2() as usize + 1),
+                )?;
                 if let Some(tokens) = lookup(name) {
                     for value in copy_values(tokens, depth, budget)? {
                         out.try_push(value)?;
@@ -753,7 +833,9 @@ mod entry_tests {
     use crate::{ComputeStats, Origin, StyleSet};
     #[test]
     fn whole_value_lookups_charge_values_and_keep_empty_distinct_from_missing() {
+        use super::Budget;
         use crate::syntax::parse_components;
+        let memory = crate::memory().unwrap();
         let nodes = tree();
         let root = Handle {
             nodes: &nodes,
@@ -781,35 +863,34 @@ mod entry_tests {
             ("var(--a,!)", None),
         ] {
             let input = parse_components(text).unwrap();
-            let got = custom
-                .resolve_value(input.value(), |_| Ok::<_, ()>(()))
+            let got = Budget::limited(&memory, usize::MAX)
+                .unwrap()
+                .resolve(&custom, input.value())
                 .unwrap();
             let expected = expected.map(|s| parse_components(s).unwrap());
             assert_eq!(
-                got,
+                match &got {
+                    super::Substitution::Tokens(s) => Some(crate::syntax::trim(s)),
+                    super::Substitution::Unchanged => Some(input.value().as_slice()),
+                    super::Substitution::Invalid => None,
+                },
                 expected.as_ref().map(|s| s.value().as_slice()),
                 "{text}"
             );
         }
 
         let input = parse_components("var(--big)").unwrap();
-        let mut spent = 0;
-        let used = custom
-            .resolve_value(input.value(), |cost| {
-                spent += cost;
-                Ok::<_, ()>(())
-            })
-            .unwrap();
-        assert!(used.is_some());
-        assert!(spent >= 16);
-        let mut left = spent - 1;
-        assert_eq!(
-            custom.resolve_value(input.value(), |cost| {
-                left = left.checked_sub(cost).ok_or("refused")?;
-                Ok(())
-            }),
-            Err("refused")
-        );
+        let mut work = Budget::limited(&memory, usize::MAX).unwrap();
+        assert!(matches!(
+            work.resolve(&custom, input.value()).unwrap(),
+            super::Substitution::Tokens(_)
+        ));
+        assert!(work.spent() >= 16);
+        let mut limited = Budget::limited(&memory, work.spent() - 1).unwrap();
+        assert!(matches!(
+            limited.resolve(&custom, input.value()),
+            Err(crate::Error::Limit("MAX_SUBSTITUTION_WORK"))
+        ));
     }
 
     #[test]
@@ -819,15 +900,15 @@ mod entry_tests {
         for end in ["!", ""] {
             let text = format!("var(--a, f([{}]), {end})", "x ".repeat(256));
             let input = crate::syntax::parse_components(&text).unwrap();
-            let mut left = 64usize;
-            assert_eq!(
-                custom.resolve_value(input.value(), |cost| {
-                    left = left.checked_sub(cost).ok_or("refused")?;
-                    Ok(())
-                }),
-                Err("refused"),
+            let mut budget = super::Budget::limited(&memory, 64).unwrap();
+            assert!(
+                matches!(
+                    budget.resolve(&custom, input.value()),
+                    Err(crate::Error::Limit("MAX_SUBSTITUTION_WORK"))
+                ),
                 "{end}"
             );
+            assert!(budget.spent() > 64);
         }
     }
 

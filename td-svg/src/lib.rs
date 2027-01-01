@@ -373,6 +373,8 @@ fn read(
             sheets.try_push(sheet).map_err(|_| Error::Memory)?;
         }
     }
+    let palette = style::palette(&sheets, properties, memory, work)?;
+    let properties = palette.as_ref().or(properties);
     let ids = build::ids(&document, memory, work)?;
     let mut pool = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
     let mut dashes = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
