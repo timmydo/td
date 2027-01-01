@@ -2489,6 +2489,7 @@ const BOOT_FILES: &[&str] = &[
     "td-forge/src/appliance.rs",
     "td-forge/src/appliance/",
     "td-mta/src/appliance.rs",
+    "td-disks/fixtures/raid1.rs",
     "td-disks/src/data.rs",
     "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
     "recipes/src/bin/td_recipe_eval/checks/native_boot/",

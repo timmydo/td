@@ -105,8 +105,6 @@ pub fn partitioned(entry: &Path, name: &str) -> io::Result<bool> {
 /// The device opened for reading, unless its data is not its own to show:
 /// another block device holds it, or it is a whole disk with partitions.
 pub fn open(sys: &Path, node: &Path, name: &str) -> io::Result<Option<File>> {
-    let expected = device_number(&sysfs(&sys.join("dev"))?)
-        .ok_or_else(|| invalid("invalid sysfs device number"))?;
     if fs::read_dir(sys.join("holders"))?.next().is_some() {
         // Held by device-mapper or md: its filesystem is not on this node.
         return Ok(None);
@@ -119,6 +117,13 @@ pub fn open(sys: &Path, node: &Path, name: &str) -> io::Result<Option<File>> {
             "attached by USB; removable media are not extra volumes",
         ));
     }
+    self::node(sys, node).map(Some)
+}
+
+/// The device of the sysfs entry `sys` opened for reading, whatever holds it.
+pub fn node(sys: &Path, node: &Path) -> io::Result<File> {
+    let expected = device_number(&sysfs(&sys.join("dev"))?)
+        .ok_or_else(|| invalid("invalid sysfs device number"))?;
     let before = fs::symlink_metadata(node)?;
     if !same(&before, expected) {
         return Err(invalid("device node disagrees with sysfs"));
@@ -131,7 +136,7 @@ pub fn open(sys: &Path, node: &Path, name: &str) -> io::Result<Option<File>> {
     if !same(&opened, expected) || opened.ino() != before.ino() {
         return Err(invalid("device node changed during open"));
     }
-    Ok(Some(file))
+    Ok(file)
 }
 
 fn probe(sys: &Path, node: &Path, name: &str) -> io::Result<Option<Found>> {

@@ -198,7 +198,7 @@ impl Shown {
 }
 
 /// The names of a disk's partitions, in their order.
-fn partitions(entry: &Path, disk: &str) -> io::Result<Vec<String>> {
+pub(crate) fn partitions(entry: &Path, disk: &str) -> io::Result<Vec<String>> {
     let mut found: Vec<(u32, String)> = Vec::new();
     for child in fs::read_dir(entry)? {
         let child = child?.file_name();

@@ -1353,8 +1353,8 @@ mod named_dirs_tests {
     /// step), and native_boot is a boot harness no recipe check runs
     /// (`no_recipe_check_runs_a_boot_harness`), so no check scope is owed.
     /// The primary-account codec, signed-delivery TempDir guard,
-    /// sparse disk copier, VM template fingerprint and the mail schema's
-    /// earlier version use the same host-only mounting contract.
+    /// sparse disk copier, VM template fingerprint, RAID1 writer and the mail
+    /// schema's earlier version use the same host-only mounting contract.
     #[test]
     fn the_evaluator_embeds_crate_files_only_in_its_test_modules() {
         use td_engine::embed_scan::{block_end, strip_comments};
@@ -1485,8 +1485,8 @@ mod named_dirs_tests {
             "the test modules' own embeds prove the spans: {in_tests}"
         );
         assert_eq!(
-            mounted, 19,
-            "the fingerprinted face, font search, arithmetic, Unifont, server-account, disk, seed, mail schema and fixture mounts"
+            mounted, 20,
+            "the fingerprinted face, font search, arithmetic, Unifont, server-account, disk, seed, mail schema, RAID1 and fixture mounts"
         );
     }
 }

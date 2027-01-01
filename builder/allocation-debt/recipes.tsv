@@ -85,9 +85,6 @@ recipes/src/bin/td_recipe_eval/checks/native_boot/update/admin/public.rs	uncheck
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/beside_raid.rs	allocating-conversion	11
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/beside_raid.rs	allocation-macro	24
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/beside_raid.rs	unchecked-growth-or-clone	2
-recipes/src/bin/td_recipe_eval/checks/native_boot/update/beside_raid/raid1.rs	allocating-conversion	9
-recipes/src/bin/td_recipe_eval/checks/native_boot/update/beside_raid/raid1.rs	allocation-macro	23
-recipes/src/bin/td_recipe_eval/checks/native_boot/update/beside_raid/raid1.rs	unchecked-growth-or-clone	17
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/raw_media.rs	allocating-conversion	9
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/raw_media.rs	allocation-macro	52
 recipes/src/bin/td_recipe_eval/checks/native_boot/update/raw_media.rs	unchecked-growth-or-clone	1

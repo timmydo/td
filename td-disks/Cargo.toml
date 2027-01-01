@@ -19,8 +19,12 @@ td-primitives = { path = "../td-primitives" }
 [dev-dependencies]
 td-btrfs = { path = "../td-btrfs" }
 
+[[example]]
+name = "health-vm"
+path = "fixtures/health_vm.rs"
+
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [lints.clippy]
 unwrap_used = "deny"

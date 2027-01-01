@@ -1896,6 +1896,7 @@ const TD_SVC_UNITS: &[&str] = &[
     "time",
     "oom-watch",
     "volumes",
+    "disk-health",
     "media",
     "sandbox-default",
     "workspace-intake",
@@ -2726,6 +2727,18 @@ fn build_desktop_td_svc_conf() -> String {
          after=td-firstboot\n\
          timeout=2400\n\
          log=/var/log/svc/volumes.log\n\
+         \n\
+         # What each fixed disk says of its health and what the kernel counts\n\
+         # against a Btrfs, for `td-disks status` (td-disks/DESIGN.md, \"Disk\n\
+         # health\"). It changes nothing, and a disk that does not answer holds\n\
+         # up one child alone. The installer claims disks, so not there.\n\
+         [disk-health]\n\
+         type=daemon\n\
+         unless-exists={live_medium}\n\
+         exec=/bin/td-disks health-serve\n\
+         after=td-firstboot\n\
+         restart=on-failure\n\
+         log=/var/log/svc/disk-health.log\n\
          \n\
          # Removable media (td-disks/DESIGN.md): root owns every mount and\n\
          # answers only the owner's socket; media-watch below decides when.\n\
@@ -11643,6 +11656,7 @@ td_login() {
             // The installer's own medium is USB: a live boot mounts no media.
             "media",
             "td-jobs",
+            "disk-health",
             "media-watch",
             "news",
             "news-evidence",
@@ -12211,6 +12225,7 @@ td_login() {
             ),
             ("sandbox-evidence", vec!["agent-workspace-evidence"]),
             ("terminal", vec!["wayland"]),
+            ("disk-health", vec!["td-firstboot"]),
             ("media", vec!["td-firstboot"]),
             ("td-jobs", vec!["wayland", "netup"]),
             ("media-watch", vec!["wayland", "media"]),

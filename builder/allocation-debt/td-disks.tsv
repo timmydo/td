@@ -1,8 +1,16 @@
 # Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
+td-disks/fixtures/health_vm.rs	allocating-conversion	8
+td-disks/fixtures/health_vm.rs	allocation-macro	16
+td-disks/fixtures/health_vm.rs	heap-owner	1
+td-disks/fixtures/health_vm.rs	unchecked-growth-or-clone	4
+td-disks/fixtures/raid1.rs	allocating-conversion	9
+td-disks/fixtures/raid1.rs	allocation-macro	23
+td-disks/fixtures/raid1.rs	unchecked-growth-or-clone	17
 td-disks/src/data.rs	allocating-conversion	9
 td-disks/src/data.rs	allocation-macro	3
 td-disks/src/data.rs	unchecked-growth-or-clone	1
-td-disks/src/main.rs	allocating-conversion	9
+td-disks/src/health.rs	allocating-conversion	1
+td-disks/src/main.rs	allocating-conversion	8
 td-disks/src/main.rs	allocation-macro	2
 td-disks/src/main.rs	unchecked-growth-or-clone	2
 td-disks/src/media.rs	allocating-conversion	65

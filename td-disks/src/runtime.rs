@@ -79,7 +79,7 @@ fn trusted(path: &Path, owner: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_dir(path: &Path, owner: u32) -> Result<(), String> {
+pub(crate) fn ensure_dir(path: &Path, owner: u32) -> Result<(), String> {
     match fs::DirBuilder::new().mode(0o755).create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}

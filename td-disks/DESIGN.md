@@ -9,6 +9,8 @@ owner did not name. It also mounts removable media for the session
 owner, without a consent, while the session is unlocked ("Removable
 media" below), reads such a disk raw for the owner and, with one consent
 for each write, writes an image over it ("Raw reading", "Raw writing").
+And it tells how the fixed disks and the mounted Btrfs filesystems are
+("Disk health").
 
 The `no_std` crate `td-disks-model` parses volume settings and
 validates and formats the table. It compiles the same
@@ -310,7 +312,7 @@ to the privilege it already has:
   disk, and with no Yama in this kernel it can attach to later workers
   of the same uid, reading their sticks and forging their answers,
   until `media` restarts. It has no process or memory limit either.
-  td-disks forbids `unsafe`, so a namespace or seccomp filter for the
+  td-disks has no syscall for it, so a namespace or seccomp filter for the
   worker is a separate design. The mount's options, source and target
   stay root's. Those reads get thirty seconds and `/bin/mount` or
   `/bin/umount` sixty, then the request fails and a killed child is
@@ -458,7 +460,7 @@ that it binds as `write-ID.a` in the same directory. The child drops a
 message from any other address, and one from that address unless the
 socket there is root's: the kernel gives a socket's file to the user that
 bound it, so that owner is the sender's. (This stands for `SO_PEERCRED`,
-which Rust's standard library does not offer, in a crate that forbids
+which Rust's standard library does not offer, in a library that forbids
 `unsafe`.) The child has the kernel look for an exchanged card, compares
 the sequence number, answers, removes the files and only then begins: so
 an approval works once, only for the disk that was shown, and not after
@@ -539,6 +541,108 @@ the comparison agrees says that the disk gave the bytes back once, not
 that it keeps them. The boot stick of "Raw reading" can be written over
 as it can be read, with the person's approval.
 
+## Disk health
+
+`[disk-health]`, a root daemon, runs `td-disks health-serve`. Once an hour it
+has each fixed disk asked for its own record of its health, and once a minute
+it reads what the kernel counts against each device of each mounted Btrfs.
+`td-disks status` shows both to anyone, without a prompt, since nothing is
+changed: no disk is written, tested, woken or reconfigured, and no count is
+cleared. A live boot does not run it, as its installer claims disks.
+
+A fixed disk is a whole `sd*`, `vd*` or `nvme*n*` disk with a size that is not
+on USB. What it says becomes one line in one of these words, with the reasons:
+
+| word | NVMe | SATA |
+|---|---|---|
+| `failing` | the critical warnings for spare room, reliability, read-only, power-cut protection and persistent memory, or any media error: data that the disk could not give back | SMART's own verdict, or any place that cannot be read (attributes 197 and 198) or request that could not be done (187) |
+| `worn` | all of its rated life used | bad places replaced by spare ones (5) |
+| `healthy` | none of these; the used part of its rated life is told | none of these |
+| `not known` | no answer, a refusal, an empty log | no answer, no SMART or switched off, an adapter that does not pass on the verdict |
+
+The worst word stands, and every reason is told. Heat is told but is no
+failure. A SATA SSD's used life is not read, since each maker counts it in
+another place. A virtual disk, a SAS disk and eMMC are `not known` or not
+listed: td asks NVMe and ATA alone.
+
+**A disk that does not answer** holds up nothing. The service opens no disk.
+It starts one child for each, `td-disks health-read DISK DISKSEQ`, with an
+empty environment, which opens the disk as a probe does, asks it and writes
+its line, with the devids of the Btrfs members on it. The service never waits
+for a child. After ten seconds the line says that the disk does not answer;
+the answer counts whenever it comes, and until the child ends the disk gets no
+other. The time a computer is suspended is not counted in those ten seconds.
+
+The kernel waits a minute for each request and then resets the disk's link or
+controller, which holds up the disk's other work. So a disk that let that
+minute run out on any one request is not asked again until the service's next
+start, and its line says so. The child tells this, not the service: it
+measures each request by a clock that stands still during a suspend, as the
+kernel's does, and adds the line `silent` to its answer. A shorter time would
+reset a disk that only spins up. Before the first request the child checks
+that the name still is the disk it was started for, and again at the end.
+
+**A later answer that says less hides no earlier one.** `worn` and `failing`
+give way only to a whole answer. One that is `not known` for whatever cause, or
+that lacks a part (the child then adds `partial` or `silent`), goes behind such
+a state: `failing: ...; now not known: ...`. An answer of a SATA disk is whole
+with its own verdict and an intact table of counts; one of these without the
+other is a part, so behind an adapter that never passes on the verdict a state
+stays until the service's next start. Behind `not known`, an earlier
+`healthy` is told as the last answer. A worse state, even from a part, goes in
+front. The members of a Btrfs on the disk stay as they were unless an answer
+names them anew, and so do those of a partition that could not be read. The
+service keeps this in its memory; one that starts anew knows only what the
+disks then say, and a disk that was away and came back is a new one to it.
+
+A SATA disk is first asked whether it sleeps (CHECK POWER MODE, which does not
+wake it). One that does is asked nothing else, and its line keeps the last
+answer and says that it is from before.
+
+**A mounted Btrfs** is read from `/sys/fs/btrfs`, where the kernel shows, for
+each device, whether it is missing and its counts of failed writes, reads and
+flushes and of damaged and outdated blocks. That needs no ioctl and opens no
+disk. A missing device makes the filesystem `incomplete`; any count makes it
+`failing` and names the device. The kernel keeps the counts in the filesystem,
+across starts, until somebody clears them, which td does not: so they tell
+that something happened, not when. A device is named by the superblocks that
+the children read, and by what is left over where only one has no name, as an
+encrypted disk. Otherwise its number stands.
+
+The report is `/run/td-disks/health`, mode 0644, with the time since the start
+at which it was made. It is made anew each minute, by the clock that runs on
+during a suspend, and the service looks at that clock each five seconds. A
+reader who finds the report five minutes old looks once more seven seconds
+later, as the computer may have woken up just then, and only then says that
+the service does not run. A reader takes at most a mebibyte, to spare its
+memory where the file is no report. The report shows model and serial
+number, which sysfs shows to everyone too, so that the person finds the right
+disk.
+
+What this does not establish: disks fail without having said anything, and a
+disk's record is its own claim. Btrfs counts an error only when something reads
+the damaged block: no scrub runs.
+
+### Testing disk health
+
+The tests give made-up logs, registers and sysfs trees to the parsers, and a
+child that does not end to the service. `fixtures/health_vm.rs` boots td's
+kernel under td-vmm, whose NVMe and SATA disks then give made-up health
+(td-vmm/DESIGN.md, `--disk-health`), with a real RAID1 on the SATA disks: both
+sound, then a block damaged on one and read, then that disk taken away; one
+disk of the two with failing disks; an NVMe disk that never answers; and a SATA
+disk that says it is failing and then never gives its counts. The oracle is
+also the guest's `/init`, so it, td-init and td-disks must be static:
+
+```text
+RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" \
+  cargo build --release --target x86_64-unknown-linux-gnu --bins --example health-vm
+health-vm TD-VMM KERNEL TD-INIT TD-DISKS MKFS.BTRFS NEW-DIR
+```
+
+Every path is absolute, KERNEL is linux-x86-64's `bzImage`, and NEW-DIR, which
+keeps the logs, lies in `.td-build-cache/agent-scratch/`.
+
 ## Status
 
 `mount-all` and `apply` publish `/run/td-disks/status` (mode 0644):
@@ -547,11 +651,14 @@ with its UUID (and devid of count), and a note for each device that could
 not be read. `td-disks status` prints it for anyone, so the owner can find
 a disk's UUID without privilege. A row that the file has as `mounting` or
 as mounted is told by the kernel's mount table: `mounted` if it is there
-now, and `not mounted` if a mounted one is gone.
+now, and `not mounted` if a mounted one is gone. The disks' health follows
+("Disk health"), also where the `[volumes]` oneshot has not run, which the
+command then says and exits 1 for.
 
 ## Not in this increment
 
 Encrypted extra volumes, Btrfs subvolume selection, idmapped mounts for
 another system's UIDs, mounting a disk attached after boot without a
-consent (a later `apply` or reboot mounts it), fsck, and a compositor
+consent (a later `apply` or reboot mounts it), fsck, a scrub, a notice when
+a disk's health gets worse, and a compositor
 control.

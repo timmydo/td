@@ -7,6 +7,7 @@
 //! xxhash64 checksums and is as an older system made it, with its free space
 //! in cache files; the other is in partitions and has crc32c.
 
+#[path = "../../../../../../../td-disks/fixtures/raid1.rs"]
 mod raid1;
 
 use super::super::{self as boot, live};

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod data;
+pub mod health;
 pub mod media;
 pub mod probe;
 pub mod raw;
