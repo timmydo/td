@@ -69,6 +69,23 @@ impl fmt::Display for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
+fn sandbox_name(target: &str) -> bool {
+    target.len() <= 64
+        && target
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_lowercase)
+        && target
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c))
+}
+
+fn current_sandbox() -> Option<String> {
+    env::var("TD_SANDBOX")
+        .ok()
+        .filter(|name| sandbox_name(name))
+}
+
 fn run(admission: &impl Reservations) -> Result<()> {
     let mut args = env::args_os().skip(1);
     let command = args.next().ok_or(USAGE)?;
@@ -93,16 +110,7 @@ fn run(admission: &impl Reservations) -> Result<()> {
     let name = name.as_deref().and_then(|s|s.to_str()).filter(|s|td_mux_core::task(s)).ok_or("expected a task name of up to 32 ASCII letters, digits, -_. starting with a letter or digit")?;
     if let Some(target) = workspace {
         let target = target.to_str().ok_or(USAGE)?;
-        if target != "--here"
-            && (target.len() > 64
-                || !target
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_lowercase)
-                || !target
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c)))
-        {
+        if target != "--here" && !sandbox_name(target) {
             return Err("expected a td-sandbox name or --here".into());
         }
         return match command {

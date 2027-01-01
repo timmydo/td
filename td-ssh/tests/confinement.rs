@@ -1119,6 +1119,18 @@ fn the_jail_applies_its_steps_in_the_one_safe_order() {
     }
 }
 
+#[test]
+fn the_pty_device_is_only_a_test_dependency() {
+    let manifest = include_str!("../Cargo.toml");
+    let (production, tests) = manifest.split_once("[dev-dependencies]").unwrap();
+    assert!(!production.contains("td-pty"));
+    assert!(tests.lines().any(|l| l.starts_with("td-pty = ")));
+    let library = squeeze(&source(&tree().rs, "lib.rs"));
+    assert!(
+        library.contains(r#"#[forbid(unsafe_code)]#[path="../../td-pty/src/title.rs"]modtitle;"#)
+    );
+}
+
 /// Stage processes are only spawned through std's `Command`, over stdio, with no
 /// pre-exec hook on the path between them (DESIGN.md section 4).
 #[test]

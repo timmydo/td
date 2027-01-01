@@ -3,10 +3,10 @@
 td-pty is td's PTY: the `/dev/ptmx` device, a child started on its slave,
 the threads that carry the child's output, keyboard input and exit, and a
 foreground relay over this process's own terminal. It depends on nothing
-but `std`. td-term runs its shell through it, td-sandbox its relay and
-workspace entry, and td-init's secret-line and boot-menu tests, td-sh's
-job-control test and td-util's reset tests open real terminals with it, so
-none of them stages the UI toolkit for a terminal device.
+but `std`. td-term and td-mux run their shells through it, td-sandbox
+its relay and workspace entry. Tests of td-init, td-sh, td-ssh and
+td-util open real terminals with it. None of them stages the UI
+toolkit for a terminal device.
 
 `td-term/DESIGN.md` is the behavioural contract for the terminal these
 pieces serve: its bounds (§2: the keyboard-queue and PTY-output ceilings)
@@ -37,13 +37,21 @@ teardown path). The raw surface is `unsafe/td-pty.md`'s.
   test support, public because a consumer's tests are another crate and
   hidden from the crate's documentation. Which account, environment and
   command a terminal runs is its caller's policy, never this crate's.
+- `context` formats display hints for td-sh, td-mux, td-ssh and td-sandbox.
+  It reads the kernel hostname with an /etc/hostname fallback. It accepts
+  only bounded plain names in a prompt template and builds each OSC 2 in
+  fixed storage, replacing controls with spaces and stopping at 256 Unicode
+  scalars before the terminator. A label never selects an account, a
+  destination or a command. The static shell mounts `context.rs` and
+  `title.rs` by path. td-ssh mounts just `title.rs` for the OSC formatter.
 
 ## Invariants
 
 - `unsafe` is confined to the private `sys` module under `unsafe/td-pty.md`:
   three function-scoped allowances, one syscall instruction, one adoption
   site for the slave and one pre-exec hook; the crate root denies it and
-  is the module's only caller. The queue module has no raw boundary.
+  is the module's only caller. The queue, context and title modules
+  have no raw boundary.
 - The master is opened with `O_NOCTTY`; the slave is taken from it by
   descriptor, never by `/dev/pts` name; every published size is read back
   before it is trusted; a child's environment is exactly its caller's

@@ -12,11 +12,13 @@
 //! caller's policy (td-term/DESIGN.md), not this crate's. `RelayTerminal`
 //! puts this process's own terminal in raw mode for a foreground relay.
 //!
-//! td-term, td-sandbox, td-vmm-viewer and the PTY tests of td-init, td-sh and td-util
-//! share it. A terminal device needs no UI toolkit.
+//! td-term, td-mux, td-sandbox, td-vmm-viewer and the PTY tests of td-init,
+//! td-sh, td-ssh and td-util share it. A terminal device needs no UI toolkit.
 
+pub mod context;
 mod queue;
 mod sys;
+mod title;
 
 pub use queue::{InputQueue, MAX_INPUT_BYTES};
 

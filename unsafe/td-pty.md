@@ -12,21 +12,23 @@ adopts the slave descriptor `TIOCGPTPEER` installs into `OwnedFd`, and a
 third installs a PTY child's pre-exec hook. Safe `std` opens the master
 and owns every read, write, thread and close. No raw pointer or descriptor
 escapes the private module; the crate root denies `unsafe` and is the
-module's only caller, the bounded keyboard queue has no raw boundary, and
-the three allowances are the module's only ones. Other architectures are
-refused at compile time. The crate depends on nothing but `std`.
+module's only caller. The bounded keyboard queue, terminal context and
+title formatter have no raw boundary. The three allowances are the
+module's only ones. Other architectures are refused at compile time.
+The crate depends on nothing but `std`.
 
 The PTY is a crate of its own, apart from the toolkit
 (`unsafe/td-ui.md`), so that a program running a child on a terminal or
 a test needing a real one does not stage the UI toolkit for it. td-term,
-td-sandbox and td-vmm-viewer depend on td-pty, and so do the PTY tests of td-init
-(`unsafe/td-init.md`), td-sh (`unsafe/td-sh.md`) and td-util
-(`unsafe/td-util.md`) as a dev-dependency.
+td-mux, td-sandbox and td-vmm-viewer depend on td-pty. The PTY tests of
+td-init, td-sh, td-ssh and td-util use it as a dev-dependency. The
+shipped td-sh compiles only `context.rs` and `title.rs` by path, and
+td-ssh only `title.rs`. Neither takes this crate's device or session code.
 A consumer inherits the device through `Pty` and `window_size`, its
 child's session through `spawn` with `ChildCommand::leads_session`, and
 the relay through `RelayTerminal`, and nothing else; one that needs a
-raw surface of its own gets its own roster entry. td-term, td-sandbox and td-vmm-viewer
-forbid `unsafe`.
+raw surface of its own gets its own roster entry. td-term, td-mux,
+td-sandbox and td-vmm-viewer forbid `unsafe`.
 
 The ioctl callers are `Pty` and `window_size`, one wrapper
 per request and the request never a parameter: `unlock_pty` passes
@@ -72,8 +74,10 @@ that the crate root is its only caller, each device, session and relay
 wrapper at one site. The installer is called only under `leads_session`,
 the master is opened with `O_NOCTTY`, and every published size is read
 back. The tests also pin that the source is exactly the crate root, the
-queue and the raw module, and that the manifest and lock name no
-dependency. Kernel tests exercise a real PTY's unlock, peer, published
+queue, the context and title formatters and the raw module. The only
+`sys` in `context.rs` is in the procfs hostname path. The tests also
+pin that the manifest and lock name no dependency. Kernel tests
+exercise a real PTY's unlock, peer, published
 and read-back sizes, a child's view of them and of its session with and
 without `leads_session`, and the relay's exact restoration of terminal
 attributes.
@@ -97,7 +101,7 @@ The thread-bound guard attempts terminal restoration before mask restoration,
 even when the first operation fails; neither Send nor Sync is implemented.
 They add no allowance, instruction or adoption site. The raw-source
 fingerprint and inventory pin both wrappers and their sole caller, the
-crate root's `RelayTerminal`. td-sandbox and td-vmm-viewer
+crate root's `RelayTerminal`. td-mux, td-sandbox and td-vmm-viewer
 consume the relay through td-pty only.
 
 No mmap, ioctl beyond the five PTY and two termios requests, session call

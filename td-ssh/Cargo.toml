@@ -33,6 +33,7 @@ td-encoding = { path = "../td-encoding" }
 td-primitives = { path = "../td-primitives" }
 
 [dev-dependencies]
+td-pty = { path = "../td-pty" }
 td-source-scan = { path = "../td-source-scan" }
 
 [workspace]

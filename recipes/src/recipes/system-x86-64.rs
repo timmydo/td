@@ -5485,7 +5485,7 @@ fn build_profile(sys: &SystemDef) -> String {
     // The login shell (td-sh, invoked as `-sh` by td-login) sources this. We print
     // the banner HERE via a literal here-doc rather than leaning on a `login` motd feature
     // — td-login has none, by design: printing files at a console is not the job of the
-    // program that hands out credentials — and set a sane PATH/PS1.
+    // program that hands out credentials — and set the login PATH.
     let mut s = String::new();
     // Just /bin — the store-native symlink farm. There is no /usr or /sbin in this image
     // (every /bin entry resolves into /td/store), so keep PATH honest and minimal. A
@@ -5499,7 +5499,6 @@ fn build_profile(sys: &SystemDef) -> String {
     if !sys.desktop() {
         // A server's login shells are td-sshd's sessions: no compositor
         // runtime to name, no greeter to report and no session to park.
-        s.push_str("export PS1='\\u@\\h:\\w\\$ '\n");
         s.push_str("cat <<'__TD_MOTD__'\n");
         s.push_str(sys.motd);
         if !sys.motd.ends_with('\n') {
@@ -5510,7 +5509,6 @@ fn build_profile(sys: &SystemDef) -> String {
     }
     s.push_str(&format!("export XDG_RUNTIME_DIR=/run/user/{UI_UID}\n"));
     s.push_str(&format!("export WAYLAND_DISPLAY={WAYLAND_SOCKET}\n"));
-    s.push_str("export PS1='\\u@\\h:\\w\\$ '\n");
     s.push_str(&format!(
         "if /bin/grep -q -F '{BOOT_FAIL_TARGET_CMDLINE_TOKEN}' /proc/cmdline; then \
          exec /bin/sh -c 'cd / \
@@ -21053,6 +21051,14 @@ mod server_tests {
                 sys.stem
             );
             assert!(profile_inputs(sys, &["td-mux"]).contains(&"td-mux"));
+        }
+    }
+
+    #[test]
+    fn login_profiles_preserve_the_shells_session_prompt() {
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE, &MAIL] {
+            let profile = build_profile(sys);
+            assert!(!profile.contains("PS1"), "{}", sys.stem);
         }
     }
 

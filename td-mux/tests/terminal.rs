@@ -70,19 +70,29 @@ impl Home {
         self.launch(std::path::Path::new(EXE), args)
     }
     fn launch(&self, program: &std::path::Path, args: &[&str]) -> Client {
+        self.launch_with(program, args, &[])
+    }
+    fn launch_with(
+        &self,
+        program: &std::path::Path,
+        args: &[&str],
+        labels: &[(&str, &str)],
+    ) -> Client {
         let pty = Pty::open().unwrap();
         pty.resize(24, 80).unwrap();
+        let mut environment = vec![
+            ("HOME", self.0.to_str().unwrap()),
+            ("TERM", "td-term"),
+            ("MUX_OUTER", "not-for-shell"),
+        ];
+        environment.extend_from_slice(labels);
         let child = td_pty::spawn(
             &ChildCommand {
                 program: program.into(),
                 arguments: args.iter().map(Into::into).collect(),
                 leads_session: true,
             },
-            &[
-                ("HOME", self.0.to_str().unwrap()),
-                ("TERM", "td-term"),
-                ("MUX_OUTER", "not-for-shell"),
-            ],
+            &environment,
             self.0.path(),
             pty.peer().unwrap(),
         )
@@ -202,10 +212,12 @@ fn console_lists_and_attaches_without_a_tty_and_cannot_stop_the_owner() {
     });
     let input = peer.stdin.as_mut().unwrap();
     input.write_all(b"G\0\x04\0\x20\0\x60").unwrap();
-    let command = b"value=live; echo console-$value\r";
+    let command = b"value=live; printf '\\033]2;inner\\007'; echo console-$value\r";
     input.write_all(&[b'K', 0, command.len() as u8]).unwrap();
     input.write_all(command).unwrap();
-    assert_eq!(rx.recv_timeout(WAIT).unwrap().first(), Some(&b'+'));
+    let display = rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(display.first(), Some(&b'+'));
+    assert!(!display.windows(2).any(|p| p == b"\x1b]"));
     input.write_all(b"K\0\x01\x1dK\0\x01d").unwrap();
     peer.wait().unwrap();
     home.wait_for("demo\tdetached\n");
@@ -214,6 +226,49 @@ fn console_lists_and_attaches_without_a_tty_and_cannot_stop_the_owner() {
     again.await_output("resumed-live");
     again.send(b"exit\r");
     again.wait();
+}
+
+#[test]
+fn title_only_output_is_composed_and_replayed_even_on_a_take_with_another_target() {
+    let home = Home::new();
+    let mut first = home.client(&["new", "demo", "--here"]);
+    first.await_output(td_mux_core::ENTER);
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let title = format!("\x1b]2;{} [mux demo] · editing\x07", host.trim_end());
+    first.send(b"/bin/sh -c 'printf \"\\033]2;editing\\007\"; read result'\r");
+    first.await_output(&title);
+    let mut second = home.client(&["open", "demo", "elsewhere"]);
+    second.await_output(&title);
+    assert!(first.wait().success());
+    second.send(b"\x1dd");
+    assert!(second.wait().success());
+    home.wait_for("demo\tdetached\n");
+    let mut third = home.client(&["attach", "demo"]);
+    third.await_output(&title);
+    third.send(b"ok\rexit 0\r");
+    assert!(third.wait().success());
+}
+
+#[test]
+fn here_keeps_the_sandbox_but_an_ssh_label_belongs_to_its_attachment() {
+    let home = Home::new();
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let prefix = format!("\x1b]2;{} [mux demo] [sandbox tools]", host.trim_end());
+    let mut first = home.launch_with(
+        EXE.as_ref(),
+        &["new", "demo", "--here"],
+        &[("TD_SANDBOX", "tools"), ("SSH_TTY", "/dev/pts/7")],
+    );
+    first.await_output(&format!("{prefix} [ssh]"));
+    first.send(b"echo where-$TD_SANDBOX-$TD_MUX-$SSH_TTY-end\r");
+    first.await_output("where-tools-demo--end");
+    first.send(b"/bin/sh -c 'printf \"\\033]0;building\\007\"; read result'\r");
+    first.await_output(&format!("{prefix} [ssh] · building\x07"));
+    let mut local = home.client(&["open", "demo", "different"]);
+    local.await_output(&format!("{prefix} · building\x07"));
+    assert!(first.wait().success());
+    local.send(b"ok\rexit 0\r");
+    assert!(local.wait().success());
 }
 
 #[test]
@@ -335,7 +390,7 @@ fn open_asks_an_owner_that_does_not_know_the_request_to_detach_first() {
     let mut client = home.client(&["open", "demo", "--here"]);
     client.await_output("old owner");
     assert!(client.wait().success());
-    assert_eq!(served.join().unwrap(), b"TDA");
+    assert_eq!(served.join().unwrap(), b"tTDA");
 }
 
 #[test]
@@ -486,7 +541,8 @@ fn reattach_after_losing_a_real_ssh_connection() {
         )
     };
     let mut start = launch("exec ./mux new demo --here");
-    start.await_output(td_mux_core::ENTER);
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    start.await_output(&format!("\x1b]2;{} [mux demo] [ssh]", host.trim_end()));
     start.send(b"value=connected; echo ssh-$value\r");
     start.await_output("ssh-connected");
     start.child.kill().unwrap();

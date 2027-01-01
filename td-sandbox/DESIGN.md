@@ -468,7 +468,8 @@ immutable entry ends. The entry sends an empty first frame once its
 command runs. A connection that ends before that frame is a launch that
 never started, and one that ends before its exit frame a session that
 ended unreported: td-sandbox says so and names
-`/var/log/svc/workspace-intake.log`, where root reports both. td-sandbox
+`/var/log/svc/workspace-intake.log`, where root reports both. This
+includes a disconnect while sending the initial PTY context. td-sandbox
 shares its intake socket transport with td-agent
 (`engine/src/workspace_intake.rs`), with bounded dialing and writes, and
 waits at most two minutes for a launch's answer and ten for any other,
@@ -484,11 +485,28 @@ sessions receive neither hint from the relay. The workspace's generic
 /dev/tty (5,0) refers to that session's terminal, not the host's. PID 1
 and the relay entry have no controlling terminal.
 
+For a PTY the CLI sends one context frame (kind 7) immediately after
+`ok`, before input and resize. Its payload is `NAME TASK SSH` with
+single ASCII spaces, an empty task when outside td-mux and a final
+`0` or `1`. The entry reads at most 99 bytes and checks the sandbox
+name, the optional 32-byte mux name and the flag before spawning.
+Only these display hints enter the environment as `TD_SANDBOX`,
+optional `TD_MUX` and, for an SSH login, `TD_SSH=1`. No SSH addresses
+or shell code cross the relay. The labels have no bearing on the
+account or grants. Pipe sessions omit the frame and the hints.
+
+On td-term the entry sends an initial OSC 2 naming the machine, labels
+and program after the empty startup frame. Native td-sh sets its own
+prompt and updates the title. For the runtime's `/bin/sh -i`, the entry
+supplies the same labels in a plain Bash prompt. Bash can export this
+template to nested shells with different color settings.
+
 The duplex relay has a one-byte kind and little-endian u32 length, capped at
 8192 bytes, with bounded 128-frame queues per reader/writer. A CLI session
 shares one reservation allowance among its launch and the workers producing
 owned frame payloads. The jailed entry supplies its own allowance for
-received frames. Empty frames require no reservation. Inbound kinds are input, resize
+received frames. Empty frames require no reservation. After PTY context,
+inbound kinds are input, resize
 (exactly four bytes, positive u16 rows/columns) and EOF (empty). Outbound kinds
 are stdout, stderr and exit (exactly one byte). Framing and payload shape are
 validated; no message chooses a host operation beyond terminal output. PTY

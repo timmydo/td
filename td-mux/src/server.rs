@@ -20,6 +20,7 @@ use std::{
 };
 use td_alloc::Reservations;
 use td_mux_core::{Grid, BLANK};
+use td_pty::context::{self, Context, Title};
 use td_pty::{ChildCommand, Input, Output, Pty};
 use td_vt::vt::{Cell, Terminal};
 
@@ -76,6 +77,7 @@ impl Drop for Shell {
 
 struct Session {
     shell: Shell,
+    title: String,
     pty: Pty,
     model: Terminal,
     input: Arc<Input>,
@@ -107,16 +109,37 @@ impl Session {
         let cmd = command(admission, target)?;
         let home = home.to_str().ok_or("non-UTF-8 home")?;
         let path = search_path(admission, home)?;
-        let environment = [
-            ("HOME", home),
-            ("PATH", path.as_str()),
-            ("TERM", "td-term"),
-            ("TERMINFO", "/etc/terminfo"),
-            ("COLORTERM", "truecolor"),
-            ("LANG", "C.UTF-8"),
-            (crate::INSIDE, name),
-        ];
+        let inherited = crate::current_sandbox();
+        let sandbox = if target == "--here" {
+            inherited.as_deref()
+        } else {
+            Some(target)
+        };
+        let mut storage = [0; 65];
+        let host = context::hostname(&mut storage);
+        let labels = Context {
+            ssh: false,
+            mux: Some(name),
+            sandbox,
+        };
+        let title = td_alloc::format_in(admission, format_args!("{host}{labels}"))
+            .map_err(|_| "session title refused")?;
+        let mut environment = td_alloc::copy_vec(
+            admission,
+            &[
+                ("HOME", home),
+                ("PATH", path.as_str()),
+                ("TERM", "td-term"),
+                ("TERMINFO", "/etc/terminfo"),
+                ("COLORTERM", "truecolor"),
+                ("LANG", "C.UTF-8"),
+                (crate::INSIDE, name),
+            ],
+        )?;
         let directory = if target == "--here" {
+            if let Some(name) = sandbox {
+                td_alloc::push_in(admission, &mut environment, ("TD_SANDBOX", name))?;
+            }
             Path::new(".")
         } else {
             Path::new(home)
@@ -133,6 +156,7 @@ impl Session {
         let _writer = td_pty::spawn_writer(pty.master().try_clone()?, Arc::clone(&input))?;
         Ok(Self {
             shell,
+            title,
             pty,
             model,
             input,
@@ -260,8 +284,27 @@ fn stalled(e: &io::Error) -> bool {
     )
 }
 
+/// A shell may already name this exact session. Keep the owner's prefix
+/// for applications with their own titles and for a shell on another host.
+fn window_title(prefix: &str, child: Option<&str>, remote: bool) -> Title {
+    let ssh = if remote { " [ssh]" } else { "" };
+    let child = child.unwrap_or_default();
+    if let Some(tail) = child
+        .strip_prefix(prefix)
+        .filter(|s| s.is_empty() || s.starts_with(" · ") || s.starts_with(" [sandbox "))
+    {
+        Title::new(format_args!("{prefix}{ssh}{tail}"))
+    } else if child.is_empty() {
+        Title::new(format_args!("{prefix}{ssh}"))
+    } else {
+        Title::new(format_args!("{prefix}{ssh} · {child}"))
+    }
+}
+
 struct Attachment {
     stream: UnixStream,
+    titles: wire::Titles,
+    shown: Option<Title>,
     packet: wire::Packet,
     frame: Frame,
     next_paint: Instant,
@@ -279,9 +322,11 @@ impl Drop for Attachment {
 }
 
 impl Attachment {
-    fn open(stream: UnixStream) -> Result<Self> {
+    fn open(stream: UnixStream, titles: wire::Titles) -> Result<Self> {
         let mut current = Self {
             stream,
+            titles,
+            shown: None,
             packet: wire::Packet::new(),
             frame: Frame::new(),
             next_paint: Instant::now(),
@@ -378,6 +423,17 @@ impl Attachment {
                 self.full,
                 self.back,
             )?;
+            if self.titles != wire::Titles::Off {
+                let title = window_title(
+                    &session.title,
+                    session.model.title(),
+                    self.titles == wire::Titles::Ssh,
+                );
+                if self.full || self.shown.as_ref().map(Title::sequence) != Some(title.sequence()) {
+                    td_alloc::push_str_in(admission, &mut self.frame.text, title.sequence())?;
+                    self.shown = Some(title);
+                }
+            }
             if session.model.take_bell() {
                 td_alloc::push_str_in(admission, &mut self.frame.text, "\x07")?;
             }
@@ -438,19 +494,19 @@ fn request(
     client: &mut Option<Attachment>,
 ) -> Result<Option<UnixStream>> {
     match wire::receive(&mut stream, Duration::from_millis(100))? {
-        (b'A', Some(_)) if client.is_some() => stream.write_all(b"B")?,
-        (b'A' | b'T', Some(size)) => {
+        (b'A', Some(_), _) if client.is_some() => stream.write_all(b"B")?,
+        (b'A' | b'T', Some(size), titles) => {
             // Only `T` finds one here. It is told, so that its command ends.
             end(admission, session, client, wire::TAKEN);
             session.set_grid(admission, size)?;
-            *client = Some(Attachment::open(stream)?);
+            *client = Some(Attachment::open(stream, titles)?);
         }
-        (b'L', None) => stream.write_all(if client.is_some() { b"A" } else { b"D" })?,
-        (b'D', None) => {
+        (b'L', None, _) => stream.write_all(if client.is_some() { b"A" } else { b"D" })?,
+        (b'D', None, _) => {
             end(admission, session, client, wire::DONE);
             stream.write_all(b"+")?;
         }
-        (b'S', None) => return Ok(Some(stream)),
+        (b'S', None, _) => return Ok(Some(stream)),
         _ => return Err("unknown request".into()),
     }
     Ok(None)
@@ -546,7 +602,7 @@ fn run(
 pub fn start(admission: &impl Reservations, name: &str, target: &str) -> Result<()> {
     let mut initial = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     initial.peer_addr()?;
-    let (b'A', Some(size)) = wire::receive(&mut initial, Duration::from_secs(6))? else {
+    let (b'A', Some(size), titles) = wire::receive(&mut initial, Duration::from_secs(6))? else {
         return Err("missing initial grid".into());
     };
     let dir = Directory::open(name).inspect_err(|e| {
@@ -568,7 +624,12 @@ pub fn start(admission: &impl Reservations, name: &str, target: &str) -> Result<
     })?;
     // Even if the initiating SSH connection vanished after the launch, the
     // operator can find the task with list and attach to the original shell.
-    run(admission, endpoint, session, Attachment::open(initial).ok())
+    run(
+        admission,
+        endpoint,
+        session,
+        Attachment::open(initial, titles).ok(),
+    )
 }
 
 #[cfg(test)]
@@ -576,6 +637,29 @@ pub fn start(admission: &impl Reservations, name: &str, target: &str) -> Result<
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn keep_one_session_prefix_and_only_title_text_from_the_child() {
+        let prefix = "box [mux build] [sandbox tools]";
+        for (child, expected) in [
+            (None, ""),
+            (Some(prefix), ""),
+            (
+                Some("box [mux build] [sandbox tools] · sh · ~"),
+                " · sh · ~",
+            ),
+            (
+                Some("remote [ssh] · make · ~/td"),
+                " · remote [ssh] · make · ~/td",
+            ),
+            (Some("x\x00\x01\x02\x07\x1b]52;"), " · x     ]52;"),
+        ] {
+            assert_eq!(
+                window_title(prefix, child, false).sequence(),
+                format!("\x1b]2;{prefix}{expected}\x07"),
+            );
+        }
+    }
 
     #[test]
     fn shell_has_only_fixed_launcher_arguments_and_admits_storage_before_spawn() {
@@ -683,7 +767,7 @@ mod pressure {
             Session::launch(&admission, home.path(), "work", "--here", Grid::new(24, 80)).unwrap();
         task.feed(b"parting");
         let (stream, mut observer) = UnixStream::pair().unwrap();
-        let mut view = Attachment::open(stream).unwrap();
+        let mut view = Attachment::open(stream, wire::Titles::Off).unwrap();
         view.frame.text = "x".repeat(2 * 1024 * 1024);
         view.frame.send(&mut view.stream).unwrap();
         view.next_paint = Instant::now() + Duration::from_secs(10);

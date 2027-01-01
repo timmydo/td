@@ -167,6 +167,30 @@ entry offers the title as the status line, `hs` with `tsl` (`OSC 2 ;`),
 `fsl` (ST) and `dsl` (an empty title), for programs that ask for one
 before titling a window, as tmux's set-titles does.
 
+On an interactive `TERM=td-term` terminal, td-sh sets OSC 2 at the
+primary prompt and before each foreground pipeline entered there. For
+example, `builder [mux issue-42] [sandbox tools] · cargo · ~/src/td`
+shows where the command runs and what is running. The shell takes the
+basename of the first literal command word, omits assignments and
+arguments, and uses `sh` at rest or when the command is computed. A
+program can set its own title until the shell next writes one. A
+[mux viewer](../td-mux/DESIGN.md#ownership-and-transport) keeps its
+session labels alongside the inner title. These are display hints.
+Any program writing to the PTY can change the title.
+
+The default prompt shows the account and full machine name, applicable
+`[ssh]`, `[mux TASK]` and `[sandbox NAME]` labels, the logical directory
+with home abbreviated to `~`, and the effective uid's `$` or `#`.
+The labels remain readable without color. A nonempty `NO_COLOR`
+suppresses the default colors. Each shell picks its own default after the login
+profiles run, leaving an inherited or profile-defined `PS1` alone.
+The system profile does not export the shell's default prompt.
+The default captures the labels at startup. Each title update reads
+the current shell variables, including `SSH_TTY`, `SSH_CONNECTION` and
+the sandbox relay's `TD_SSH`.
+Title updates and the primary prompt mark are independent of `PS1`.
+They go only to the line editor's terminal, never to a pipe or file.
+
 `OSC 8 ; params ; URI` makes the cells written after it the link's, until
 an OSC 8 with an empty URI ends it, as does one whose URI is longer than
 2 KiB or holds anything but printable ASCII; an erase drops a cell's link
@@ -1066,6 +1090,7 @@ spell the query, or whose wrap has gone (`Terminal::still_matches`), is
 dropped; a clear that renumbers history or a switch of screen drops it and
 the last place too, since both name a line of text that went.
 
+td-sh marks the start of each primary prompt on td-term with OSC 133;A.
 A shell that marks where its prompt starts with OSC 133;A, with or
 without parameters (foot's shell integration), marks the next cell
 written (`Attributes::prompt`); no other OSC 133 mark is kept. Writing

@@ -29,6 +29,14 @@ Or run `td-mux new issue-42 tools` locally. This attaches to an interactive
 `/bin/td-sandbox shell tools`. A missing profile, launcher or permission
 fails the task. td-mux never creates the profile or changes a grant.
 
+In td-term the title names the machine, task and sandbox, followed by
+`[ssh]` for a remote viewer and the inner program's title. For example,
+`builder [mux issue-42] [sandbox tools] [ssh] · cargo · ~/src/td`.
+Attaching from a different terminal changes the viewer's SSH label.
+The task keeps the sandbox where it started, even if a later `open`
+names a different one. Treat these labels as hints. The shell or a
+program running in it can supply arbitrary text.
+
 Inside the workspace select the clone and verify the starting revision.
 For example, after entering a disposable clone with a populated
 `origin/main` ref, run the following commands.
@@ -194,8 +202,9 @@ Provide Linux devpts, procfs, a local Unix-socket capable filesystem and
 the td-term terminfo entry for full-screen programs. The launch environment
 contains only HOME, PATH (`/bin:/usr/bin:$HOME/.local/bin`, without the
 last entry for a home that is `/`, not absolute or holds a `:`), TERM
-(`td-term`), TERMINFO (`/etc/terminfo`), COLORTERM, LANG and TD_MUX. Configure
-other tools interactively.
+(`td-term`), TERMINFO (`/etc/terminfo`), COLORTERM, LANG and TD_MUX.
+When started inside a sandbox, `--here` also keeps the validated
+`TD_SANDBOX` label. Configure other tools interactively.
 
 ## Ownership and transport
 
@@ -222,8 +231,11 @@ contains version 1, the operation and two big-endian u16 dimensions for
 attach and take (both zero for controls). A take ends the attachment there
 is, as a detach does, within a second even if its viewer reads nothing. The
 owner is the td-mux that started the session, so one from an earlier
-version can still run: it hangs up on a take, and `open` then sends it a
-detach and an attach. The one-byte reply precedes any display
+version can still run. A td-term viewer requests titles with lowercase
+`a` (attach) or `t` (take), setting the high bit for an SSH viewer.
+An owner that hangs up on either is asked again with ordinary uppercase
+`A` or `T`. If it also hangs up on a take, `open` sends a detach and an
+attach. The one-byte reply precedes any display
 updates. A launch refusal instead returns `!` and a 96-byte space-padded
 ASCII diagnostic. A keyboard or display control event has an opcode and big-endian
 u16 byte count, capped at 4096. Incomplete events stay private to one
@@ -241,10 +253,15 @@ Grid sizes default to 24 by 80 for missing dimensions and are the viewer's
 up to 1,024 rows, 2,048 columns and the model's 1,048,576 cells; the
 storage is by the grid in use. Resize applies only to the inner PTY. Reattachment draws
 the current screen from cells, then only changed rows, at most one pending
-frame per task. The model answers terminal queries. Only generated
-cursor, mode and style operations, the bell and printable characters reach
-the viewer. Clipboard writes, hyperlink targets, window titles and raw
-escape streams stay out of the redraw. The model's single-scalar cells
+frame per task. The model answers terminal queries. The redraw contains
+only generated cursor, mode and style operations, the bell and printable
+characters. Clipboard writes, hyperlink targets and raw escape streams
+stay out of it. For a viewer that requested titles, the owner also emits
+a bounded OSC 2 on a full redraw or a change, including a title change
+without a cell change. It combines the launch labels and viewer's SSH
+flag with the model's filtered title, eliding a repeated session prefix.
+The browser console and ordinary uppercase attachments receive no OSC.
+The model's single-scalar cells
 can differ from a viewer's treatment of wide or combining characters.
 A row that goes on at the next is drawn so that the viewer's terminal
 wraps it there and copies the rows as one line. Not so on a grid of 2,048

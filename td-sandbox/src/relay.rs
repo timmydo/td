@@ -11,6 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+use td_pty::context::{self, Context, Title};
 use td_pty::{ChildCommand, Pty, RelayTerminal};
 
 struct Running(Child);
@@ -41,11 +42,23 @@ pub fn outside(
     mut channel: UnixStream,
     stdin: impl Read + AsFd + Send + 'static,
     marker: &File,
-    terminal: bool,
+    pty_sandbox: Option<&str>,
     banner: Option<String>,
     layout_lock: td_fs::HeldLock,
 ) -> io::Result<u8> {
-    let mut terminal = if terminal {
+    let mut terminal = if let Some(name) = pty_sandbox {
+        let mux = std::env::var("TD_MUX").ok();
+        let ssh = context::via_ssh(std::env::var_os);
+        wire::send_context(&mut channel, name, mux.as_deref(), ssh).map_err(|e| {
+            match e.kind() {
+                io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::WriteZero => ended(&admission, false),
+                _ => e,
+            }
+        })?;
         Some(RelayTerminal::enter(File::from(
             stdin.as_fd().try_clone_to_owned()?,
         ))?)
@@ -377,6 +390,23 @@ fn drain<W>(to: &Output<W>, pumps: Vec<Pump>) -> io::Result<()> {
     Ok(())
 }
 
+fn add_variable(
+    admission: &impl td_alloc::Reservations,
+    environment: &mut Vec<(OsString, OsString)>,
+    key: &str,
+    value: &str,
+) -> io::Result<()> {
+    let pair = (
+        td_alloc::string_in(admission, key)
+            .map_err(crate::refused)?
+            .into(),
+        td_alloc::string_in(admission, value)
+            .map_err(crate::refused)?
+            .into(),
+    );
+    td_alloc::push_in(admission, environment, pair).map_err(crate::refused)
+}
+
 fn add_td_term_environment(
     admission: &impl td_alloc::Reservations,
     environment: &mut Vec<(OsString, OsString)>,
@@ -385,18 +415,48 @@ fn add_td_term_environment(
 ) -> io::Result<()> {
     if terminal && term == "td-term" {
         for (key, value) in [("COLORTERM", "truecolor"), ("TERMINFO", "/etc/terminfo")] {
-            let pair = (
-                td_alloc::string_in(admission, key)
-                    .map_err(crate::refused)?
-                    .into(),
-                td_alloc::string_in(admission, value)
-                    .map_err(crate::refused)?
-                    .into(),
-            );
-            td_alloc::push_in(admission, environment, pair).map_err(crate::refused)?;
+            add_variable(admission, environment, key, value)?;
         }
     }
     Ok(())
+}
+
+fn terminal_context(
+    admission: &impl td_alloc::Reservations,
+    environment: &mut Vec<(OsString, OsString)>,
+    labels: Context<'_>,
+    term: &OsStr,
+    program: &Path,
+    args: &[OsString],
+) -> io::Result<Option<Title>> {
+    for (key, value) in [
+        ("TD_SANDBOX", labels.sandbox),
+        ("TD_MUX", labels.mux),
+        ("TD_SSH", labels.ssh.then_some("1")),
+    ] {
+        if let Some(value) = value {
+            add_variable(admission, environment, key, value)?;
+        }
+    }
+    // The runtime's /bin/sh is Bash. Root passes native td-sh by its
+    // canonical path and it builds its own prompt from the labels.
+    let td = term == "td-term";
+    if program == Path::new("/bin/sh") && matches!(args, [arg] if arg == "-i") {
+        // Bash can export the inherited template to shells on other terminals.
+        let mut storage = [0; context::PROMPT_BYTES];
+        let ps1 = td_alloc::format_into(&mut storage, format_args!("{}", labels.prompt(false)))
+            .map_err(|_| io::Error::other("terminal prompt too long"))?;
+        add_variable(admission, environment, "PS1", ps1)?;
+    }
+    if !td {
+        return Ok(None);
+    }
+    let mut storage = [0; 65];
+    let host = context::hostname(&mut storage);
+    let activity = program.file_name().and_then(OsStr::to_str).unwrap_or("?");
+    Ok(Some(Title::new(format_args!(
+        "{host}{labels} · {activity}"
+    ))))
 }
 
 pub fn inside(admission: td_alloc::Alloc, arguments: Vec<OsString>) -> io::Result<u8> {
@@ -428,6 +488,13 @@ pub fn inside(admission: td_alloc::Alloc, arguments: Vec<OsString>) -> io::Resul
     let mut environment: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     environment.retain(|(k, _)| k != "PATH" && k != "TERM");
     add_td_term_environment(&admission, &mut environment, terminal, &term)?;
+    let title = if terminal {
+        let mut storage = [0; wire::CONTEXT_BYTES];
+        let labels = wire::read_context(&mut io::stdin().lock(), &mut storage)?;
+        terminal_context(&admission, &mut environment, labels, &term, &program, &args)?
+    } else {
+        None
+    };
     environment.extend([("PATH".into(), path), ("TERM".into(), term)]);
     for ca in ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"] {
         if Path::new(ca).is_file() {
@@ -472,6 +539,9 @@ pub fn inside(admission: td_alloc::Alloc, arguments: Vec<OsString>) -> io::Resul
             .map_err(err)?,
         );
         output(&output_channel, wire::OUTPUT, &[])?;
+        if let Some(title) = title {
+            output(&output_channel, wire::OUTPUT, title.sequence().as_bytes())?;
+        }
         input = Some(Box::new(pty.master().try_clone()?));
         pumps.push(pump(
             pty.master().try_clone()?,
@@ -598,6 +668,31 @@ mod tests {
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
     #[test]
+    fn losing_the_jail_before_the_context_frame_names_the_intake_log() -> io::Result<()> {
+        let (ours, peer) = UnixStream::pair()?;
+        drop(peer);
+        let root = td_fs::TempDir::new("sandbox-context")?;
+        let marker = File::create(root.join("marker"))?;
+        let layout = td_fs::HeldLock::new(File::create(root.join("layout"))?);
+        let budget = td_alloc::Budget::with_reservation_limit(usize::MAX, usize::MAX)
+            .map_err(crate::refused)?;
+        let error = outside(
+            budget,
+            ours,
+            File::open("/dev/null")?,
+            &marker,
+            Some("tools"),
+            None,
+            layout,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}");
+        assert!(error.to_string().contains("did not start"));
+        assert!(error.to_string().contains(crate::intake::LOG));
+        Ok(())
+    }
+
+    #[test]
     fn outside_returns_a_worker_refusal_and_preserves_eof_on_diagnostic_refusal() -> io::Result<()>
     {
         let (ours, mut peer) = UnixStream::pair()?;
@@ -616,7 +711,7 @@ mod tests {
             ours,
             File::open("/dev/null")?,
             &marker,
-            false,
+            None,
             None,
             layout,
         );
@@ -652,6 +747,67 @@ mod tests {
             Some(io::ErrorKind::OutOfMemory)
         );
         assert!(rx.recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_pty_labels_and_a_runtime_shell_prompt_enter_the_environment() -> io::Result<()> {
+        let labels = Context {
+            ssh: true,
+            mux: Some("work"),
+            sandbox: Some("tools"),
+        };
+        let mut env = Vec::new();
+        let term = OsStr::new("td-term");
+        let tool = Path::new("/bin/tool");
+        let refused = terminal_context(&td_alloc::Alloc::new(0), &mut env, labels, term, tool, &[]);
+        assert_eq!(
+            refused.err().map(|e| e.kind()),
+            Some(io::ErrorKind::OutOfMemory)
+        );
+        assert!(env.is_empty());
+        let title = terminal_context(&UNLIMITED, &mut env, labels, term, tool, &[])?.unwrap();
+        assert!(title
+            .sequence()
+            .ends_with(" [ssh] [mux work] [sandbox tools] · tool\x07"));
+        assert_eq!(
+            env,
+            [
+                ("TD_SANDBOX".into(), "tools".into()),
+                ("TD_MUX".into(), "work".into()),
+                ("TD_SSH".into(), "1".into()),
+            ]
+        );
+        env.clear();
+        let shell = Path::new("/bin/sh");
+        terminal_context(
+            &UNLIMITED,
+            &mut env,
+            labels,
+            term,
+            shell,
+            &["-c".into(), "echo".into()],
+        )?;
+        assert!(!env.iter().any(|(key, _)| key == "PS1"));
+        for (terminal, titled) in [(term, true), (OsStr::new("dumb"), false)] {
+            env.clear();
+            let title = terminal_context(
+                &UNLIMITED,
+                &mut env,
+                labels,
+                terminal,
+                shell,
+                &["-i".into()],
+            )?;
+            assert_eq!(title.is_some(), titled);
+            assert_eq!(
+                env.last(),
+                Some(&(
+                    "PS1".into(),
+                    r"\u@\H [ssh] [mux work] [sandbox tools] \w\$ ".into()
+                ))
+            );
+        }
         Ok(())
     }
 

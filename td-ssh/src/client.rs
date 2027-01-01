@@ -2593,6 +2593,18 @@ fn session_loop(line: Line, plan: &Plan, guard: Option<TerminalGuard>) -> Result
     let stdin_is_tty = !stdin_null && sys::is_terminal(io::stdin());
     let tty = decide_tty(invocation, options, stdin_is_tty);
     let want_tty = !no_session && tty.request;
+    let term = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_string());
+    // An authenticated destination for peers whose shells never set a
+    // title. Do this before their first byte and only on the initial line.
+    if want_tty
+        && stdin_is_tty
+        && guard.is_none()
+        && term == "td-term"
+        && sys::is_terminal(io::stdout())
+    {
+        let title = crate::title::Title::new(format_args!("{} [ssh]", plan.called));
+        let _ = primary_output(title.sequence());
+    }
     if !no_session && tty.no_terminal {
         logger.info("Pseudo-terminal will not be allocated because stdin is not a terminal.");
     }
@@ -2685,7 +2697,7 @@ fn session_loop(line: Line, plan: &Plan, guard: Option<TerminalGuard>) -> Result
         stdin_null,
         command: invocation.command.clone(),
         env: send_env,
-        term: std::env::var("TERM").unwrap_or_else(|_| "dumb".to_string()),
+        term,
         size,
         pending: VecDeque::new(),
         stdout_broken: false,

@@ -3621,7 +3621,7 @@ fn file_writing_case_does_not_pollute_cwd() -> Result<(), Box<dyn std::error::Er
 ///
 /// This is the mechanism the image's greeter turns on: `td-login` execs the shell
 /// with `argv[0]` set to `-sh`, and `/etc/profile` is what prints the greeter
-/// marker, parks a boot-fail target and exports `PS1`/`XDG_RUNTIME_DIR`. A shell
+/// marker, parks a boot-fail target and exports `XDG_RUNTIME_DIR`. A shell
 /// that ignores the convention starts a session with none of it, and nothing
 /// about that failure mentions profiles — the boot simply never says it reached
 /// the greeter.

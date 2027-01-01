@@ -181,6 +181,174 @@ struct Fixture {
     directory: td_fs::TempDir,
 }
 
+#[test]
+fn terminal_context_stays_out_of_redirected_streams() -> Result<(), Box<dyn std::error::Error>> {
+    let terminal = pty::Pty::open()?;
+    let slave = terminal.peer()?;
+    terminal.master().write_all(b"echo piped\nexit 0\n")?;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+        .env_clear()
+        .env("HISTFILE", "")
+        .env("TERM", "td-term")
+        .stdin(slave)
+        .output()?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"piped\n");
+    assert!(!output.stderr.contains(&0x1b), "{:?}", output.stderr);
+    Ok(())
+}
+
+#[test]
+fn terminal_context_uses_the_profile_and_each_childs_own_terminal(
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MARK: &[u8] = b"\x1b]133;A\x07";
+    const COLOR: &str = "\x1b[1;36m";
+    let mut shell = interactive(":")?;
+    let profile = shell.directory.join(".profile");
+    // Leave the choice to this shell even if the test host has an /etc/profile.
+    let defaults = "unset PS1 NO_COLOR\nexport TERM=td-term\n";
+    std::fs::write(&profile, format!("{defaults}NO_COLOR=1\nTD_SSH=1\n"))?;
+    shell.say("HOME=$PWD ./child -l")?;
+    shell.transcript.until(MARK);
+    shell.say("exit 0")?;
+    let plain = String::from_utf8(shell.transcript.through(PASTE_MARKS_OFF))?;
+    assert!(
+        plain.contains('@') && plain.contains("[ssh]") && !plain.contains(COLOR),
+        "{plain:?}"
+    );
+    shell.transcript.until(b"PROMPT ");
+
+    std::fs::write(&profile, format!("{defaults}PS1='from profile '\n"))?;
+    shell.say("HOME=$PWD ./child -l")?;
+    shell.transcript.until(MARK);
+    shell.transcript.until(b"from profile ");
+    shell.say("exit 0")?;
+    shell.transcript.until(b"PROMPT ");
+
+    std::fs::write(&profile, defaults)?;
+    shell.say("HOME=$PWD ./child -l")?;
+    shell.transcript.until(MARK);
+    for (start, color) in [
+        ("NO_COLOR=1 ./child", false),
+        ("NO_COLOR= ./child", true),
+        ("TERM=dumb ./child", false),
+    ] {
+        shell.say(start)?;
+        let parent = String::from_utf8(shell.transcript.through(PASTE_MARKS_OFF))?;
+        assert!(parent.contains(COLOR), "{parent:?}");
+        shell.transcript.until(PASTE_MARKS_ON);
+        shell.say("exit 0")?;
+        let child = String::from_utf8(shell.transcript.through(PASTE_MARKS_OFF))?;
+        assert_eq!(child.contains(COLOR), color, "{start}: {child:?}");
+        shell.transcript.until(MARK);
+    }
+    shell.say("./child -i >out 2>err")?;
+    shell.transcript.until(PASTE_MARKS_OFF);
+    shell.say("exit 0")?;
+    shell.transcript.until(MARK);
+    for file in ["out", "err"] {
+        let bytes = std::fs::read(shell.directory.join(file))?;
+        assert!(!bytes.contains(&0x1b), "{file}: {bytes:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn terminal_context_tracks_foreground_commands() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = td_fs::TempDir::new("td-sh-context")?;
+    let terminal = pty::Pty::open()?;
+    terminal.resize(24, 200)?;
+    let leader = pty::spawn(
+        &pty::ChildCommand {
+            program: env!("CARGO_BIN_EXE_td-sh").into(),
+            arguments: vec![],
+            leads_session: true,
+        },
+        &[
+            ("HOME", directory.path().to_str().ok_or("home")?),
+            ("HISTFILE", ""),
+            ("TERM", "td-term"),
+            ("SSH_TTY", "/dev/pts/7"),
+            ("TD_MUX", "build"),
+            ("TD_SANDBOX", "tools"),
+        ],
+        directory.path(),
+        terminal.peer()?,
+    )?;
+    let _session = Session {
+        leader,
+        ended: false,
+    };
+    let (send, output) = sync_channel(32);
+    let _reader = pty::spawn_reader(terminal.master().try_clone()?, send, |o| o, || {})?;
+    let mut transcript = Transcript {
+        output,
+        pending: vec![],
+    };
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")?;
+    let context = format!("{} [ssh] [mux build] [sandbox tools]", host.trim_end());
+    let uid = std::fs::read_to_string("/proc/self/status")?;
+    let root = uid
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:")?.split_whitespace().nth(1))
+        == Some("0");
+    let end = if root { b"# " } else { b"$ " };
+    let initial = String::from_utf8(transcript.through(end))?;
+    assert!(
+        initial.contains(&format!("\x1b]2;{context} · sh · ~\x07")),
+        "{initial:?}"
+    );
+    let (_, prompt) = initial
+        .split_once("\x1b]133;A\x07")
+        .ok_or("unmarked prompt")?;
+    for label in [host.trim_end(), "[ssh]", "[mux build]", "[sandbox tools]"] {
+        assert!(prompt.contains(label), "{prompt:?}");
+    }
+    terminal
+        .master()
+        .write_all(b"TOKEN=secret /bin/echo private; cd /\r")?;
+    let shown = String::from_utf8(transcript.through(end))?;
+    let titles: Vec<_> = shown
+        .split("\x1b]2;")
+        .skip(1)
+        .filter_map(|s| s.split_once('\x07').map(|v| v.0))
+        .collect();
+    assert!(
+        titles.contains(&format!("{context} · echo · ~").as_str()),
+        "{shown:?}"
+    );
+    assert!(titles
+        .iter()
+        .all(|t| !t.contains("secret") && !t.contains("private")));
+    assert_eq!(
+        titles.last().copied(),
+        Some(format!("{context} · sh · /").as_str())
+    );
+    terminal
+        .master()
+        .write_all(b"unset SSH_TTY; PS1='custom-''prompt '\r")?;
+    let custom = String::from_utf8(transcript.through(b"custom-prompt "))?;
+    assert!(
+        custom.contains(&format!(
+            "\x1b]2;{} [mux build] [sandbox tools] · sh · /\x07",
+            host.trim_end()
+        )),
+        "{custom:?}"
+    );
+    assert!(
+        custom.ends_with("\x1b]133;A\x07custom-prompt "),
+        "{custom:?}"
+    );
+    terminal.master().write_all(b"/bin/true & wait\r")?;
+    let background = String::from_utf8(transcript.through(b"custom-prompt "))?;
+    assert!(!background.contains(" · true · "), "{background:?}");
+    assert!(background.contains(" · wait · "), "{background:?}");
+    terminal.master().write_all(b"echo 'one\r")?;
+    let continuation = String::from_utf8(transcript.through(b"> "))?;
+    assert!(!continuation.contains("\x1b]133;A"), "{continuation:?}");
+    Ok(())
+}
+
 /// `setup` runs in a shell that then becomes the interactive one.
 fn interactive(setup: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
     started(setup, "exec ./child")

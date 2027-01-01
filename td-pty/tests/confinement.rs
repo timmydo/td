@@ -27,7 +27,7 @@ fn compact(text: &str) -> String {
 fn source_inventory_is_closed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     assert!(!root.join("build.rs").exists());
-    let expected: BTreeSet<String> = ["lib.rs", "queue.rs", "sys.rs"]
+    let expected: BTreeSet<String> = ["context.rs", "lib.rs", "queue.rs", "sys.rs", "title.rs"]
         .iter()
         .map(|name| name.to_string())
         .collect();
@@ -69,6 +69,10 @@ fn source_inventory_is_closed() {
             identifier_count(&text, "sys"),
             match name.as_str() {
                 "lib.rs" => 15,
+                "context.rs" => {
+                    assert!(text.contains("\"/proc/sys/kernel/hostname\""));
+                    1
+                }
                 _ => 0,
             },
             "raw-module access in {name}"

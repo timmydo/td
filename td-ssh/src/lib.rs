@@ -17,6 +17,9 @@ mod reconnect;
 pub mod server;
 pub mod signature;
 pub mod sys;
+#[forbid(unsafe_code)]
+#[path = "../../td-pty/src/title.rs"]
+mod title;
 pub mod wire;
 // The workload account ledger reader td-login's account tables include: they
 // refuse a passwd or group entry that speaks for a workload account.

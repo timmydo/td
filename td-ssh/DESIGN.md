@@ -648,6 +648,16 @@ only when stdin is a terminal, `-n` counting as none, or `-tt` or `RequestTTY fo
 insists; `-t` without one
 says OpenSSH's `Pseudo-terminal will not be allocated because stdin is not a terminal.`
 
+After authentication, a client requesting a PTY with `TERM=td-term`
+and terminals on both stdin and stdout gives the window an initial
+OSC 2 title such as `build [ssh]`. It uses the host as called, without
+the username, resolved address or remote command. The title goes to
+local stdout once before session output. A peer's own title can then
+give more detail. A pipe, a redirected stdout and a session without a
+PTY request receive no title from the client. The client shares the
+bounded OSC formatter in `td-pty/src/title.rs` by path. Only tests link
+the PTY crate.
+
 An unechoed prompt takes the same route with no guard to lose: for its duration it
 clears `ECHO`, `ICANON` and `ISIG` and reads byte by byte, itself handling line end,
 erase, `^W`, `^U`, `^D` and `^C`, so Ctrl-C reaches it as a key, and aborts, and restores.

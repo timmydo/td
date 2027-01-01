@@ -5,7 +5,9 @@ use crate::types::Recipe;
 /// td-primitives and its base64 td-encoding (no_std over td-std), by path; its server mounts
 /// td-login's account tables and status reader by relative `#[path]`, so td-login
 /// is staged beside them, with the engine tree for the workload account ledger
-/// reader td-login's tables include. td-fs stages signatures; td-source-scan is
+/// reader td-login's tables include. Only td-pty's safe title formatter
+/// is mounted by path. The PTY device is a test-only dependency.
+/// td-fs stages signatures; td-source-scan is
 /// a test dependency of td-ssh and td-primitives. The lock lists
 /// only td crates, so the closure is std and the vendor set is empty; the
 /// binaries are linked fully static, as each server stage re-executes its own
@@ -17,6 +19,7 @@ pub fn recipe() -> Recipe {
         .local_source_trees(&[
             "td-alloc",
             "td-primitives",
+            "td-pty",
             "td-encoding",
             "td-std",
             "td-login",

@@ -25,6 +25,7 @@
 //! rows; this module gives it the text, the cursor and the terminal's size as
 //! each key finds it, and the line it draws for one key goes out in one write.
 
+use crate::context::{self, Context, Title};
 use crate::line_draw::{Painter, Terminal};
 use crate::line_edit::{
     character, effective_uid_in, escape, render_prompt, step_back, step_forward, word_back,
@@ -1281,8 +1282,7 @@ fn effective_uid() -> Option<u32> {
 /// `su`: a prompt that still said the old name after switching user would be
 /// the one thing this escape exists to prevent. `$USER` is the fallback for an
 /// image with no passwd file, not the first answer.
-fn passwd_name(uid: u32) -> Option<String> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+fn passwd_name(passwd: &str, uid: u32) -> Option<&str> {
     for line in passwd.lines() {
         let mut fields = line.split(':');
         // `continue`, not `?`: a malformed line skips itself rather than
@@ -1290,10 +1290,66 @@ fn passwd_name(uid: u32) -> Option<String> {
         let Some(name) = fields.next() else { continue };
         let _password = fields.next();
         if fields.next().and_then(|u| u.parse::<u32>().ok()) == Some(uid) {
-            return Some(name.to_string());
+            return Some(name);
         }
     }
     None
+}
+
+fn labels(sh: &Shell) -> Context<'_> {
+    Context {
+        ssh: context::via_ssh(|key| sh.var_text(key)),
+        mux: sh.var_text("TD_MUX"),
+        sandbox: sh.var_text("TD_SANDBOX"),
+    }
+}
+
+/// Choose a default once the profiles have had their say on PS1, TERM and NO_COLOR.
+pub fn seed_prompt(sh: &mut Shell, repl: bool, login: bool) {
+    if sh.var_text("PS1").is_some() {
+        return;
+    }
+    let mut storage = [0; context::PROMPT_BYTES];
+    let mut raw = if login { r"\u@\h:\w\$ " } else { r"\w \$ " };
+    if repl
+        && std::io::stdin().is_terminal()
+        && (std::io::stdout().is_terminal() || std::io::stderr().is_terminal())
+    {
+        let td = sh.var_text("TERM") == Some("td-term");
+        let context = labels(sh).checked();
+        if td || context.sandbox.is_some() || context.mux.is_some() || context.ssh {
+            let color = td && sh.var_text("NO_COLOR").is_none_or(str::is_empty);
+            raw = crate::allocation::format_into(
+                &mut storage,
+                format_args!("{}", context.prompt(color)),
+            )
+            .unwrap_or(r"\u@\H \w\$ ");
+        }
+    }
+    // An unset inherited PS1 keeps its export attribute. This default
+    // describes our own terminal, even when a profile uses `set -a`.
+    if sh.set_var("PS1", raw).is_ok() {
+        sh.unexport("PS1");
+    }
+}
+
+/// Only the editor's real terminal can receive a title or a prompt mark.
+pub fn show_activity(sh: &Shell, activity: &str) -> bool {
+    if sh.var_text("TERM") != Some("td-term") || !std::io::stdin().is_terminal() {
+        return false;
+    }
+    let Some(mut out) = sink() else {
+        return false;
+    };
+    let mut storage = [0; 65];
+    let host = context::hostname(&mut storage);
+    let (tilde, cwd) =
+        crate::line_edit::prompt_path(sh.logical_cwd.to_str().unwrap_or("?"), sh.var_text("HOME"));
+    let title = Title::new(format_args!(
+        "{host}{} · {activity} · {tilde}{cwd}",
+        labels(sh)
+    ));
+    out.write_all(title.sequence().as_bytes()).is_ok()
 }
 
 /// What the SHELL knows that a prompt escape may ask about.
@@ -1309,10 +1365,30 @@ pub struct PromptEnv<'a> {
     pub cwd: &'a std::path::Path,
 }
 
-/// Gather only what `raw` actually asks about: a prompt is rendered once
-/// per line, and the common `\w \$` has no business scanning `/etc/passwd`.
-fn gather_prompt(raw: &str, env: &PromptEnv<'_>) -> PromptFacts {
-    let (mut user, mut host, mut cwd, mut root) = (false, false, false, false);
+/// Expand PS1 or PS2. Put the marker in the editor's redraw so a fresh
+/// row or a resize cannot erase it. Only a primary prompt starts a command.
+pub fn expand_prompt(
+    admission: &dyn crate::allocation::Reservations,
+    raw: &str,
+    env: &PromptEnv<'_>,
+    mark: bool,
+) -> Result<String, crate::allocation::FormatError> {
+    struct Prompt<'a> {
+        raw: &'a str,
+        facts: PromptFacts<'a>,
+        mark: bool,
+    }
+    impl std::fmt::Display for Prompt<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            if self.mark {
+                f.write_str("\x1b]133;A\x07")?;
+            }
+            render_prompt(f, self.raw, &self.facts)
+        }
+    }
+
+    // Avoid scanning /etc/passwd for a prompt that doesn't ask for a user.
+    let (mut user, mut host, mut root) = (false, false, false);
     let mut chars = raw.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
@@ -1321,76 +1397,35 @@ fn gather_prompt(raw: &str, env: &PromptEnv<'_>) -> PromptFacts {
         match chars.next() {
             Some('u') => user = true,
             Some('h' | 'H') => host = true,
-            Some('w' | 'W') => cwd = true,
             Some('$') => root = true,
             _ => {}
         }
     }
     let uid = if user || root { effective_uid() } else { None };
-    PromptFacts {
-        user: if user {
-            uid.and_then(passwd_name)
-                .or_else(|| env.user.map(str::to_string))
-        } else {
-            None
-        },
-        // The kernel's own answer, so it follows `hostname` being set
-        // during boot rather than whatever `/etc/hostname` was written
-        // with. Reading it is why `gethostname(2)` is not needed.
-        host: if host {
-            std::fs::read_to_string("/proc/sys/kernel/hostname")
-                .ok()
-                .map(|h| h.trim_end().to_string())
-                .filter(|h| !h.is_empty())
-                .or_else(|| {
-                    std::fs::read_to_string("/etc/hostname")
-                        .ok()
-                        .map(|h| h.trim_end().to_string())
-                        .filter(|h| !h.is_empty())
-                })
-        } else {
-            None
-        },
-        cwd: if cwd {
-            Some(env.cwd.display().to_string())
-        } else {
-            None
-        },
-        home: env.home.map(str::to_string),
-        // Only `\$` asks, and an unreadable uid is not root: the prompt
-        // that understates privilege is the safe way to be wrong.
-        root: root && uid == Some(0),
-    }
-}
-
-/// Expand the backslash escapes in a `PS1`/`PS2` value.
-///
-/// Without this the shipped prompt prints as the literal `\u@\h:\w\$`, which is
-/// what it did: td-sh set a bash-shaped default (`\w \$ `) and the image's
-/// profile exports another, and NOTHING expanded either. Both are written the
-/// way bash and busybox ash write them, so bash's meanings are the ones
-/// implemented here.
-///
-/// Deliberately NOT implemented, and so left standing as the literal text they
-/// are: the time and date escapes (`\d`, `\t`, `\T`, `\@`, `\A`). Rendering one
-/// means turning a `SystemTime` into a civil date, which is a calendar — leap
-/// years, the local zone, a month table — and none of td's prompts asks for it.
-/// Leaving them alone is also the safer error: `\t` is bash's TIME, not a tab,
-/// so a guess would silently produce whitespace where the operator asked for a
-/// clock. `\!`, `\#`, `\j`, `\l`, `\s`, `\v` and `\V` are left for the same
-/// reason — nothing shipped uses them, and a wrong answer looks like a right
-/// one.
-///
-/// Two limits worth writing down rather than leaving to be discovered. `\u` is
-/// answered out of `/etc/passwd`, so a user that exists only in a network
-/// directory (LDAP, NIS) falls back to `$USER`; td ships no name service to
-/// ask. And the lines before a prompt's last `\n` are drawn once, when the
-/// line starts, so only the last one is drawn again while editing.
-pub fn expand_prompt(raw: &str, env: &PromptEnv<'_>) -> String {
-    let mut out = String::with_capacity(raw.len());
-    // Writing to a String is infallible.
-    let _ = render_prompt(&mut out, raw, &gather_prompt(raw, env));
-    out
+    let passwd = if user {
+        std::fs::read_to_string("/etc/passwd").ok()
+    } else {
+        None
+    };
+    let mut storage = [0; 65];
+    let lossy;
+    let cwd = if let Some(path) = env.cwd.to_str() {
+        path
+    } else {
+        lossy = crate::allocation::format_in(admission, format_args!("{}", env.cwd.display()))?;
+        &lossy
+    };
+    let facts = PromptFacts {
+        user: uid
+            .and_then(|id| passwd_name(passwd.as_deref()?, id))
+            .or(env.user),
+        host: host.then(|| context::hostname(&mut storage)),
+        cwd: Some(cwd),
+        home: env.home,
+        root: uid == Some(0),
+    };
+    let prompt = Prompt { raw, facts, mark };
+    crate::allocation::format_in(admission, format_args!("{prompt}"))
 }
 
 /// The descriptor the editor DRAWS on, which is not necessarily stdout.

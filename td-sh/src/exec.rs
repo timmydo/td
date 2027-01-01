@@ -923,9 +923,7 @@ impl Shell {
         if sh.get_var("PATH").is_none() {
             let _ = sh.set_var("PATH", "/sbin:/usr/sbin:/bin:/usr/bin");
         }
-        if sh.get_var("PS1").is_none() {
-            let _ = sh.set_var("PS1", "\\w \\$ ");
-        }
+        // The default PS1 depends on the invocation, decided in main.
         if sh.get_var("PS2").is_none() {
             let _ = sh.set_var("PS2", "> ");
         }
@@ -1080,6 +1078,10 @@ impl Shell {
 
     pub fn get_var(&self, name: &str) -> Option<String> {
         self.vars.get(name).and_then(|v| v.value.clone())
+    }
+
+    pub fn var_text(&self, name: &str) -> Option<&str> {
+        self.vars.get(name)?.value.as_deref()
     }
 
     /// Assign a shell variable, honouring the readonly attribute. A write to a
@@ -2012,6 +2014,11 @@ fn maybe_errexit(sh: &mut Shell) -> R<()> {
 /// included, and `$?` stays the pipeline's.
 fn run_pipeline(sh: &mut Shell, pipe: &Pipeline) -> R<()> {
     sh.at(pipe.span);
+    // Only the prompt's own foreground pipeline. A function's body,
+    // a substitution or a background thread must not retitle its caller.
+    if sh.run_depth == 0 && sh.typed.is_some() && sh.prompts() {
+        crate::line::show_activity(sh, activity(pipe));
+    }
     let Some(format) = pipe.time else {
         return run_untimed(sh, pipe);
     };
@@ -2025,6 +2032,27 @@ fn run_pipeline(sh: &mut Shell, pipe: &Pipeline) -> R<()> {
     watch.report(sh, format)?;
     result?;
     epipe_pending(sh)
+}
+
+/// Use the literal command word alone. Never expand it for display or
+/// copy job text, which can include assignments, arguments and here-docs.
+fn activity(pipe: &Pipeline) -> &str {
+    let Some(Stage {
+        cmd: Cmd::Simple { words, .. },
+        ..
+    }) = pipe.cmds.first()
+    else {
+        return "sh";
+    };
+    let Some([crate::ast::Seg::Lit(name) | crate::ast::Seg::Quoted(name)]) =
+        words.first().map(|word| word.0.as_slice())
+    else {
+        return "sh";
+    };
+    name.rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sh")
 }
 
 fn run_untimed(sh: &mut Shell, pipe: &Pipeline) -> R<()> {

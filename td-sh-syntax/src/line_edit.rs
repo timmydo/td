@@ -791,11 +791,11 @@ const MARKS: &[(u32, u32)] = &[
 /// Separated from the expansion so the escape rules are a pure function of
 /// strings: `render` can then be tested exhaustively without a filesystem, a
 /// home directory or a uid, none of which a unit test can arrange.
-pub struct PromptFacts {
-    pub user: Option<String>,
-    pub host: Option<String>,
-    pub cwd: Option<String>,
-    pub home: Option<String>,
+pub struct PromptFacts<'a> {
+    pub user: Option<&'a str>,
+    pub host: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+    pub home: Option<&'a str>,
     pub root: bool,
 }
 
@@ -813,32 +813,41 @@ pub fn effective_uid_in(status: &str) -> Option<u32> {
     None
 }
 
-impl PromptFacts {
-    /// `\w`: the working directory with `$HOME` written `~`, as bash does.
-    ///
-    /// A `HOME` with a trailing slash abbreviates NOTHING, which is bash's
-    /// behaviour too rather than an oversight: the prefix it compares is the
-    /// variable as written.
+impl PromptFacts<'_> {
     fn tilde_cwd(&self) -> (&str, &str) {
-        let Some(cwd) = self.cwd.as_deref() else {
-            return ("", "?");
-        };
-        // `HOME=/` abbreviates NOTHING, which is bash's rule (its
-        // `polite_directory_format` wants `strlen(HOME) > 1`) and not an
-        // accident: under it every path begins with `$HOME`, so `~` would
-        // swallow the leading slash of all of them. A root shell with `HOME=/`
-        // is an ordinary td configuration, so this is reachable.
-        let Some(home) = self.home.as_deref().filter(|h| h.len() > 1) else {
-            return ("", cwd);
-        };
-        if cwd == home {
-            return ("", "~");
-        }
-        match cwd.strip_prefix(home) {
-            Some(rest) if rest.starts_with('/') => ("~", rest),
-            _ => ("", cwd),
-        }
+        prompt_path(self.cwd.unwrap_or("?"), self.home)
     }
+}
+
+/// `\w`: the working directory with `$HOME` written `~`, as bash does.
+///
+/// A `HOME` with a trailing slash abbreviates NOTHING, which is bash's
+/// behaviour too rather than an oversight: the prefix it compares is the
+/// variable as written.
+pub fn prompt_path<'a>(cwd: &'a str, home: Option<&str>) -> (&'static str, &'a str) {
+    // `HOME=/` abbreviates NOTHING, which is bash's rule (its
+    // `polite_directory_format` wants `strlen(HOME) > 1`) and not an
+    // accident: under it every path begins with `$HOME`, so `~` would
+    // swallow the leading slash of all of them. A root shell with `HOME=/`
+    // is an ordinary td configuration, so this is reachable.
+    let Some(home) = home.filter(|h| h.len() > 1) else {
+        return ("", cwd);
+    };
+    if cwd == home {
+        return ("", "~");
+    }
+    match cwd.strip_prefix(home) {
+        Some(rest) if rest.starts_with('/') => ("~", rest),
+        _ => ("", cwd),
+    }
+}
+
+/// Only the template can supply controls, never a directory or account name.
+fn field(out: &mut impl core::fmt::Write, text: &str) -> core::fmt::Result {
+    for c in text.chars() {
+        out.write_char(if c.is_control() { '?' } else { c })?;
+    }
+    Ok(())
 }
 
 /// The escape rules themselves, over facts already gathered.
@@ -860,27 +869,27 @@ pub fn render_prompt(
             break;
         };
         match esc {
-            'u' => out.write_str(facts.user.as_deref().unwrap_or("?"))?,
+            'u' => field(out, facts.user.unwrap_or("?"))?,
             // `\h` stops at the first dot, `\H` does not.
             'h' => {
-                let host = facts.host.as_deref().unwrap_or("?");
-                out.write_str(host.split('.').next().unwrap_or(host))?;
+                let host = facts.host.unwrap_or("?");
+                field(out, host.split('.').next().unwrap_or(host))?;
             }
-            'H' => out.write_str(facts.host.as_deref().unwrap_or("?"))?,
+            'H' => field(out, facts.host.unwrap_or("?"))?,
             'w' => {
                 let (prefix, path) = facts.tilde_cwd();
                 out.write_str(prefix)?;
-                out.write_str(path)?;
+                field(out, path)?;
             }
             // Over the TILDE form, not the raw path: bash's `\W` in the home
             // directory itself is `~`, not the basename of `$HOME`.
             'W' => {
                 let (prefix, cwd) = facts.tilde_cwd();
                 match cwd.rsplit_once('/') {
-                    Some((_, tail)) if !tail.is_empty() => out.write_str(tail)?,
+                    Some((_, tail)) if !tail.is_empty() => field(out, tail)?,
                     _ => {
                         out.write_str(prefix)?;
-                        out.write_str(if cwd.is_empty() { "/" } else { cwd })?;
+                        field(out, if cwd.is_empty() { "/" } else { cwd })?;
                     }
                 }
             }
@@ -1224,14 +1233,26 @@ mod tests {
         )
         .is_err());
     }
-    fn facts(cwd: &str, home: &str, root: bool) -> PromptFacts {
+    fn facts<'a>(cwd: &'a str, home: &'a str, root: bool) -> PromptFacts<'a> {
         PromptFacts {
-            user: Some("ada".to_string()),
-            host: Some("box.example.com".to_string()),
-            cwd: Some(cwd.to_string()),
-            home: Some(home.to_string()),
+            user: Some("ada"),
+            host: Some("box.example.com"),
+            cwd: Some(cwd),
+            home: Some(home),
             root,
         }
+    }
+
+    #[test]
+    fn prompt_values_cannot_open_or_end_a_terminal_sequence() {
+        let mut f = facts("/home/ada/\x1b]2;misleading\x07\n", "/home/ada", false);
+        f.user = Some("a\rb");
+        f.host = Some("box\u{9c}.example");
+        assert_eq!(
+            render_prompt(r"\u@\h:\w", &f),
+            "a?b@box?:~/?]2;misleading??"
+        );
+        assert_eq!(render_prompt(r"\W", &f), "?]2;misleading??");
     }
 
     /// The prompt the image actually ships, and the default td-sh sets when

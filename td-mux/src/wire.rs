@@ -18,6 +18,41 @@ pub const TAKEN: u8 = 2;
 /// The refusal `open` answers by taking the session that got there first.
 pub const EXISTS: &str = "task already exists";
 
+/// A terminal opts in for this attachment. An SSH connection belongs to
+/// the viewer, which can change while the shell runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Titles {
+    Off,
+    Local,
+    Ssh,
+}
+
+impl Titles {
+    const SSH: u8 = 0x80;
+
+    pub fn operation(self, kind: u8) -> u8 {
+        match self {
+            Self::Off => kind,
+            Self::Local => kind.to_ascii_lowercase(),
+            Self::Ssh => kind.to_ascii_lowercase() | Self::SSH,
+        }
+    }
+
+    fn decode(kind: u8) -> (u8, Self) {
+        match kind & !Self::SSH {
+            plain @ (b'a' | b't') => (
+                plain.to_ascii_uppercase(),
+                if kind == plain {
+                    Self::Local
+                } else {
+                    Self::Ssh
+                },
+            ),
+            _ => (kind, Self::Off),
+        }
+    }
+}
+
 pub fn timeout(stream: &UnixStream, wait: Duration) -> Result<()> {
     stream.set_write_timeout(Some(wait))?;
     stream.set_read_timeout(Some(wait))?;
@@ -80,16 +115,17 @@ pub fn control(mut stream: UnixStream, kind: u8) -> Result<()> {
     }
 }
 
-pub fn receive(stream: &mut UnixStream, wait: Duration) -> Result<(u8, Option<Grid>)> {
+pub fn receive(stream: &mut UnixStream, wait: Duration) -> Result<(u8, Option<Grid>, Titles)> {
     timeout(stream, wait)?;
     let mut bytes = [0; 6];
     stream.read_exact(&mut bytes)?;
     let [1, kind, a, b, c, d] = bytes else {
         return Err("unsupported protocol version".into());
     };
+    let (kind, titles) = Titles::decode(kind);
     match ([a, b, c, d], Grid::decode([a, b, c, d])) {
-        (_, Some(grid)) => Ok((kind, Some(grid))),
-        ([0, 0, 0, 0], _) => Ok((kind, None)),
+        (_, Some(grid)) => Ok((kind, Some(grid), titles)),
+        ([0, 0, 0, 0], _) => Ok((kind, None, titles)),
         _ => Err("invalid grid".into()),
     }
 }

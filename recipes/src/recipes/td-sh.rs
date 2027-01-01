@@ -67,6 +67,7 @@ const MODULES: &[(&str, &str)] = &[
         "completion",
         include_str!("../../../td-sh-syntax/src/completion.rs"),
     ),
+    ("context", include_str!("../../../td-pty/src/context.rs")),
     ("exec", include_str!("../../../td-sh/src/exec.rs")),
     ("expand", include_str!("../../../td-sh/src/expand.rs")),
     (
@@ -112,6 +113,7 @@ const MODULES: &[(&str, &str)] = &[
     ("regex", include_str!("../../../td-sh-syntax/src/regex.rs")),
     ("sys", include_str!("../../../td-sh/src/sys.rs")),
     ("term", include_str!("../../../td-sh/src/term.rs")),
+    ("title", include_str!("../../../td-pty/src/title.rs")),
 ];
 
 fn module_path(name: &str) -> String {
@@ -123,6 +125,8 @@ fn module_path(name: &str) -> String {
         "line_draw" => "{src}/td-sh-syntax/src/line_draw.rs".into(),
         "line_edit" => "{src}/td-sh-syntax/src/line_edit.rs".into(),
         "completion" => "{src}/td-sh-syntax/src/completion.rs".into(),
+        "context" => "{src}/td-pty/src/context.rs".into(),
+        "title" => "{src}/td-pty/src/title.rs".into(),
         "fields" => "{src}/td-sh-syntax/src/fields.rs".into(),
         "pathname" => "{src}/td-sh-syntax/src/pathname.rs".into(),
         "slices" => "{src}/td-sh-syntax/src/slices.rs".into(),

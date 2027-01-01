@@ -9138,8 +9138,8 @@ mod tests {
                 "td-update"
             ]
         );
-        // The interactive terminals and the viewer use the PTY crate, as do
-        // the terminal tests of td-init, td-sh and td-util.
+        // td-sh and td-ssh compile display helpers by path and use the
+        // device in tests. The terminal tests of td-init and td-util also count.
         assert_eq!(
             readers_of("td-pty"),
             [
@@ -9147,6 +9147,7 @@ mod tests {
                 "td-mux",
                 "td-sandbox",
                 "td-sh",
+                "td-ssh",
                 "td-term",
                 "td-util",
                 "td-vmm-viewer"

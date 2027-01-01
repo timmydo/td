@@ -40,7 +40,7 @@ td-settings-source td-settings td-alloc,td-draw,td-vt,td-widgets,td-keyboard,td-
 td-setup-source td-setup td-setup-model,td-install,td-install-plan,td-fs,td-alloc,td-draw,td-vt,td-widgets,td-keyboard,td-ui,td-font,td-coverage,td-pixels,td-math,td-protector,td-luks,td-encoding,td-tpm,td-fido,td-json,td-std,td-fat,td-fat-format,td-disks,td-disks-model,td-btrfs-format,engine,td-test-compositor
 td-software-source td-software td-calendar,td-civil,td-fs,td-alloc,td-software-model,td-draw,td-vt,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,engine
 td-ssh-interop-source td-ssh-interop td-firstboot
-td-ssh-source td-ssh td-alloc,td-primitives,td-encoding,td-std,td-login,td-fs,td-source-scan,engine
+td-ssh-source td-ssh td-alloc,td-primitives,td-pty,td-encoding,td-std,td-login,td-fs,td-source-scan,engine
 td-taskmgr-source td-taskmgr td-alloc,td-json,td-taskmgr-model,td-draw,td-vt,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-svc-model,td-std,td-fs,td-test-compositor
 td-term-source td-term td-fs,td-alloc,td-gpu,td-gpu-linux,td-pty,td-draw,td-vt,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std
 td-time-source td-time td-calendar,td-civil,td-fs,td-std,engine

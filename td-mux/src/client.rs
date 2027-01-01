@@ -13,6 +13,16 @@ use std::{
 use td_mux_core::{Action, Grid, Keys};
 use td_pty::{RelayTerminal, WindowSize};
 
+fn titles() -> wire::Titles {
+    if env::var_os("TERM").as_deref() != Some("td-term".as_ref()) {
+        wire::Titles::Off
+    } else if td_pty::context::via_ssh(env::var_os) {
+        wire::Titles::Ssh
+    } else {
+        wire::Titles::Local
+    }
+}
+
 fn terminal() -> Result<File> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("a terminal is required (ssh -t)".into());
@@ -24,9 +34,15 @@ pub fn start(name: &str, target: &str) -> Result<()> {
     let tty = terminal()?;
     let (stream, peer) = UnixStream::pair()?;
     // No inherited SSH pipes, foreground group, or blocked relay signals.
-    let mut child = Command::new("/proc/self/exe")
+    let mut owner = Command::new("/proc/self/exe");
+    owner.env_clear();
+    if target == "--here" {
+        if let Some(name) = crate::current_sandbox() {
+            owner.env("TD_SANDBOX", name);
+        }
+    }
+    let mut child = owner
         .args(["--serve", name, target])
-        .env_clear()
         .current_dir(if target == "--here" { "." } else { "/" })
         .env("HOME", env::var_os("HOME").ok_or("HOME is unset")?)
         .process_group(0)
@@ -34,13 +50,17 @@ pub fn start(name: &str, target: &str) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let outcome = relay(tty, name, |size| ask(stream, b'A', size));
+    let outcome = relay(tty, name, |size| {
+        ask(stream, titles().operation(b'A'), size)
+    });
     let _ = child.try_wait();
     outcome
 }
 
 pub fn attach(name: &str, stream: UnixStream) -> Result<()> {
-    relay(terminal()?, name, |size| ask(stream, b'A', size))
+    relay(terminal()?, name, |size| {
+        ask_terminal(name, stream, b'A', size)
+    })
 }
 
 /// Its display would draw itself, with no terminal left to stop it from.
@@ -95,11 +115,22 @@ fn ask(mut stream: UnixStream, kind: u8, size: Grid) -> Result<Opening> {
     Ok((stream, code))
 }
 
+/// Old owners close an unknown request without changing the attachment.
+fn ask_terminal(name: &str, stream: UnixStream, kind: u8, size: Grid) -> Result<Opening> {
+    let operation = titles().operation(kind);
+    match ask(stream, operation, size) {
+        Err(Error::System(e)) if operation != kind && e.kind() == io::ErrorKind::UnexpectedEof => {
+            ask(Directory::open(name)?.dial(name)?, kind, size)
+        }
+        other => other,
+    }
+}
+
 /// The owner is the td-mux that started the session, and one from before this
 /// request hangs up on it: that one is asked to release the other terminal first.
 fn take(name: &str, size: Grid) -> Result<Opening> {
     let dial = || Directory::open(name)?.dial(name);
-    match ask(dial()?, b'T', size) {
+    match ask_terminal(name, dial()?, b'T', size) {
         Err(Error::System(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
             wire::control(dial()?, b'D')?;
             ask(dial()?, b'A', size)
@@ -256,6 +287,9 @@ fn display(mut stream: UnixStream) -> Result<Option<u8>> {
     let mut out = File::from(io::stdout().as_fd().try_clone_to_owned()?);
     let result = draw_stream(&mut stream, &mut out);
     out.write_all(td_mux_core::LEAVE.as_bytes())?;
+    if titles() != wire::Titles::Off {
+        out.write_all(b"\x1b]2;\x07")?;
+    }
     result
 }
 

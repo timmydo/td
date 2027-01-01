@@ -541,6 +541,32 @@ fn rekeys_reported(output: &Output) -> u32 {
 }
 
 #[test]
+fn a_terminal_gets_the_ssh_alias_until_the_peer_sets_a_title() {
+    let server = start("");
+    let pty = td_pty::Pty::open().unwrap();
+    pty.resize(24, 80).unwrap();
+    let launch = || {
+        let mut session = server.ssh("client");
+        session
+            .args(["-t", "-o", "HostName=127.0.0.1"])
+            .arg(format!("{USER}@build"))
+            .arg("echo remote")
+            .stdin(pty.peer().unwrap())
+            .env("TERM", "td-term");
+        session
+    };
+    let interactive = launch().stdout(pty.peer().unwrap()).output().unwrap();
+    assert!(interactive.status.success(), "{}", stderr(&interactive));
+    const TITLE: &[u8] = b"\x1b]2;build [ssh]\x07";
+    let mut received = [0; TITLE.len()];
+    pty.master().read_exact(&mut received).unwrap();
+    assert_eq!(&received, TITLE);
+    let redirected = launch().output().unwrap();
+    assert!(redirected.status.success(), "{}", stderr(&redirected));
+    assert_eq!(redirected.stdout, b"remote\r\n");
+}
+
+#[test]
 fn a_pty_session_gets_a_controlling_terminal() {
     let server = start("");
     let output = server

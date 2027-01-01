@@ -8,6 +8,11 @@ The local key tool also uses td-editor's shared `td_fs::rename_entry`
 exclusively claimed destination. Both directory descriptors stay open
 across the no-replace rename.
 
+The client compiles the window title formatter `td-pty/src/title.rs`
+by path under `forbid(unsafe_code)`. The PTY crate and its device and
+session operations are a dev-dependency for the loopback tests alone.
+The confinement tests pin that split.
+
 The primitives are `td-primitives`, whose `unsafe` is recorded in
 `unsafe/td-primitives.md` and is for CPU instructions alone. The
 `td-ssh` library and its binaries deny it, with two

@@ -571,7 +571,7 @@ fn session(
         channel,
         io::stdin(),
         &session.marker,
-        terminal,
+        terminal.then_some(name),
         banner,
         guard,
     )

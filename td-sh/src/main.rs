@@ -38,6 +38,8 @@ mod builtin;
 mod complete;
 #[path = "../../td-sh-syntax/src/completion.rs"]
 mod completion;
+#[path = "../../td-pty/src/context.rs"]
+mod context;
 mod exec;
 mod expand;
 mod fd_exec;
@@ -74,6 +76,8 @@ mod regex;
 mod slices;
 mod sys;
 mod term;
+#[path = "../../td-pty/src/title.rs"]
+mod title;
 
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -434,6 +438,7 @@ fn run(
         }
     }
 
+    line::seed_prompt(&mut sh, matches!(start, Start::Repl), login);
     match start {
         Start::Command(cmd) => Ok(run_program(&mut sh, &cmd)),
         Start::Script(mut file, path) => {
@@ -781,12 +786,11 @@ fn read_complete(
     // not for an interrupt that reaches a running command. It is where td-sh
     // differs from dash, which runs the action.
     let interruptible = process::dies_of_interrupt(sh);
-    editor.set_terminal(sh.get_var("TERM").as_deref());
-    let home = sh.get_var("HOME");
-    let user = sh.get_var("USER").or_else(|| sh.get_var("LOGNAME"));
+    editor.set_terminal(sh.var_text("TERM"));
+    let mark = line::show_activity(sh, "sh");
     let env = line::PromptEnv {
-        home: home.as_deref(),
-        user: user.as_deref(),
+        home: sh.var_text("HOME"),
+        user: sh.var_text("USER").or_else(|| sh.var_text("LOGNAME")),
         cwd: &sh.logical_cwd,
     };
     let mut typed = 0u32;
@@ -794,14 +798,12 @@ fn read_complete(
     let mut eof = false;
     let mut refused = false;
     let mut input = || {
-        let prompt = line::expand_prompt(
-            &if typed == 0 {
-                sh.get_var("PS1").unwrap_or_else(|| r"\$ ".to_string())
-            } else {
-                sh.get_var("PS2").unwrap_or_else(|| "> ".to_string())
-            },
-            &env,
-        );
+        let raw = if typed == 0 {
+            sh.var_text("PS1").unwrap_or(r"\$ ")
+        } else {
+            sh.var_text("PS2").unwrap_or("> ")
+        };
+        let prompt = line::expand_prompt(&sh.allowance, raw, &env, mark && typed == 0);
         // Built per line rather than once: `commands` reads `PATH` and the
         // filesystem, and the command just run may have changed either.
         let cmds = |p: &str| complete::commands(sh, p);
@@ -811,7 +813,7 @@ fn read_complete(
             commands: &cmds,
             entries: &ents,
         };
-        match editor.read(&prompt, interruptible, &src) {
+        match editor.read(prompt.as_deref().unwrap_or("$ "), interruptible, &src) {
             line::Input::Eof => {
                 eof = true;
                 parser::More::Eof
@@ -874,6 +876,7 @@ mod confinement {
             "completion.rs",
             include_str!("../../td-sh-syntax/src/completion.rs"),
         ),
+        ("context.rs", include_str!("../../td-pty/src/context.rs")),
         ("exec.rs", include_str!("exec.rs")),
         ("expand.rs", include_str!("expand.rs")),
         (
@@ -924,6 +927,7 @@ mod confinement {
         ("regex.rs", include_str!("../../td-sh-syntax/src/regex.rs")),
         ("sys.rs", include_str!("sys.rs")),
         ("term.rs", include_str!("term.rs")),
+        ("title.rs", include_str!("../../td-pty/src/title.rs")),
     ];
 
     fn source(name: &str) -> &'static str {
