@@ -231,17 +231,54 @@
     let nextFrame=null, lastFrameId=0;
     native("timerNow");
     const isFiniteNumber=Number.isFinite;
-    let marks=setPrototype([],null);
+    const timeline=setPrototype([],null), sortTimes=Array.prototype.sort;
     function timing(self) {
         if(self!==performance) throw new BadReceiver("Illegal invocation");
     }
     function entries(name,type) {
         const result=setPrototype([],null);
-        if(type===undefined || type==="mark") for(let i=0;i<marks.length;i++) {
-            const m=marks[i];
-            if(name===undefined || name===m.name) result[result.length]=m;
+        for(let i=0;i<timeline.length;i++) {
+            const m=timeline[i];
+            if((name===undefined || name===m.name) && (type===undefined || type===m.entryType))
+                result[result.length]=m;
         }
+        // Keep creation order for named endpoints, chronological order for queries.
+        apply(sortTimes,result,[(a,b)=>a.startTime-b.startTime]);
         return setPrototype(result,arrayProto);
+    }
+    function clearTimes(type,name) {
+        if(name!==undefined) name=string(name);
+        let n=0;
+        for(let i=0;i<timeline.length;i++) {
+            const m=timeline[i];
+            if(m.entryType!==type || (name!==undefined && m.name!==name)) timeline[n++]=m;
+        }
+        timeline.length=n;
+    }
+    function recordTime(name,type,start,duration,data) {
+        const detail=data===undefined?null:cloneData(data);
+        const m={};
+        define(m,"name",{__proto__:null,value:name,enumerable:true});
+        define(m,"entryType",{__proto__:null,value:type,enumerable:true});
+        define(m,"startTime",{__proto__:null,value:start,enumerable:true});
+        define(m,"duration",{__proto__:null,value:duration,enumerable:true});
+        define(m,"detail",{__proto__:null,value:detail,enumerable:true});
+        timeline[timeline.length]=m;
+        return m;
+    }
+    function endpoint(value) {
+        return value===undefined || typeof value==="number" ? value : string(value);
+    }
+    function timestamp(value) {
+        if(typeof value==="number") {
+            if(!isFiniteNumber(value) || value<0) throw new BadReceiver("Invalid timestamp");
+            return value;
+        }
+        for(let i=timeline.length;i>0;) {
+            const m=timeline[--i];
+            if(m.entryType==="mark" && m.name===value) return m.startTime;
+        }
+        throw new Failure("Unknown mark","SyntaxError");
     }
     const performance={
         now(){timing(this);return native("timerNow");},
@@ -252,28 +289,43 @@
             if(options!=null && typeof options!=="object" && typeof options!=="function")
                 throw new BadReceiver("Expected mark options");
             const data=options?.detail, time=options?.startTime;
-            const start=time===undefined ? native("timerNow") : +time;
-            if(!isFiniteNumber(start) || start<0) throw new BadReceiver("Invalid start time");
-            const detail=data===undefined?null:cloneData(data);
-            const m={};
-            define(m,"name",{__proto__:null,value:name,enumerable:true});
-            define(m,"entryType",{__proto__:null,value:"mark",enumerable:true});
-            define(m,"startTime",{__proto__:null,value:start,enumerable:true});
-            define(m,"duration",{__proto__:null,value:0,enumerable:true});
-            define(m,"detail",{__proto__:null,value:detail,enumerable:true});
-            let i=marks.length;
-            while(i && marks[i-1].startTime>start){marks[i]=marks[i-1];i--;}
-            marks[i]=m;
-            return m;
+            const start=time===undefined ? native("timerNow") : timestamp(+time);
+            return recordTime(name,"mark",start,0,data);
         },
-        clearMarks(name=undefined){
+        measure(name,options=undefined,endMark=undefined){
             timing(this);
-            if(name===undefined){marks=setPrototype([],null);return;}
+            if(!arguments.length) throw new BadReceiver("Expected a measure name");
             name=string(name);
-            let n=0;
-            for(let i=0;i<marks.length;i++) if(marks[i].name!==name)marks[n++]=marks[i];
-            marks.length=n;
+            let data,duration,start,end,hasOptions=false;
+            if(options!=null && (typeof options==="object" || typeof options==="function")) {
+                data=options.detail;
+                duration=options.duration;
+                if(duration!==undefined) {
+                    duration=+duration;
+                    if(!isFiniteNumber(duration)) throw new BadReceiver("Invalid duration");
+                }
+                end=endpoint(options.end);
+                start=endpoint(options.start);
+                hasOptions=start!==undefined || end!==undefined || duration!==undefined || data!==undefined;
+            } else if(options!=null) start=string(options);
+            if(endMark!==undefined) endMark=string(endMark);
+            if(hasOptions && (endMark!==undefined || (start===undefined && end===undefined) ||
+               (duration!==undefined && start!==undefined && end!==undefined)))
+                throw new BadReceiver("Invalid measure options");
+            if(endMark!==undefined) end=endMark;
+            if(end!==undefined) end=timestamp(end);
+            else if(duration===undefined) end=native("timerNow");
+            if(start!==undefined) start=timestamp(start);
+            if(duration!==undefined) {
+                duration=timestamp(duration);
+                if(end===undefined) end=start+duration;
+                else start=end-duration;
+            }
+            if(start===undefined) start=0;
+            return recordTime(name,"measure",start,end-start,data);
         },
+        clearMarks(name=undefined){timing(this);clearTimes("mark",name);},
+        clearMeasures(name=undefined){timing(this);clearTimes("measure",name);},
         getEntries(){timing(this);return entries();},
         getEntriesByName(name,type=undefined){
             timing(this);

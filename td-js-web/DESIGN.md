@@ -578,12 +578,16 @@ from timer handles. The current scheduler drains microtasks after
 the batch and has no display refresh signal. Ordinary timer and
 event tasks can still publish independently between frames.
 
-User Timing marks use that same clock. `performance.mark` accepts a
-finite nonnegative startTime and structured-clones detail. The page
-keeps its marks in start time order, stable on ties. getEntries,
-getEntriesByType and getEntriesByName return fresh arrays of those
-entries. clearMarks drops all marks or those with the given name.
-There are no measures or resource timing entries.
+User Timing uses that same clock. `performance.mark` accepts a finite
+nonnegative startTime. `performance.measure` takes optional mark names
+or a dictionary with start, end and duration. Endpoints can be finite
+nonnegative milliseconds or the most recently recorded mark of a given
+name. A duration supplies one missing endpoint. Otherwise start defaults
+to zero and end to the current clock. Both methods structured-clone
+detail before publishing an entry. getEntries, getEntriesByType and
+getEntriesByName return fresh arrays in start time order, stable on
+ties. clearMarks and clearMeasures drop only entries of their own type,
+optionally by name. There are no resource or navigation timing entries.
 
 ## Navigator and randomness
 

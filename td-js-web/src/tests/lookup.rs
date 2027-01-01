@@ -585,6 +585,90 @@ fn loader_marks_are_ordered_and_clearable() {
 }
 
 #[test]
+fn measures_use_marks_clock_and_options_and_share_the_timeline() {
+    let mut p = page("", false);
+    run(
+        &mut p,
+        r#"
+        const p=performance;
+        const first=p.mark('load',{startTime:1});
+        const start=p.mark('load',{startTime:5});
+        const end=p.mark('ready',{startTime:12});
+        const span=p.measure('load','load','ready');
+        const detail={nested:{v:1}};
+        const part=p.measure('part',{start:'load',duration:3,detail});
+        detail.nested.v=2;
+        if(span.entryType!=='measure'||span.name!=='load'||span.startTime!==5||
+           span.duration!==7||span.detail!==null||part.startTime!==5||
+           part.duration!==3||part.detail.nested.v!==1)throw 1;
+        const other=p.measure('part',{duration:2,end:'ready'});
+        const reversed=p.measure('reverse',{start:11,end:8});
+        const early=p.measure('early',undefined,'load');
+        const current=p.measure('current');
+        if(other.startTime!==10||other.duration!==2||
+           reversed.duration!==-3||early.startTime!==0||early.duration!==5||
+           current.duration!==p.now()||current.startTime!==0)throw 2;
+        const all=p.getEntries();
+        if(all.length!==9||all[0]!==early||all[3]!==start||all[4]!==span||
+           all[5]!==part||all[8]!==end)throw 3;
+        all.length=0;
+        if(p.getEntriesByType('measure').length!==6||
+           p.getEntriesByName('load','measure')[0]!==span||
+           p.getEntriesByName('load','mark')[0]!==first)throw 4;
+        p.clearMeasures('load');
+        p.clearMarks('ready');
+        if(p.getEntriesByName('load').length!==2||
+           p.getEntriesByName('ready').length!==0||p.getEntries().length!==7)throw 5;
+        p.clearMarks();
+        if(p.getEntries().length!==5)throw 6;
+        p.clearMeasures();
+        if(p.getEntries().length!==0)throw 7;
+    "#,
+    );
+}
+
+#[test]
+fn invalid_measures_never_publish_an_entry() {
+    let mut p = page("", false);
+    run(
+        &mut p,
+        r#"
+        const p=performance;
+        function rejects(name,f){
+            try{f()}catch(e){if(e.name===name)return;throw e}
+            throw 1;
+        }
+        for(const f of [
+            ()=>p.measure(),()=>p.measure.call({},'x'),()=>p.clearMeasures.call({}),
+            ()=>p.measure('x',{duration:1}),()=>p.measure('x',{detail:0}),
+            ()=>p.measure('x',{start:1,end:2,duration:1}),
+            ()=>p.measure('x',{start:0},'end'),()=>p.measure('x',{start:-1}),
+            ()=>p.measure('x',{end:Infinity}),()=>p.measure('x',{start:NaN}),
+            ()=>p.measure('x',{end:5,duration:-1})
+        ]) rejects('TypeError',f);
+        rejects('SyntaxError',()=>p.measure('missing','unknown'));
+        rejects('DataCloneError',()=>p.measure('bad',{start:1,detail:()=>1}));
+        let order='';
+        const m=p.measure('only',{
+            get detail(){order+='d';return {n:5}},
+            get duration(){order+='t'},
+            get end(){order+='e';return 2},
+            get start(){order+='s';return 0}
+        });
+        if(order!=='dtes'||m.detail.n!==5||m.duration!==2)throw 2;
+        rejects('SyntaxError',()=>p.measure('next',{end:'only'}));
+        if(p.getEntries().length!==1)throw 3;
+        p.mark("again",{startTime:8});
+        p.mark("again",{startTime:3});
+        const later=p.measure("latest",{start:"again",end:10});
+        if(later.startTime!==3||later.duration!==7)throw 4;
+        Array.prototype.sort=()=>{throw 5};
+        if(p.getEntries()[3].startTime!==8)throw 6;
+    "#,
+    );
+}
+
+#[test]
 fn live_members_reuse_the_paid_walk_for_every_index() {
     let [short,long]=[4,2_000].map(|count|{
         let mut p=page(&format!("<main>{}</main>","<b name=row class=each></b>".repeat(count)),false);
