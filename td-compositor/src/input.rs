@@ -19069,6 +19069,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_job_notice_waits_while_the_resume_lock_is_owed() {
+        let seat = LockedSeat::open(&[]);
+        seat.login.answer(&root_answer(STATES[0].0)).unwrap();
+        let (resume, clocks) = seat.resume();
+        assert!(!resume.check());
+        clocks.suspend(Duration::from_secs(3));
+        let mut runtime = seat.runtime.lock().unwrap();
+        let name = crate::job_name::Name::parse("mail").unwrap();
+        assert!(!runtime.session_locked());
+        assert!(!runtime.job_notice(name, true).unwrap());
+        assert!(resume.watch().woken);
+        assert!(!runtime.has_notice());
+        made(&resume);
+        assert!(runtime.job_notice(name, true).unwrap());
+    }
+
     /// Before a repaint that could show a client: after a suspend the
     /// window's new frame is held, the frame from before the suspend stays
     /// on glass, and the monitor is woken; its lock then paints the lock

@@ -7294,6 +7294,17 @@ sessions also offer separately enabled input and public capture, specified in
 [AUTOMATION.md](AUTOMATION.md). Neither grant can be enabled by a request or
 reach physical-origin trusted attention.
 
+### Personal job notices
+
+`job-failed NAME` and `job-clear NAME` use the same human-only admission
+as `lock-state`. NAME follows [td-jobs](../td-jobs/DESIGN.md#one-file-per-job).
+No command, log or error text is accepted. A failure shows `Job failed:`
+and that name on the ordinary bar for its usual four seconds. While the
+display sleeps, a resume lock is pending, the desktop is locked, secure
+attention is active or another notice is visible, the compositor answers
+`unavailable` so the service can try delivery later. A repeat of a visible
+notice leaves its time alone. A clear removes only that job's notice.
+
 ### Why a socket and not a protocol
 
 A caller here has no surface, no buffer and no registry. It is a one-shot that

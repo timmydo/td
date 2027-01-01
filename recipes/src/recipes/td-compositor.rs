@@ -130,6 +130,7 @@ const MODULES: &[(&str, &str)] = &[
     ),
     ("help", include_str!("../../../td-compositor/src/help.rs")),
     ("input", include_str!("../../../td-compositor/src/input.rs")),
+    ("job_name", include_str!("../../../td-jobs/src/name.rs")),
     (
         "keyboard",
         include_str!("../../../td-compositor/src/keyboard.rs"),

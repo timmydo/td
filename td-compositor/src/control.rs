@@ -33,6 +33,7 @@ use crate::authority::{
     CacheAnswer, CacheRecord, CacheVerb, GrantAccess, GrantAnswer, GrantKind, GrantNetwork,
     GrantOutcome, GrantRequest, GrantVerb, GRANT_PATH_BYTES,
 };
+use crate::job_name::Name as JobName;
 use crate::layout::{Command, Direction, Presentation, Rect, FINAL_WORKSPACE, INITIAL_WORKSPACE};
 use crate::reportable::reportable;
 use crate::runtime::{Runtime, Sent};
@@ -97,6 +98,8 @@ pub enum Request {
     /// Report whether the lock surface is up: `locked` or `unlocked`. What
     /// the session's removable-media watcher reads before it mounts.
     LockState,
+    JobFailed(JobName),
+    JobClear(JobName),
     /// Report resume detection's count: `resumes N frames M`, the
     /// suspends this generation has seen and the client frames submitted
     /// while the last one's lock was owed (td-compositor/DESIGN.md item 7).
@@ -402,6 +405,8 @@ pub const USAGE: &[(&str, &str)] = &[
         "layout",
         "report the windows, their workspaces and their rectangles",
     ),
+    ("job-failed <name>", "show a personal job failure on the unlocked bar"),
+    ("job-clear <name>", "clear that job's failure notice"),
     (
         "lock-state",
         "report whether the session is locked: locked or unlocked",
@@ -575,6 +580,8 @@ impl Request {
         let request = match verb {
             "layout" => Request::Layout,
             "lock-state" => Request::LockState,
+            "job-failed" => Request::JobFailed(job_name(words.next())?),
+            "job-clear" => Request::JobClear(job_name(words.next())?),
             "resume-state" => Request::ResumeState,
             "dmabuf" => Request::Dmabuf,
             "gpu-selftest" => Request::GpuSelftest,
@@ -687,6 +694,8 @@ impl std::fmt::Display for Request {
         match *self {
             Request::Layout => out.write_str("layout"),
             Request::LockState => out.write_str("lock-state"),
+            Request::JobFailed(name) => write!(out, "job-failed {name}"),
+            Request::JobClear(name) => write!(out, "job-clear {name}"),
             Request::ResumeState => out.write_str("resume-state"),
             Request::Dmabuf => out.write_str("dmabuf"),
             Request::GpuSelftest => out.write_str("gpu-selftest"),
@@ -803,6 +812,10 @@ fn key_time(word: Option<&str>) -> Result<u32, &'static str> {
         return Err("time-ms must be an unsigned decimal u32");
     }
     word.parse().map_err(|_| "time-ms outside u32")
+}
+
+fn job_name(word: Option<&str>) -> Result<JobName, &'static str> {
+    JobName::parse(word.ok_or("a job name is required")?)
 }
 
 fn parse_session(word: &str) -> Option<u128> {
@@ -1435,6 +1448,15 @@ pub fn apply(runtime: &mut Runtime, request: Request) -> Result<Answer, String> 
             }
             return Ok(Answer::Ok);
         }
+        Request::JobFailed(name) | Request::JobClear(name) => {
+            return Ok(
+                if runtime.job_notice(name, matches!(request, Request::JobFailed(_)))? {
+                    Answer::Ok
+                } else {
+                    Answer::NoticeBusy
+                },
+            );
+        }
         Request::LockState => {
             let state = if runtime.session_locked() {
                 "locked\n"
@@ -1527,6 +1549,7 @@ pub fn apply(runtime: &mut Runtime, request: Request) -> Result<Answer, String> 
 #[derive(Debug)]
 pub enum Answer {
     Ok,
+    NoticeBusy,
     GpuUnavailable,
     GpuStartFailed,
     InputDisabled,
@@ -1658,6 +1681,7 @@ fn apply_parsed(
     let mut storage = [0; 128];
     let reply = match outcome {
         Ok(Answer::Ok) => "ok\n",
+        Ok(Answer::NoticeBusy) => "unavailable desktop notice deferred\n",
         Ok(Answer::GpuStartFailed) => "unavailable GPU test worker could not start\n",
         Ok(Answer::GpuUnavailable) => {
             "unavailable GPU test needs an unlocked amdgpu session and runs once\n"
@@ -3631,6 +3655,8 @@ mod tests {
             Request::Layout,
             Request::LockState,
             Request::ResumeState,
+            Request::JobFailed(JobName::parse("mail-backup").unwrap()),
+            Request::JobClear(JobName::parse("mail-backup").unwrap()),
             Request::Dmabuf,
             Request::GpuSelftest,
             Request::GpuStats,
@@ -7378,6 +7404,51 @@ mod tests {
             "error the session is locked\n"
         );
         assert_eq!(queued.supervised(), None);
+    }
+
+    #[test]
+    fn job_notices_wait_for_the_bar_and_clear_only_their_own_failure() {
+        let dir = crate::temp_dir::TempDir::new("job-notice").unwrap();
+        let fb =
+            crate::framebuffer::Framebuffer::test_file(&dir.join("fb"), 800, 600, 3200).unwrap();
+        let runtime = Mutex::new(Runtime::new(fb));
+        for line in [
+            "job-failed",
+            "job-failed ../x",
+            "job-failed foo reason",
+            "job-clear .hidden",
+        ] {
+            assert!(answer(&runtime, line).starts_with("error "), "{line}");
+        }
+        assert_eq!(answer(&runtime, "job-failed mail-backup"), "ok\n");
+        assert_eq!(answer(&runtime, "job-failed mail-backup"), "ok\n");
+        assert!(answer(&runtime, "job-failed other").starts_with("unavailable "));
+        assert_eq!(answer(&runtime, "job-clear other"), "ok\n");
+        assert_eq!(
+            runtime.lock().unwrap().take_notice().as_deref(),
+            Some("Job failed: mail-backup")
+        );
+        assert_eq!(answer(&runtime, "job-failed other"), "ok\n");
+        assert_eq!(answer(&runtime, "job-clear other"), "ok\n");
+        assert!(!runtime.lock().unwrap().has_notice());
+        runtime
+            .lock()
+            .unwrap()
+            .input_notice("KEYBOARD ADDED")
+            .unwrap();
+        assert_eq!(answer(&runtime, "job-clear other"), "ok\n");
+        assert!(answer(&runtime, "job-failed other").starts_with("unavailable "));
+        assert_eq!(
+            runtime.lock().unwrap().take_notice().as_deref(),
+            Some("KEYBOARD ADDED")
+        );
+        {
+            let mut rt = runtime.lock().unwrap();
+            rt.enable_attention(true);
+            rt.lock_session(&crate::input::test_origin()).unwrap();
+        }
+        assert!(answer(&runtime, "job-failed other").starts_with("unavailable "));
+        assert!(!runtime.lock().unwrap().has_notice());
     }
 
     #[test]

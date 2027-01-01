@@ -1832,6 +1832,11 @@ devbox marker's `condition-path=`, so any other server skips them. They
 require td-firstboot alone and follow devbox-keys and healthwatch, so
 that no check slows the health probes or starts on a boot that
 healthwatch is about to end.
+On an installed desktop, `td-jobs` runs as the primary account in the
+session group after wayland and netup. It owns the personal schedule,
+including the check for an unlocked desktop
+([personal jobs](../td-jobs/DESIGN.md)). The supervisor stops its whole
+group like any other daemon's (§4). It has no part in boot health.
 The desktop's td-agent unit uses primary activation too. It runs
 the existing broker as the human after fetchd and workspace-intake.
 The broker requests its isolated desktop worker from that intake.
@@ -2591,10 +2596,11 @@ workload delegation (`td-user-*`, `td-app-*`, `td-workload-*`,
   watcher, in the account's session leaf, then drains and removes it;
 - a leaf named `session`, any account's, never whole: it holds the
   human's terminal and every `cgroup=session` unit (`terminal`, `fetchd`,
-  `egressd`, `vm-guest`, `forge-worker`, `forge-reviewer`, `media-watch` for the human; an application
-  account's `mail-fetch`, `news-fetch`, `web-fetch`) and td-jail's stage
-  1 and cleanup watcher. A sandbox's sibling `builders` leaf has the
-  same treatment because unrelated checks share it. In either case
+  `egressd`, `vm-guest`, `forge-worker`, `forge-reviewer`, `media-watch` and
+  `td-jobs` for the human, an application account's `mail-fetch`,
+  `news-fetch` and `web-fetch`) and td-jail's stage 1 and cleanup
+  watcher. A sandbox's sibling `builders` leaf has the same treatment
+  because unrelated checks share it. In either case
   the candidate is its largest process alone,
   ranked by that process's `RssAnon`, `RssShmem` and `VmSwap`, since that
   is all its kill frees, and sent `SIGKILL` through `send_signal`. The

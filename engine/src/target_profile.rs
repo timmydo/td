@@ -117,6 +117,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-install",
     "td-install-vm-test",
     "td-jail",
+    "td-jobs",
     "td-kexec",
     "td-link",
     "td-link-runtime",

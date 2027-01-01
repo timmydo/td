@@ -7461,6 +7461,39 @@ impl Runtime {
             .is_some_and(|owned| owned.kind == OwnedKind::Picture)
     }
 
+    /// Acknowledging while the display is dark would spend the notice
+    /// unseen. A clear belongs only to the job that put it on the bar.
+    pub(crate) fn job_notice(
+        &mut self,
+        name: crate::job_name::Name,
+        failed: bool,
+    ) -> Result<bool, String> {
+        let mut storage = [0; 272];
+        let text = crate::allocation::format_into(&mut storage, format_args!("Job failed: {name}"))
+            .map_err(|_| String::new())?;
+        let same = self.scene.notice() == Some(text);
+        if !failed {
+            if same {
+                self.notice_until = None;
+                self.scene.set_notice(None);
+                self.repaint();
+            }
+            return Ok(true);
+        }
+        if self.scene.private_screen() || self.display.asleep() || self.resume_withholds() {
+            return Ok(false);
+        }
+        if self.scene.notice().is_some() {
+            return Ok(same);
+        }
+        let owned =
+            crate::allocation::string_in(&self.admission, text).map_err(|_| String::new())?;
+        if self.notice(owned) {
+            self.repaint();
+        }
+        Ok(true)
+    }
+
     /// A late keyboard's or pointer's notice (td-compositor/DESIGN.md,
     /// "Input hotplug"), or a program refused or ended at a limit, on the
     /// bar as a screenshot's is, while the session is unlocked. Advisory:
@@ -16862,6 +16895,24 @@ mod tests {
         runtime.attention(&origin, false).unwrap();
         runtime.fail_every_repaint();
         assert!(runtime.suspend_presentation().is_err());
+    }
+
+    #[test]
+    fn a_job_notice_waits_for_the_display_to_wake() {
+        let (chain, _log) = crate::drm::testing::chain(800, 600);
+        let mut runtime = Runtime::new(chain);
+        let name = crate::job_name::Name::parse("mail").unwrap();
+        let now = Instant::now();
+        runtime.request_display_sleep();
+        runtime.display_idle_tick(now);
+        assert!(runtime.display_asleep());
+        assert!(!runtime.job_notice(name, true).unwrap());
+        assert!(!runtime.has_notice());
+        assert!(runtime.display_asleep());
+        runtime.input_activity(now);
+        assert!(!runtime.display_asleep());
+        assert!(runtime.job_notice(name, true).unwrap());
+        assert_eq!(runtime.take_notice().as_deref(), Some("Job failed: mail"));
     }
 
     /// The menu's `D` sleeps the display at the next tick without waiting

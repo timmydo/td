@@ -8539,6 +8539,7 @@ mod tests {
                 "td-init",
                 "td-install",
                 "td-jail",
+                "td-jobs",
                 "td-kexec",
                 "td-link",
                 "td-link-runtime",

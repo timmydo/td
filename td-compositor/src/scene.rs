@@ -2861,7 +2861,6 @@ impl Scene {
         self.screenshot.saves()
     }
 
-    #[cfg(test)]
     pub(crate) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
     }

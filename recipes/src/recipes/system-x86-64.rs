@@ -1930,6 +1930,7 @@ const TD_SVC_UNITS: &[&str] = &[
     "wayland",
     "seat-access-evidence",
     "terminal",
+    "td-jobs",
     "media-watch",
     "applications-workspace",
     "mail",
@@ -3145,6 +3146,16 @@ fn build_desktop_td_svc_conf() -> String {
          ready=/bin/td-login exec-primary -- /bin/td-term probe /run/user/{ui_uid}/td-term-ready\n\
          ready-timeout=30\n\
          restart=always\n\
+         \n\
+         [td-jobs]\n\
+         type=daemon\n\
+         cgroup=session\n\
+         unless-exists={live_medium}\n\
+         exec=/bin/td-login exec-primary -- /bin/env XDG_RUNTIME_DIR=/run/user/{ui_uid} WAYLAND_DISPLAY={wayland_socket} /bin/td-jobs serve {control_socket}\n\
+         after=wayland,netup\n\
+         requires=wayland,td-firstboot\n\
+         restart=always\n\
+         log=/var/log/svc/td-jobs.log\n\
          \n\
          # Mounts removable media that arrive while the compositor says the\n\
          # session is unlocked; one that arrives behind the lock waits for a\n\
@@ -6758,6 +6769,14 @@ fn collect_root_steps(
             link: "{root}/real-root/bin/td-disks".into(),
         })?;
         add(Step::CopyTree {
+            from: "{in:td-jobs}".into(),
+            dest: "{root}/real-root{in:td-jobs}".into(),
+        })?;
+        add(Step::Symlink {
+            target: "{in:td-jobs}/bin/td-jobs".into(),
+            link: "{root}/real-root/bin/td-jobs".into(),
+        })?;
+        add(Step::CopyTree {
             from: "{in:td-taskmgr}".into(),
             dest: "{root}/real-root{in:td-taskmgr}".into(),
         })?;
@@ -8127,6 +8146,7 @@ const DESKTOP_INPUTS: &[&str] = &[
     "noto-fonts",
     "td-taskmgr",
     "td-time",
+    "td-jobs",
     "td-disks",
     "td-review",
     "td-settings",
@@ -8524,6 +8544,7 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
                 "td-profiler",
                 "td-taskmgr",
                 "td-time",
+                "td-jobs",
                 "td-disks",
                 "td-review",
                 "td-settings",
@@ -11053,6 +11074,7 @@ td_login() {
             ("td-taskmgr", "td-taskmgr"),
             ("td-review", "td-review"),
             ("td-settings", "td-settings"),
+            ("td-jobs", "td-jobs"),
             ("td-agent", "td-agent"),
             ("td-sandbox", "td-sandbox"),
             ("td-photo", "td-photo"),
@@ -11609,6 +11631,7 @@ td_login() {
             "mail-evidence",
             // The installer's own medium is USB: a live boot mounts no media.
             "media",
+            "td-jobs",
             "media-watch",
             "news",
             "news-evidence",
@@ -12113,6 +12136,26 @@ td_login() {
     }
 
     #[test]
+    fn personal_jobs_run_as_the_human_only_on_an_installed_desktop() {
+        assert_eq!(
+            unit_key("td-jobs", "exec").unwrap(),
+            format!("/bin/td-login exec-primary -- /bin/env XDG_RUNTIME_DIR=/run/user/{UI_UID} WAYLAND_DISPLAY={WAYLAND_SOCKET} /bin/td-jobs serve {CONTROL_SOCKET}")
+        );
+        assert_eq!(unit_key("td-jobs", "cgroup").as_deref(), Some("session"));
+        assert_eq!(
+            unit_key("td-jobs", "requires").as_deref(),
+            Some("wayland,td-firstboot")
+        );
+        assert_eq!(
+            unit_key("td-jobs", "unless-exists").as_deref(),
+            Some(LIVE_MEDIUM)
+        );
+        assert_eq!(unit_key("td-jobs", "restart").as_deref(), Some("always"));
+        assert!(ordered_before("wayland", "td-jobs"));
+        assert!(!build_td_svc_conf(&SERVER).contains("[td-jobs]"));
+    }
+
+    #[test]
     fn the_desktop_agent_is_a_primary_activation_unit() {
         assert_eq!(
             unit_key("td-agent", "exec").as_deref(),
@@ -12158,6 +12201,7 @@ td_login() {
             ("sandbox-evidence", vec!["agent-workspace-evidence"]),
             ("terminal", vec!["wayland"]),
             ("media", vec!["td-firstboot"]),
+            ("td-jobs", vec!["wayland", "netup"]),
             ("media-watch", vec!["wayland", "media"]),
             ("applications-workspace", vec!["terminal"]),
             (
@@ -20372,6 +20416,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
             "td-editor",
             "td-pass",
             "td-desktop",
+            "td-jobs",
             "td-dua",
             "td-settings",
             "td-software",
@@ -20992,6 +21037,7 @@ mod server_tests {
             "td-term",
             "td-taskmgr",
             "td-time",
+            "td-jobs",
             "td-disks",
             "td-review",
             "td-settings",

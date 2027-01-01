@@ -149,6 +149,8 @@ mod gpu;
 mod headless;
 mod help;
 mod input;
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-jobs/src/name.rs")]
+mod job_name;
 mod keyboard;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-keyboard/keymap.rs")]
 mod keymap;
@@ -1535,6 +1537,7 @@ mod confinement {
         "reportable.rs",
         "wire.rs",
         "proc_status.rs",
+        "job_name.rs",
         "keymap.rs",
         "gregorian.rs",
         "gzip.rs",
@@ -1618,6 +1621,7 @@ mod confinement {
         ("headless.rs", include_str!("headless.rs")),
         ("help.rs", include_str!("help.rs")),
         ("input.rs", include_str!("input.rs")),
+        ("job_name.rs", include_str!("../../td-jobs/src/name.rs")),
         ("keyboard.rs", include_str!("keyboard.rs")),
         ("keymap.rs", include_str!("../../td-keyboard/keymap.rs")),
         ("launcher.rs", include_str!("launcher.rs")),
@@ -4432,7 +4436,18 @@ pub struct MappedRegion {
         // nothing, and a staged cursor change, at once or at the frame
         // clock's deadline, does not wait on a withheld paint.
         // The agent handoff checks the same gate on capture and collection.
-        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 16);
+        // A job failure waits until the desktop can show the notice.
+        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 17);
+        assert!(runtime
+            .split_once("fn job_notice(")
+            .unwrap()
+            .1
+            .split_once("\n    }")
+            .unwrap()
+            .0
+            .contains(
+                "self.scene.private_screen() || self.display.asleep() || self.resume_withholds()"
+            ));
         assert!(runtime
             .split_once("fn agent_capture_allowed(")
             .unwrap()
