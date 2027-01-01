@@ -123,6 +123,75 @@ fn living(session: &str) -> std::io::Result<Vec<(String, String, String)>> {
     Ok(found)
 }
 
+/// Whether every one of `threads` that is in `session` sleeps or is stopped. Each is
+/// the PID of its process and its `stat`.
+fn rests(session: &str, threads: &[(String, String)]) -> bool {
+    // What the kernel calls PF_FORKNOEXEC. Any but a first thread has it for good.
+    const YET_TO_EXEC: u64 = 0x40;
+    let (mut waiting, mut held) = (Vec::new(), Vec::new());
+    for (pid, stat) in threads {
+        // After the name: the state, the parent, the group, the session, the terminal,
+        // its group and the flags.
+        let fields = stat.rsplit(") ").next().unwrap_or_default();
+        let fields: Vec<&str> = fields.split(' ').collect();
+        let [state, parent, _, of, _, _, flags, ..] = fields.as_slice() else {
+            continue;
+        };
+        if *of != session {
+            continue;
+        }
+        let first = stat.split(' ').next() == Some(pid);
+        match *state {
+            "S" | "Z" => {}
+            "T" if first && flags.parse().is_ok_and(|it: u64| it & YET_TO_EXEC != 0) => {
+                held.push(*parent);
+            }
+            "T" => {}
+            "D" => waiting.push(pid.as_str()),
+            _ => return false,
+        }
+    }
+    // A thread starts a program in that state, and stays in it where the program is
+    // stopped before its `exec`. Any other waits for a disk, and goes on.
+    waiting.iter().all(|pid| {
+        let at = held.iter().position(|parent| parent == pid);
+        at.map(|at| held.swap_remove(at)).is_some()
+    })
+}
+
+/// A shell that waits for a disk is not at rest because a job of it is stopped.
+#[test]
+fn a_shell_that_waits_for_a_disk_is_busy() {
+    let shell = |state: &str| {
+        let first = (
+            "10".to_owned(),
+            "10 (sh) S 3 10 10 34816 10 4194304 1".into(),
+        );
+        let own = format!("22 (sh) {state} 3 10 10 34816 10 4194368 1");
+        [first, ("10".to_owned(), own)]
+    };
+    let program = |exec: bool| {
+        let flags = if exec { 0x40_0000 } else { 0x40_0040 };
+        let first = format!("31 (a) b) T 10 31 10 34816 10 {flags} 1");
+        let other = "38 (a) b) T 10 31 10 34816 10 4194368 1";
+        [first, other.into()].map(|stat| ("31".to_owned(), stat))
+    };
+    for (state, programs, rest) in [
+        ("S", vec![], true),
+        ("R", vec![], false),
+        ("D", vec![], false),
+        ("S", vec![program(true)], true),
+        ("D", vec![program(true)], false),
+        // It has yet to run what it is started for.
+        ("D", vec![program(false)], true),
+        ("R", vec![program(false)], false),
+    ] {
+        let threads = [shell(state).to_vec(), programs.concat()].concat();
+        assert_eq!(rests("10", &threads), rest, "{state} {programs:?}");
+        assert!(rests("11", &threads), "another session");
+    }
+}
+
 struct Transcript {
     output: Receiver<pty::Output>,
     pending: Vec<u8>,
@@ -976,38 +1045,23 @@ impl Fixture {
         let deadline = Instant::now() + PATIENCE;
         while quiet < 3 {
             assert!(Instant::now() < deadline, "the shells do not come to rest");
-            quiet += 1;
-            let (mut waiting, mut stopped_in) = (Vec::new(), Vec::new());
+            let mut threads = Vec::new();
             for process in std::fs::read_dir("/proc")? {
                 let process = process?;
-                let Ok(threads) = std::fs::read_dir(process.path().join("task")) else {
+                let Ok(tasks) = std::fs::read_dir(process.path().join("task")) else {
                     continue;
                 };
-                for thread in threads.flatten() {
+                let pid = process.file_name().to_string_lossy().into_owned();
+                for thread in tasks.flatten() {
                     let stat = std::fs::read_to_string(thread.path().join("stat"));
-                    let stat = stat.unwrap_or_default();
-                    // After the name: the state, the parent, the group, the session.
-                    let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
-                    let (state, parent) = (fields.next(), fields.next());
-                    if fields.nth(1) != Some(&session) {
-                        continue;
-                    }
-                    match state {
-                        Some("S" | "Z") => {}
-                        Some("T") => stopped_in.extend(parent.map(str::to_owned)),
-                        Some("D") => waiting.push(process.file_name()),
-                        _ => quiet = 0,
-                    }
+                    threads.push((pid.clone(), stat.unwrap_or_default()));
                 }
             }
-            // A thread starts a program in that state, and stays in it where the
-            // program is stopped before its `exec`. Any other waits for a disk.
-            if !waiting
-                .iter()
-                .all(|it| stopped_in.iter().any(|parent| it == parent.as_str()))
-            {
-                quiet = 0;
-            }
+            quiet = if rests(&session, &threads) {
+                quiet + 1
+            } else {
+                0
+            };
         }
         Ok(())
     }
