@@ -927,6 +927,7 @@ fn bootstrap_stage0(
         forward_to_stderr(&build);
     }
     if !build.status.success() {
+        keep_failure(build.stdout);
         return Err("the stage0 cargo build failed (see stderr)".to_string());
     }
 
@@ -1395,17 +1396,27 @@ pub(crate) fn test_recipe_eval(root: &Path, base: &Path) -> Result<(), String> {
     evaluator_cargo(root, base, &ProvisionEnv::from_env(root), false).map(|_| ())
 }
 
+/// What the last control-plane Cargo that failed in a forge run wrote. The
+/// check loop takes it for the run's manifest, which no engine file writes.
+static FAILURE: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+fn keep_failure(output: Vec<u8>) {
+    if forge_mode() {
+        *FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = output;
+    }
+}
+
+pub(crate) fn take_failure() -> Vec<u8> {
+    std::mem::take(&mut FAILURE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 // Placement commands reserve stdout for the placed path. The test command
 // also needs a private copy of libtest's stdout to check the passing count.
+// Live, the output has both streams, for `take_failure`.
 fn provisioning_output(cmd: &mut Command, tests: bool) -> std::io::Result<std::process::Output> {
     if crate::host_bin::forge_live_log() {
         let admission = td_engine::allocation::Alloc::UNLIMITED;
-        crate::host_bin::live_cargo(
-            &admission,
-            cmd.stderr(Stdio::inherit()),
-            &mut std::io::stderr(),
-            tests,
-        )
+        crate::host_bin::live_joined(&admission, cmd, &mut std::io::stderr(), tests)
     } else {
         cmd.output()
     }
@@ -1507,6 +1518,7 @@ fn evaluator_cargo(
         } else {
             "test"
         };
+        keep_failure(output.stdout);
         return Err(format!("evaluator Cargo {action} failed ({status})"));
     }
     Ok((target_dir, target))
@@ -2198,6 +2210,45 @@ mod tests {
         let missing = build_recipe_eval(&root, &root, &base_env()).unwrap_err();
         assert!(missing.starts_with(td_engine::exit::UNPROVISIONED_TAG));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Both streams of it, for the forge's manifest.
+    #[test]
+    fn a_forge_run_keeps_what_a_control_plane_build_said() {
+        const CHILD: &str = "TD_TEST_FORGE_PROVISION";
+        if std::env::var_os(CHILD).is_some() {
+            let (root, env) = native_fixture("forge-provision-said");
+            write_exec(
+                &root.join("toolchain/bin/cargo"),
+                "echo \"error: $1\" >&2; echo 'test a ... FAILED'; exit 101\n",
+            );
+            let said = |action| format!("error: {action}\ntest a ... FAILED\n").into_bytes();
+            assert!(build_recipe_eval(&root, &root, &env).is_err());
+            assert_eq!(take_failure(), said("build"));
+            assert!(evaluator_cargo(&root, &root, &env, false).is_err());
+            assert_eq!(take_failure(), said("test"));
+            let out = root.join("out");
+            assert!(bootstrap_stage0(&root, &env, &out, false, None).is_err());
+            assert_eq!(take_failure(), said("build"));
+            assert!(take_failure().is_empty());
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stage0::tests::a_forge_run_keeps_what_a_control_plane_build_said",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TD_CHECK_FORGE_LIVE_LOG", "1")
+            .env(td_engine::exit::CHECK_FORGE_ENV, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{output:?}"
+        );
     }
 
     // Pin the exact `\x1f`-field layout of the encoded musl rustflags (review PR

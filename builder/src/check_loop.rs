@@ -197,6 +197,41 @@ fn provision_stage0(root: &Path, cold: bool) -> Result<(String, String), CheckEr
     Ok((tb.display().to_string(), cb))
 }
 
+/// Run a step that comes before the gates, for the forge's manifest: a phase,
+/// and an entry where it fails or is one of the recipe checks.
+fn ahead_of_gates<T>(
+    root: &Path,
+    step: crate::forge_manifest::Step,
+    work: impl FnOnce() -> Result<T, CheckError>,
+) -> Result<T, CheckError> {
+    use crate::forge_manifest::{Answer, Kind};
+    let started = std::time::Instant::now();
+    // What an earlier step wrote before it found another way is not this one's.
+    let _ = crate::stage0::take_failure();
+    let done = work();
+    let took = started.elapsed();
+    let millis = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+    let (kind, name) = step;
+    match &done {
+        Ok(_) => {
+            let phase = name.split('#').next().unwrap_or(name);
+            crate::forge_manifest::phase_detail(root, phase, took, "-");
+            if kind == Kind::RecipeCheck {
+                crate::forge_manifest::step(root, step, Answer::Pass, millis, None);
+            }
+        }
+        Err(e) => {
+            let alloc = &td_engine::allocation::Alloc::UNLIMITED;
+            let mut why = crate::stage0::take_failure();
+            if let Ok(e) = td_engine::allocation::format_in(alloc, format_args!("{e}\n")) {
+                let _ = td_engine::allocation::extend_from_slice_in(alloc, &mut why, e.as_bytes());
+            }
+            crate::forge_manifest::step(root, step, Answer::Fail, millis, Some(&why));
+        }
+    }
+    done
+}
+
 fn preparation_error(error: String) -> CheckError {
     match error.strip_prefix(UNPROVISIONED_TAG) {
         Some(reason) => CheckError::Unprovisioned(fatal(reason)),
@@ -929,35 +964,31 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
         return integration_tier(&root, placed);
     }
     let provision = start(Phase::Provision);
+    use crate::forge_manifest::{COLD_PLACEMENT, EVALUATOR, RECIPE_TESTS, STAGE0};
     guard_netns_probe()?;
-    let started = std::time::Instant::now();
-    let (tb, stage0_canon) = provision_stage0(&root, plan.cold)?;
-    crate::forge_manifest::phase(&root, "stage0", started);
+    let (tb, stage0_canon) = ahead_of_gates(&root, STAGE0, || provision_stage0(&root, plan.cold))?;
     let placed = if listing_only {
         String::new()
     } else {
-        let started = std::time::Instant::now();
-        let placed =
-            crate::stage0::recipe_eval_for_check(&root, &eval_base).map_err(preparation_error)?;
-        crate::forge_manifest::phase(&root, "evaluator", started);
-        placed
+        ahead_of_gates(&root, EVALUATOR, || {
+            crate::stage0::recipe_eval_for_check(&root, &eval_base).map_err(preparation_error)
+        })?
     };
     drop(provision);
     let cold = if plan.cold {
         let _span = start(Phase::Preflight);
-        let started = std::time::Instant::now();
-        let prepared = crate::gate_bodies::prepare_cold_start(&root, resume)?;
-        crate::forge_manifest::phase(&root, "stage0-cold-placement", started);
-        Some(prepared)
+        Some(ahead_of_gates(&root, COLD_PLACEMENT, || {
+            Ok(crate::gate_bodies::prepare_cold_start(&root, resume)?)
+        })?)
     } else {
         None
     };
     if plan.recipes {
         let _span = start(Phase::Preflight);
         println!(">> recipe-rs: test recipes for the static control-plane target");
-        let started = std::time::Instant::now();
-        crate::stage0::test_recipe_eval(&root, &eval_base).map_err(preparation_error)?;
-        crate::forge_manifest::phase(&root, "recipe-rs", started);
+        ahead_of_gates(&root, RECIPE_TESTS, || {
+            crate::stage0::test_recipe_eval(&root, &eval_base).map_err(preparation_error)
+        })?;
     }
     let warm = start(Phase::Warm);
     let warm_started = std::time::Instant::now();
@@ -1104,6 +1135,55 @@ fn integration_tier(root: &Path, placed: Result<String, String>) -> Result<i32, 
 
 #[cfg(test)]
 mod tests {
+    /// The forge gives a second run only to what has an entry, and takes the
+    /// second one's pass from there too.
+    #[test]
+    fn a_step_ahead_of_the_gates_has_an_entry_where_it_can_be_why() {
+        use crate::forge_manifest::{RECIPE_TESTS, STAGE0};
+        crate::forge_manifest::in_both_modes(
+            "check_loop::tests::a_step_ahead_of_the_gates_has_an_entry_where_it_can_be_why",
+            |forge| {
+                let root = crate::test_temp::TempDir::new("forge-ahead").unwrap();
+                let root = root.path();
+                crate::forge_manifest::reset(root).unwrap();
+                let pass = |step| assert!(super::ahead_of_gates(root, step, || Ok(())).is_ok());
+                let fail = |step| {
+                    let error = || Err::<(), _>(super::CheckError::Fatal("why".into()));
+                    assert!(super::ahead_of_gates(root, step, error).is_err());
+                };
+                pass(STAGE0);
+                pass(RECIPE_TESTS);
+                fail(STAGE0);
+                fail(RECIPE_TESTS);
+                let text = std::fs::read_to_string(root.join(crate::forge_manifest::ENTRIES));
+                let text = text.unwrap();
+                let entries: Vec<_> = text
+                    .lines()
+                    .map(|line| {
+                        let fields: Vec<_> = line.split('\t').take(3).collect();
+                        fields.join(" ")
+                    })
+                    .collect();
+                let want: &[&str] = match forge {
+                    true => &[
+                        "phase stage0 -",
+                        "phase recipe-rs -",
+                        "recipe-check recipe-rs#0 pass",
+                        "gate stage0 fail",
+                        "recipe-check recipe-rs#0 fail",
+                    ],
+                    false => &[],
+                };
+                assert_eq!(entries, want);
+                let said = root.join(".td-build-cache/forge-manifest-said");
+                let said = std::fs::read_to_string(said).unwrap();
+                let (gate, tests) = ("gate\tstage0", "recipe-check\trecipe-rs#0");
+                let why = [gate, tests].map(|step| format!("said\t{step}\twhy\\n\n"));
+                assert_eq!(said, if forge { why.concat() } else { String::new() });
+            },
+        );
+    }
+
     /// The loop's PATH must not let a bare name reach the current directory,
     /// which in the sandbox is the worktree. An empty PATH does (glibc and
     /// musl both read it as one empty entry, the cwd); NO_PATH does not.

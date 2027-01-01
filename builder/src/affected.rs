@@ -6098,7 +6098,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "19e6ff2f93b1a5bb907c2ae31a52f6361a1834f2dbd83a45fbedae778827e670";
+    "1d29f97c848f1bfd1977736e009c86d3b581f220c5284b49e19c6ba37845dd7d";
 
 /// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -8394,14 +8394,8 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
                         drop(lent);
                         failed
                     });
-                    if beside.is_ok() {
-                        record_span(
-                            root,
-                            crate::forge_manifest::Kind::Phase,
-                            "targets-beside-preflights",
-                            crate::forge_manifest::Answer::None,
-                            started,
-                        );
+                    if let Ok((_, code)) = &beside {
+                        record_targets(root, "targets-beside-preflights", started, *code);
                     }
                     match beside {
                         Ok((Some((pre, failed)), code)) => {
@@ -8442,13 +8436,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
         let _span = start(Phase::Targets);
         let started = std::time::Instant::now();
         let code = run_self_check(root, &sel, &changed);
-        record_span(
-            root,
-            crate::forge_manifest::Kind::Phase,
-            "targets",
-            crate::forge_manifest::Answer::None,
-            started,
-        );
+        record_targets(root, "targets", started, code);
         return RunOutcome::Complete(targets_outcome(&sel, code));
     }
 
@@ -8504,6 +8492,17 @@ fn record_span(
             detail: "-",
         },
     );
+}
+
+/// How long the check targets took, as the phase `name`, and that they failed
+/// where nothing of theirs says so.
+fn record_targets(root: &Path, name: &str, started: std::time::Instant, code: i32) {
+    let (kind, answer) = (
+        crate::forge_manifest::Kind::Phase,
+        crate::forge_manifest::Answer::None,
+    );
+    record_span(root, kind, name, answer, started);
+    crate::forge_manifest::targets_ended(root, code, name != "targets");
 }
 
 /// The targets' exit code as the run's.

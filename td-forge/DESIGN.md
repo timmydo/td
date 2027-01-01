@@ -1745,7 +1745,8 @@ It gives one, and one only for a key, where
   them may be a failure that is not one of chance;
 - every step that failed runs tests: a crate's or the workspace's
   `cargo test`, the native compositor's or a cryptographic crate's tests, or
-  a recipe check. Clippy, formatting and the other gates give the same
+  a recipe check, among them `recipe-rs`, the tests of the recipes and the
+  evaluator. Clippy, formatting and the other gates give the same
   answer each time, so one of them among the failures ends it;
 - the owner waits for the pass. The check is [a group's](#a-group), or that of
   one branch with a [standing approval](#standing-approval), be it on hold;

@@ -822,7 +822,17 @@ That of `cargo-lanes` has the same two for its own time, with `lanes=`
 that ran, `first=`, those from the start, `jobs=` of each and `spare=`
 beside, `unlent=` and `held-back=`, the milliseconds summed over the lanes
 that they waited for a loan and for the reserve, and `reserve-mib=`. The
-timings at the end of the log repeat both lines. Fields are printable ASCII without tabs, at most 512
+timings at the end of the log repeat both lines.
+
+What ended the check targets red has an entry that failed, also where it
+comes before the first gate: a `gate` entry `stage0`, `evaluator` or
+`stage0-cold-placement`, which a pass does not write, or the `recipe-check`
+entry `recipe-rs#0`, for the tests of the recipes and the evaluator. That
+one a pass writes too, since the forge may run them again like any recipe
+check. Where the targets end red and recorded no failure, the run writes the
+failed `gate` entry `check-targets`, and its `said` line gives the exit code.
+
+Fields are printable ASCII without tabs, at most 512
 bytes. The `phase` entries come first and then those that failed, so that a
 manifest that fills loses others. OMITTED counts the lines past the bound
 and the malformed ones, such as the one a process writes for an answer whose

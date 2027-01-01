@@ -533,6 +533,11 @@ mod tests {
         }
         assert_eq!(about("gate", "store-gc"), None);
         assert_eq!(about("preflight", "net-test"), None);
+        // The tests of the recipes, as the builder names them, and what it
+        // records where nothing says why the check targets failed.
+        let tests = about("recipe-check", "recipe-rs#0").unwrap();
+        assert_eq!(tests, About::Recipe("recipe-rs"));
+        assert_eq!(about("gate", "check-targets"), None);
         let recipe = about("recipe-check", "td-one-test#1").unwrap();
         assert_eq!(recipe, About::Recipe("td-one-test"));
         for (about, path, own) in [

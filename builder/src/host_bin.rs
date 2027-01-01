@@ -43,8 +43,33 @@ pub(crate) fn live_cargo(
     log: &mut impl std::io::Write,
     retain: bool,
 ) -> std::io::Result<std::process::Output> {
-    use std::io::{ErrorKind, Read};
     let mut child = command.stdout(Stdio::piped()).spawn()?;
+    let pipe = child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+    follow(admission, child, pipe, log, retain)
+}
+
+/// `live_cargo` for both of the command's streams, in the order written.
+pub(crate) fn live_joined(
+    admission: &td_engine::allocation::Alloc,
+    command: &mut Command,
+    log: &mut impl std::io::Write,
+    retain: bool,
+) -> std::io::Result<std::process::Output> {
+    let (pipe, writer) = std::io::pipe()?;
+    let child = command.stdout(writer.try_clone()?).stderr(writer).spawn();
+    // The command still holds the writers, and the pipe ends with the last.
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    follow(admission, child?, pipe, log, retain)
+}
+
+fn follow(
+    admission: &td_engine::allocation::Alloc,
+    mut child: std::process::Child,
+    pipe: impl std::io::Read,
+    log: &mut impl std::io::Write,
+    retain: bool,
+) -> std::io::Result<std::process::Output> {
+    use std::io::ErrorKind;
     let mut stdout = Vec::new();
     // Unretained, Cargo's `Finished ... in` lines are still kept: how long
     // a command compiled is what the forge's timings report. Bounded: a
@@ -54,7 +79,8 @@ pub(crate) fn live_cargo(
     let mut used = 0;
     let mut end = Vec::new();
     let streamed = (|| {
-        let mut pipe = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+        // Closed when this ends, so that a child still writing ends too.
+        let mut pipe = pipe;
         let mut buf = [0; 8192];
         loop {
             let n = match pipe.read(&mut buf) {

@@ -195,6 +195,68 @@ pub(crate) fn said(root: &Path, kind: Kind, name: &str, output: &[u8]) {
     }
 }
 
+/// A step of the check targets that runs before their gates, as an entry names
+/// it. The one that tests the recipes counts as a recipe check, which the
+/// forge runs a second time (td-forge/DESIGN.md, "A second run").
+pub(crate) type Step = (Kind, &'static str);
+pub(crate) const STAGE0: Step = (Kind::Gate, "stage0");
+pub(crate) const EVALUATOR: Step = (Kind::Gate, "evaluator");
+pub(crate) const COLD_PLACEMENT: Step = (Kind::Gate, "stage0-cold-placement");
+pub(crate) const RECIPE_TESTS: Step = (Kind::RecipeCheck, "recipe-rs#0");
+/// What failed where the targets did and recorded nothing that failed.
+const TARGETS: Step = (Kind::Gate, "check-targets");
+
+/// How one of these steps ended, and what a failed one wrote or why it failed.
+pub(crate) fn step(
+    root: &Path,
+    (kind, name): Step,
+    answer: Answer,
+    millis: u64,
+    why: Option<&[u8]>,
+) {
+    let entry = Entry {
+        kind,
+        name,
+        answer,
+        key: "-",
+        millis,
+        detail: "-",
+    };
+    record(root, &entry);
+    if let Some(why) = why {
+        said(root, kind, name, why);
+    }
+}
+
+/// Record that the check targets exited `code` and no step says why, if so.
+/// `beside` are failures that the preflights may have recorded meanwhile.
+pub(crate) fn targets_ended(root: &Path, code: i32, beside: bool) {
+    if code == 0 || !active() {
+        return;
+    }
+    let mut entries = Vec::new();
+    let _ = read_run_file(&Alloc::UNLIMITED, root, ENTRIES, &mut entries);
+    if !names_a_failure(&entries, beside) {
+        let why = allocation::format_in(
+            &Alloc::UNLIMITED,
+            format_args!(
+                "The check targets exited {code} and recorded no step that failed. \
+                 What they printed may say why.\n"
+            ),
+        );
+        let why = why.unwrap_or_default();
+        step(root, TARGETS, Answer::Fail, 0, Some(why.as_bytes()));
+    }
+}
+
+fn names_a_failure(entries: &[u8], beside: bool) -> bool {
+    entries
+        .split(|b| *b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok().and_then(parse_line))
+        .filter(|e| e.answer == Answer::Fail)
+        .any(|e| !beside || matches!(e.kind, Kind::Gate | Kind::RecipeCheck))
+}
+
 /// `said` for a step whose output is in a file.
 pub(crate) fn said_in(root: &Path, kind: Kind, name: &str, output: &Path) {
     if !active() {
@@ -1138,6 +1200,59 @@ mod tests {
         assert!(beside.len() <= LAST_OUTPUT && !full.ends_with(" 0\n"));
         assert_eq!(beside.replace("said\tgate\tg\ttext\\n\n", ""), full);
         assert_eq!(entries_of(&whole).count(), 1);
+    }
+
+    #[test]
+    fn what_ended_the_check_targets_red_is_recorded() {
+        in_both_modes(
+            "forge_manifest::tests::what_ended_the_check_targets_red_is_recorded",
+            |forge| {
+                let root = crate::test_temp::TempDir::new("forge-targets-red").unwrap();
+                let root = root.path();
+                let read = |name| {
+                    let mut bytes = Vec::new();
+                    read_run_file(&Alloc::UNLIMITED, root, name, &mut bytes).unwrap();
+                    String::from_utf8(bytes).unwrap()
+                };
+                reset(root).unwrap();
+                step(root, RECIPE_TESTS, Answer::Fail, 7, Some(b"exit 101"));
+                step(root, STAGE0, Answer::Fail, 8, Some(b"error[E1]"));
+                if !forge {
+                    assert_eq!(read(ENTRIES) + &read(SAID), "");
+                    targets_ended(root, 1, false);
+                    assert_eq!(read(ENTRIES), "");
+                    return;
+                }
+                let recorded = "recipe-check\trecipe-rs#0\tfail\t-\t7\t-\tthis\n\
+                                gate\tstage0\tfail\t-\t8\t-\tthis\n";
+                assert_eq!(read(ENTRIES), recorded);
+                assert_eq!(
+                    read(SAID),
+                    "said\trecipe-check\trecipe-rs#0\texit 101\n\
+                     said\tgate\tstage0\terror[E1]\n"
+                );
+                // So the targets add nothing.
+                targets_ended(root, 1, true);
+                assert_eq!(read(ENTRIES), recorded);
+                // A preflight's failure is not theirs, and a pass is none.
+                let none = "gate\tcheck-targets\tfail\t-\t0\t-\tthis\n";
+                for (kind, answer, beside, added) in [
+                    (Kind::Cargo, Answer::Fail, true, none),
+                    (Kind::Cargo, Answer::Fail, false, ""),
+                    (Kind::Gate, Answer::Pass, false, none),
+                ] {
+                    reset(root).unwrap();
+                    record(root, &entry(kind, "a", answer, 1));
+                    let before = read(ENTRIES);
+                    targets_ended(root, 0, beside);
+                    assert_eq!(read(ENTRIES), before);
+                    targets_ended(root, 3, beside);
+                    assert_eq!(read(ENTRIES), before + added);
+                    let why = "said\tgate\tcheck-targets\tThe check targets exited 3 and recorded";
+                    assert_eq!(read(SAID).starts_with(why), !added.is_empty());
+                }
+            },
+        );
     }
 
     #[test]
