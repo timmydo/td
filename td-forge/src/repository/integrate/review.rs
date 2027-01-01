@@ -1034,10 +1034,13 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                     )
             }) {
                 page.markup(format_args!("<br>{wants}"))?;
+                if let Some(lacks) = item.gate.lacks().filter(|_| !item.gate.asks_fix()) {
+                    page.markup(format_args!("{lacks}"))?;
+                }
             } else if switch.policy == standing::Policy::Valid && automatic::early(item) {
                 page.text("<br>You can approve it once it is prepared.")?;
             }
-            let stands = opinions::stands(item.review);
+            let stands = opinions::stands(item.review, item.gate);
             if let Some(stands) = stands.filter(|_| link.is_some() && !told) {
                 page.markup(format_args!("<br>{stands}"))?;
             }

@@ -621,6 +621,44 @@ appended to `push-refusals.log` in the repository directory
 (`/var/home/td-git/repo` on the forge disk); read it there to see why
 an agent's push failed.
 
+### Give an agent's key another name
+
+Keys that share a name are one agent to the forge. To give one of them a name
+of its own, here `f64-codex` for a key that was `f64`'s, give the new name the
+same branches first. Look up the key's fingerprint by its label, and have the
+whole public key at hand, since `list-keys` does not print it:
+
+```sh
+ssh operator agents
+ssh operator list-keys
+ssh operator set-agent f64-codex 0 refs/heads/ trusted-sha1
+ssh operator set-family agent f64-codex openai
+ssh operator remove-key SHA256:FINGERPRINT
+ssh operator add-key agent f64-codex ssh-ed25519 KEY codex
+ssh operator list-keys
+```
+
+Between the two key commands the agent cannot log in, and nothing else is
+lost; a push that runs meanwhile fails and can be repeated. The agent changes
+nothing: its key, its host alias and its branches are the same.
+
+- Its open PRs go on. A branch belongs to no agent, so the new name may push
+  to each that its grant covers.
+- A standing approval belongs to the branch and stays. So do comments, reviews
+  and an issue that is claimed for a branch.
+- A hold that the old name put on a PR is lifted by you, or by a push; the new
+  name cannot.
+- What was pushed stays under the old name. A PR that both names pushed to has
+  both as authors, so give the old name a family too, or the PR needs reviews
+  of two families.
+- Leave the old name's grant on until the PRs that it pushed have landed or the
+  new name has pushed to them. With the old name `off`, the policy approves no
+  PR whose newest push is the old name's, and asks you instead.
+
+If no key is left at the old name, turn it off after that with its current
+version, as `ssh operator set-agent f64 1 refs/heads/ off`. Its family stays
+for what it pushed.
+
 ### Track an interactive task
 
 Grant the workspace as above, with a grant for exactly one branch: a
@@ -1826,6 +1864,48 @@ and not from a run of it:
 Put the name of a model that your account has for MODEL. `check` says whether
 the program starts in the sandbox as the one file that it sees of it;
 `td-forge reviewer serve DIR once` is the first real try.
+
+### Ask for reviews by another model family
+
+You can have a review count only if it is by a model of another maker than the
+one that wrote the change. First say who is of which family, a word of your
+choice that you use the same way for both roles:
+
+```sh
+ssh operator families
+ssh operator set-family agent t14s-claude anthropic
+ssh operator set-family reviewer critic google
+ssh operator set-family reviewer codex openai
+```
+
+`families` lists every agent and reviewer, with `-` for one that has none yet.
+An agent reads the same with `ssh -T host families td.git`. The family
+belongs to the name that the keys share, whatever the model says of itself, so
+agents with different models need [names of their
+own](#give-an-agents-key-another-name). Say it again when a name's model
+changes: it counts at once, for open PRs too.
+
+Then turn the rule on. It prints what would wait as things are:
+
+```sh
+ssh operator cross-review
+ssh operator set-cross-review 0 on
+ssh operator set-cross-review 1 off
+```
+
+The last line turns it off again, and then any one review allows.
+While it is on, a PR whose authors are all of one family needs a review of
+another. One whose authors are of several, or that you or an agent without a
+family pushed to, needs reviews of two families. So connect reviewers
+of at least two. A `wait` of any reviewer holds a PR as always.
+
+A PR that no connected reviewer can review waits, and its page, the queue and
+`reviews` name the family that is missing. Connect one, accept the push as it
+is with `accept-review`, or land it by hand
+([Reviews by another model family](DESIGN.md#reviews-by-another-model-family)).
+
+On a portable host use `"$forge" set-family "$repo" agent NAME FAMILY` and the
+like.
 
 ## Approve and land
 

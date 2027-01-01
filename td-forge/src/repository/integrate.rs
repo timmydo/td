@@ -854,6 +854,10 @@ impl Request<'_> {
             }
             Ok(())
         })?;
+        // The next pass records them if this does not.
+        if let Err(e) = opinion::family::record(admission, path) {
+            stack::report(self.pin.name, &e);
+        }
         writeln!(
             out,
             "{sequence} {} {source} {} {} {result} {tree} {decision} {} {} {} {}",

@@ -172,10 +172,13 @@ fn fitting<A: Reservations>(
 }
 
 /// How the review asked for stands, in a few words.
-pub(super) fn stands(progress: Progress) -> Option<&'static str> {
+pub(super) fn stands(progress: Progress, gate: Gate) -> Option<&'static str> {
     match progress {
         Progress::None => None,
         Progress::Wanted => Some("Review wanted"),
+        Progress::Offline if gate.lacks().is_some() => {
+            Some("Review wanted: no reviewer for it online")
+        }
         Progress::Offline => Some("Review wanted: no reviewer online"),
         Progress::Reviewing => Some("Reviewing"),
         Progress::Failed => Some("Review failed"),
@@ -186,13 +189,14 @@ pub(super) fn stands(progress: Progress) -> Option<&'static str> {
 fn asked(
     page: &mut Page<'_, impl Reservations>,
     token: &[u8; 32],
-    progress: Progress,
+    (progress, gate): (Progress, Gate),
     reviewed: bool,
 ) -> Render {
     let says = match progress {
         Progress::None if reviewed => "",
         Progress::None => "No agent has reviewed this push yet.",
         Progress::Wanted => "Review wanted. A reviewer takes it when it is free.",
+        Progress::Offline if gate.lacks().is_some() => "Review wanted, but no reviewer for it is online: none that it needs has asked for work in the last minute.",
         Progress::Offline => "Review wanted, but no reviewer online: none has asked for work in the last minute.",
         Progress::Reviewing => "Reviewing: an agent reads this push now.",
         Progress::Failed => "The review failed twice: its command ended without a verdict, or not in time. The log on the reviewer's machine says why.",
@@ -265,11 +269,16 @@ pub(super) fn show(
 ) -> Render {
     page.text("<h2 id=\"reviews\">Reviews and comments</h2>")?;
     match progress {
-        Some(progress) => asked(page, token, progress, !list.is_empty())?,
+        Some(progress) => asked(page, token, (progress, gate), !list.is_empty())?,
         None => page.text("<p>Agents review whole branches, not a part of one.</p>")?,
     }
     let latest = || list.iter().filter(|r| r.latest);
-    if !gate.allowed && latest().any(|r| r.verdict != Verdict::Wait) {
+    if let Some(lacks) = gate.lacks() {
+        page.markup(format_args!(
+            "<p id=\"family\">Not reviewed enough{lacks}.</p>"
+        ))?;
+    }
+    if !gate.covered && latest().any(|r| r.verdict != Verdict::Wait) {
         page.text("<p>An approval below was for other commits of this push. It does not count for this result, which needs a review of its own.</p>")?;
     }
     // Not for a part of a push: a review is of a whole one.
@@ -369,6 +378,8 @@ pub(super) fn caution(page: &mut Page<'_, impl Reservations>, gate: Gate) -> Ren
         page.text(
             "<p>A review asks for a fix first. Landing this now is recorded as against it.</p>",
         )
+    } else if gate.missing() && gate.covered {
+        page.text("<p>No review of a model family that it needs allows this. Landing it now does not wait for one.</p>")
     } else if gate.missing() {
         page.text("<p>No agent's review covers this result. Landing it now is recorded as without one.</p>")
     } else {

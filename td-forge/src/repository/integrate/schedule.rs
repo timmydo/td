@@ -88,6 +88,7 @@ pub(super) fn prepare(
     mut out: impl Write,
 ) -> Result<(), Failure> {
     stack::refresh(admission, path, seen)?;
+    opinion::family::record(admission, path)?;
     // The next pass prepares what is left.
     for pass in 0..stack::MOST {
         if !round(admission, path, identity, &mode, pass == 0, &mut out)? {

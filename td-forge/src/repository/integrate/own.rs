@@ -18,6 +18,7 @@ pub(in crate::repository) const AGENT: &[&str] = &[
     "landing-log",
     "reviews",
     "review-request",
+    "families",
     "comment",
     "lift-hold",
     "news",
@@ -209,6 +210,7 @@ pub(in crate::repository) fn agent<'a>(
         Approvals,
         Builders,
         Machines,
+        Families,
         /// All branches, or those that the key may write.
         Checks(bool),
         Output([u8; 32]),
@@ -223,6 +225,7 @@ pub(in crate::repository) fn agent<'a>(
         ("approvals", None, None) => Ask::Approvals,
         ("builders", None, None) => Ask::Builders,
         ("machines", None, None) => Ask::Machines,
+        ("families", None, None) => Ask::Families,
         ("checks", None, None) => Ask::Checks(false),
         ("checks", Some("all"), None) => Ask::Checks(true),
         ("check-output", Some(job), None) => Ask::Output(checks::digest(job)?),
@@ -263,6 +266,7 @@ pub(in crate::repository) fn agent<'a>(
         Ask::Approvals => return state::approvals(admission, path, out),
         Ask::Builders => return state::builders(admission, path, out),
         Ask::Machines => return machines::print(admission, path, out),
+        Ask::Families => return opinion::family::show(admission, path, out),
         Ask::Landed(after) => {
             writeln!(
                 out,
@@ -299,6 +303,11 @@ pub(in crate::repository) fn agent<'a>(
                         opinion::Holder::Agent => "An agent",
                     };
                     writeln!(out, "    {who} holds this push until it is fixed")?;
+                }
+                let marked = look.marks.iter().any(|m| m.consent.topic == item.name);
+                // An approval's own line says so.
+                if let Some(lacks) = item.gate.lacks().filter(|_| !marked) {
+                    writeln!(out, "    Not reviewed enough{lacks}")?;
                 }
                 if item.gate.accepted {
                     writeln!(out, "    {ACCEPTED}")?;

@@ -3,6 +3,8 @@ use super::*;
 use std::os::unix::fs::DirBuilderExt;
 use std::process::Stdio;
 
+#[path = "cross.rs"]
+mod cross;
 #[path = "remarks.rs"]
 pub(super) mod remarks;
 #[path = "reviewer.rs"]
@@ -27,7 +29,7 @@ fn ask(f: &Fixture, name: &str, line: &str, input: &[u8]) -> std::process::Outpu
 }
 
 /// The request for a review of a branch's tip against main.
-fn line_on(f: &Fixture, topic: &str, verdict: &str) -> String {
+pub(super) fn line_on(f: &Fixture, topic: &str, verdict: &str) -> String {
     let tip = pin_on(f, topic).split_once(':').unwrap().1.to_owned();
     let main = main_id(f);
     format!("review td.git {topic} {tip} {main} {verdict} neon-1 high")

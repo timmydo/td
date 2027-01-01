@@ -2893,6 +2893,7 @@ the key last said of its own [machine](#what-a-machine-reports):
 | `machines PROJECT` | the machines, as each [reports itself](#what-a-machine-reports), with its td-mux sessions and largest build folders |
 | `checks PROJECT [all]` | the check states and jobs of the branches the key may write, or of all, and their [comments](#comments-on-a-pr) |
 | `check-output PROJECT JOB` | what a finished check wrote |
+| `families PROJECT` | whether reviews must be [by another model family](#reviews-by-another-model-family), and the family of each agent and reviewer |
 | `landing-log PROJECT [AFTER]` | the landing record ("Local landing"), after a generation |
 | `news PROJECT [since=MARK] WHAT...` | what is [new on these branches and issues](#news-of-an-agents-branches) |
 
@@ -4078,7 +4079,8 @@ Another reviewer's approval does not lift it. It never ends a
 standing approval, however many pushes in a row are sent back.
 
 Landing by itself, under a [standing approval](#standing-approval), needs
-that a review covers the candidate and allows it, and that no reviewer's
+that a review covers the candidate and allows it, by [another model
+family](#reviews-by-another-model-family) where that is asked for, and that no reviewer's
 latest review of the push is `wait`, or else that the owner [accepted the
 push](#accepting-a-push-despite-its-review) despite that, and that neither the
 owner nor an agent [holds](#comments-on-a-pr) it. The landing's transaction
@@ -4124,13 +4126,15 @@ stands in for the owner's approval.
 
 #### Accepting a push despite its review
 
-The owner can say of a push that a review asks to wait with: this is good
+The owner can say of a push that a review asks to wait with, or that lacks a
+review by [another model family](#reviews-by-another-model-family): this is good
 enough. The full check then runs in its [turn](#the-order-of-checks), and the
 PR lands by itself once that passes and it is approved. The review's answer is
 all that this gives: no approval, no pass of a check, and no way past a hold,
 a PR below, an issue it waits for or a conflict.
 
-- On the PR's page the form stands below the last review that asks to wait,
+- On the PR's page the form stands below the last review that asks to wait, or
+  with the reviews where only one of another family is missing,
   with a field for the reason. It names the candidate shown and how many
   reviews the page had: after a push, a new review or other commits from a PR
   below it is refused, and shows the reason typed.
@@ -4177,6 +4181,87 @@ cannot be read, the landing stands, its record says that they were not filed,
 and the history and `landed` say so. The history has the reviews whole either
 way.
 
+#### Reviews by another model family
+
+A model overlooks in a review what it overlooked when it wrote. While
+`cross-review` is on, a review allows a landing only if it is of another
+model family than the PR's authors. A family is a short word for who makes
+the model, such as `google`, `openai` or `anthropic`: up to 32 lower-case
+letters, digits and `-`. An operator gives it, `set-family REPO
+agent|reviewer NAME FAMILY`, or `-` for none, to the name that the keys of an
+agent or a reviewer share. Nothing that either says of itself counts, the
+MODEL of a review included. The forge cannot tell which model a key's holder
+runs, so each model needs an agent name of its own.
+
+`set-cross-review REPO PREVIOUS on|off` is bound to the version that
+`cross-review REPO` prints, as `set-review-auto` is, and it is off until an
+operator turns it on. Off, every rule here is idle and any one review that
+allows is enough. Turning it on is never refused; it prints a line for each
+agent with an open PR and no family, each family of such an agent that no
+reviewer is outside of, and each reviewer without a family, and one if no two
+reviewers differ.
+
+A candidate is allowed if its covering reviews that say `approve` or `comment`
+
+- are of two different families, or
+- its authors are all agents of one family, and one of the reviews is of
+  another.
+
+So where the authors are of several families, where one has none, and where
+somebody who is no agent pushed, the owner included, it takes two. A review by
+a reviewer without a family allows nothing. A `wait` holds the push whichever
+family it is of. The owner can land by hand, or [accept the
+push](#accepting-a-push-despite-its-review) also where only a review of some
+family is missing; an acceptance without a `wait` files no issue.
+
+`land_standing` decides this again in the landing's transaction, from the
+families as they are then. They are read anew everywhere, so a family that is
+changed counts at once, for open PRs and for reviews posted before. The
+landings of a [group](#a-group) are each judged for themselves.
+
+The authors of a candidate are
+
+- everyone who pushed its branch since the present PR began, which is when a
+  branch of that name last landed whole or was removed. One may push again
+  what another wrote, so all pushes count and not only those whose commits are
+  left;
+- for each of its own commits that another branch held first, everyone who
+  had pushed that PR by then. That covers what is taken over from another
+  PR, from a closed one [below](#stacks) and from a draft, of which the forge
+  knows only the commits that were a push's last one. Of the pushes of one
+  commit it reads the newest 64. With that many an older one may be by
+  anybody, so the PR has an author without a family too;
+- nobody the forge can name, which counts as an author without a family, if an
+  operator made the branch or put another tip in its place, or not all of its
+  commits are listed.
+
+The commits of an open PR below are that one's and add nobody here. The
+candidate's pass writes the names to `candidate_authors` once it is prepared
+and its push is listed, and they stay: a candidate prepared anew, as after main
+moved, is looked at anew. At most 16 names are kept, which bounds the landing's
+transaction; with more, the rest count as an author without a family, so that
+two reviews are needed and nothing is lost. A candidate without a row is not
+looked at yet. That is so for a moment after each preparation, and after an
+update from a store without the table until the next pass. Nobody is offered
+it then, and it needs two families to land.
+
+What the rule does not catch: commits that an agent rewrites, so that they have
+other IDs, and pushes under a new branch name are that agent's. The forge
+compares no contents. Nor does it see that an operator once put a tip in another
+branch that held a commit first, if that branch is gone or was replaced again.
+
+A reviewer is offered only a push that its review helps: none of its own
+family's, none that has a review of its family and needs one of a second, and
+none at all without a family. The [request](#asking-for-a-review) ends when
+the candidate is allowed, or has a `wait`, so the first of two reviews leaves
+it open for the second. Where no reviewer whose review would help is online
+it stands as `offline`. The PR page, the queue, `checks`, `approvals` and
+`reviews` say which family is missing.
+
+`families REPO`, and `families PROJECT` over an agent's key, prints
+`cross-review on|off`, then `ROLE NAME FAMILY` for every agent and reviewer,
+`-` for none.
+
 #### Asking for a review
 
 The forge starts nothing on another machine. It records that a review of a
@@ -4199,7 +4284,9 @@ Only a branch's current push is reviewed, so a push withdraws the request
 for the one before, and so does the owner's decision to defer it, reject
 it or send it back. A posted review ends the request, unless the PR holds
 commits by then that it did not cover: those of a closed PR
-[below](#stacks). The request then stands for them. A replay needs no
+[below](#stacks), or still needs one [by another model
+family](#reviews-by-another-model-family). The request then stands for that. A
+replay needs no
 other review.
 
 Landing by itself always needs a review, so each landing pass asks for one
@@ -4207,7 +4294,7 @@ of every branch with a [standing approval](#standing-approval) whose push
 has none and was never asked for, whether `review-auto` is on or not. It
 asks for none of a branch on hold.
 
-An agent cannot ask again for a push that a review has allowed or asked to
+An agent cannot ask again for a push that its reviews allow or ask to
 fix. The owner can ask for any push that waits for a decision.
 
 ASKED, on the PR page and in the queue in words, is
@@ -4216,7 +4303,7 @@ ASKED, on the PR page and in the queue in words, is
 | --- | --- |
 | `none` | nothing is asked for, or a review came |
 | `wanted` | a reviewer will take it |
-| `offline` | the same, but no reviewer online: none asked for work within 60 seconds, and none is reviewing |
+| `offline` | the same, but no reviewer online [that can review it](#reviews-by-another-model-family): none asked for work within 60 seconds, and none is reviewing |
 | `reviewing` | a reviewer has it |
 | `failed` | two runs ended without a review; it can be asked for again |
 
@@ -4230,7 +4317,8 @@ review-stands PROJECT BRANCH TIP
 
 The forge answers the first with `none` once SECONDS, at most 40, have
 passed without work. Otherwise it gives the oldest request whose push is
-prepared on the current main, or on a PR that is, as `wanted BRANCH TIP MAIN RESULT BYTES` and
+prepared on the current main, or on a PR that is, and that this reviewer's [model
+family](#reviews-by-another-model-family) may review, as `wanted BRANCH TIP MAIN RESULT BYTES` and
 BYTES of prompt. While it waits it looks every five seconds, and it takes
 nothing once the session's input ends, so a reviewer that left is given
 none. `rest` in place of SECONDS takes none either, but ends what is not named,

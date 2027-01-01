@@ -1,12 +1,14 @@
 //! What an approved branch waits for, in words (DESIGN.md, "Private review CGI").
 use super::*;
-use opinion::Holder;
+use opinion::{family::Lacks, Holder};
 
 /// A sentence, and what is due after that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) struct Waits {
     first: &'static str,
     then: &'static str,
+    /// The model family it needs a review of, said between the two.
+    family: Option<Lacks>,
     /// It says how the review stands.
     pub(in super::super) review: bool,
     /// It waits for an issue, of which the gate says more.
@@ -15,7 +17,11 @@ pub(in super::super) struct Waits {
 
 impl std::fmt::Display for Waits {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}{}", self.first, self.then)
+        f.write_str(self.first)?;
+        if let Some(family) = self.family {
+            write!(f, "{family}")?;
+        }
+        f.write_str(self.then)
     }
 }
 
@@ -23,6 +29,7 @@ impl std::fmt::Display for Waits {
 pub(in super::super) const PART: Waits = Waits {
     first: "Only its first commits are selected: yours to land",
     then: "",
+    family: None,
     review: false,
     issue: false,
 };
@@ -76,6 +83,9 @@ impl Mark {
         match self.review {
             _ if !self.gate.missing() => None,
             Progress::Reviewing => Some("Waiting for its review: an agent reads it now"),
+            Progress::Offline if self.gate.lacks().is_some() => {
+                Some("Waiting for an agent's review: no reviewer for it is connected")
+            }
             Progress::Offline => Some("Waiting for an agent's review: no reviewer is connected"),
             Progress::Failed => {
                 Some("Waiting for an agent's review: it failed twice, ask for another")
@@ -97,6 +107,7 @@ impl Mark {
         let says = |first| Waits {
             first,
             then: "",
+            family: None,
             review: false,
             issue: false,
         };
@@ -109,6 +120,7 @@ impl Mark {
         let review = |first| Waits {
             first,
             then,
+            family: self.gate.lacks(),
             review: true,
             issue: false,
         };
@@ -158,6 +170,7 @@ impl Mark {
             },
             _ => match self.lacks() {
                 Some(_) => Waits {
+                    family: self.gate.lacks(),
                     then,
                     ..says("Lands when checks pass and an agent's review allows it")
                 },

@@ -215,6 +215,8 @@ const ANY: Gate = Gate {
     wait: false,
     held: None,
     allowed: true,
+    covered: true,
+    cross: None,
     accepted: false,
     awaits: awaited::Awaited::NONE,
 };

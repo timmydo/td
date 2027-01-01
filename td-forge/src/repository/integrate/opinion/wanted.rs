@@ -1,6 +1,7 @@
 //! The reviews asked for, and the reviewers that take them (DESIGN.md,
 //! "Asking for a review").
 use super::*;
+use family::{Family, Lacks};
 use jobs::Standing;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -77,7 +78,7 @@ impl Ask {
             Progress::None
         } else if self.tries >= TRIES {
             Progress::Failed
-        } else if reviewers.online {
+        } else if reviewers.serves(gate) {
             Progress::Wanted
         } else {
             Progress::Offline
@@ -110,15 +111,17 @@ impl<'a> Run<'a> {
 /// The candidate a reviewer reads, and main's tip as it was told.
 type Offer = ([u8; 32], Id);
 
-/// Visit every review that is taken, and say when a reviewer last asked.
+/// Visit every review that is taken, and say when a reviewer last asked and
+/// whether reviews must be of other model families.
 fn runs(
     db: &mut Db<'_>,
     mut visit: impl FnMut(Run<'_>) -> Result<(), Failure>,
-) -> Result<u64, Failure> {
+) -> Result<(u64, bool), Failure> {
     db.query("review_runs", &[], |r| visit(Run::read(&r)?))?;
-    let mut asked = 0;
+    let (mut asked, mut families) = (0, false);
     db.query("reviewers", &[], |r| {
         asked = asked.max(number(&r, 5)?);
+        families = flag(&r, 6)?;
         // One that a store of an earlier version still holds.
         let run = Run::read(&r)?;
         if run.revision > 0 {
@@ -126,7 +129,7 @@ fn runs(
         }
         Ok(())
     })?;
-    Ok(asked)
+    Ok((asked, families))
 }
 
 /// The pushes that `reviewer` took and has not answered, by revision, with
@@ -149,6 +152,9 @@ pub(super) fn taken(
 /// What the reviewers do now.
 struct Reviewers {
     online: bool,
+    /// The families of those that are online, while a review must be of
+    /// another one than the authors'.
+    families: [Option<Family>; MAX_REVIEWERS],
     reading: [u64; MAX_REVIEWERS * (RUNS + 1)],
 }
 
@@ -158,19 +164,44 @@ impl Reviewers {
         let now = checks::timestamp_ms();
         let mut all = Self {
             online: false,
+            families: [None; MAX_REVIEWERS],
             reading: [0; MAX_REVIEWERS * (RUNS + 1)],
         };
         let mut slots = all.reading.iter_mut();
+        let mut running = [None::<SmallText<64>>; MAX_REVIEWERS * (RUNS + 1)];
+        let mut busy = running.iter_mut();
         let online = &mut all.online;
-        let asked = runs(db, |run| {
+        let (asked, families) = runs(db, |run| {
             if run.until_ms > now || own == Some(run.reviewer) {
                 *online = true;
                 *slots.next().ok_or(refs::Error::Limit)? = run.revision;
+                *busy.next().ok_or(refs::Error::Limit)? = SmallText::copy(run.reviewer);
             }
             Ok(())
         })?;
         all.online |= now.saturating_sub(asked) < ONLINE_MS;
+        if families {
+            let mut slots = all.families.iter_mut();
+            family::reviewers(db, |name, family, asked| {
+                let busy = running.iter().flatten().any(|n| n.as_str() == name);
+                if busy || now.saturating_sub(asked) < ONLINE_MS {
+                    *slots.next().ok_or(refs::Error::Limit)? = Some(family);
+                }
+                Ok(())
+            })?;
+        }
         Ok(all)
+    }
+
+    /// Whether one is online whose review a push with this gate needs.
+    fn serves(&self, gate: Gate) -> bool {
+        match gate.cross {
+            // Nobody is offered it before its authors are known.
+            Some(cross) if cross.lacks != Some(Lacks::Authors) => {
+                self.families.iter().flatten().any(|f| cross.takes(*f))
+            }
+            _ => self.online,
+        }
     }
 
     fn reads(&self, revision: u64) -> bool {
@@ -259,9 +290,22 @@ pub(in super::super) fn stuck(
     Ok(ask_of(db, revision)?.map(|ask| ask.at_ms))
 }
 
-/// Whether no reviewer has asked for work in long.
-pub(in super::super) fn long_away(db: &mut Db<'_>) -> Result<bool, Failure> {
-    let asked = runs(db, |_| Ok(()))?;
+/// Whether no reviewer whose review a push with this gate needs has asked for
+/// work in long.
+pub(in super::super) fn long_away(db: &mut Db<'_>, gate: Gate) -> Result<bool, Failure> {
+    let asked = match gate.cross {
+        Some(cross) if cross.lacks != Some(Lacks::Authors) => {
+            let mut last = 0;
+            family::reviewers(db, |_, family, asked| {
+                if cross.takes(family) {
+                    last = last.max(asked);
+                }
+                Ok(())
+            })?;
+            last
+        }
+        _ => runs(db, |_| Ok(()))?.0,
+    };
     Ok(is_long(asked, checks::timestamp_ms()))
 }
 
@@ -396,27 +440,33 @@ pub(in super::super) fn needed(
         return Ok(());
     }
     let consents = || line.iter().map(|mark| &mark.consent);
-    let mut missing = Vec::new();
+    let mut missing: Vec<(u64, usize, [u8; 32], Gate)> = Vec::new();
     let format = db.snapshot(|db| {
         db.query("review_gates", &[], |r| {
-            let (revision, gate) = (number(&r, 1)?, Gate::read(&r)?);
+            let (ticket, revision, gate) = (bytes(&r, 0)?, number(&r, 1)?, Gate::read(&r)?);
             let approved = consents().position(|c| !c.held && c.revision == revision);
             if let Some(at) = approved.filter(|_| gate.missing() && !gate.wait) {
-                td_alloc::push_in(admission, &mut missing, (revision, at))
+                td_alloc::push_in(admission, &mut missing, (revision, at, ticket, gate))
                     .map_err(|_| refs::Error::Allocation)?;
             }
             Ok(())
         })?;
+        for (.., ticket, gate) in &mut missing {
+            if gate.cross.is_some() {
+                family::judge(db, ticket, gate)?;
+            }
+        }
+        missing.retain(|(.., gate)| gate.missing());
         if !missing.is_empty() {
             db.query("review_requests", &[], |r| {
                 let asked = Ask::read(&r)?.revision;
-                missing.retain(|(revision, _)| *revision != asked);
+                missing.retain(|(revision, ..)| *revision != asked);
                 Ok(())
             })?;
         }
         Ok(current(db)?.0)
     })?;
-    for (revision, at) in missing {
+    for (revision, at, ..) in missing {
         let Some(consent) = consents().nth(at) else {
             continue;
         };
@@ -500,7 +550,8 @@ fn oldest(
 ) -> Result<Option<Found>, Failure> {
     let (format, _) = current(db)?;
     let reviewers = Reviewers::load(db, Some(reviewer))?;
-    let mut asks: Vec<(Ask, Option<[u8; 32]>)> = Vec::new();
+    type Judged = ([u8; 32], Gate);
+    let mut asks: Vec<(Ask, Option<Judged>)> = Vec::new();
     db.query("review_requests", &[], |r| {
         let ask = Ask::read(&r)?;
         if ask.tries < TRIES && !reviewers.reads(ask.revision) {
@@ -514,14 +565,34 @@ fn oldest(
     }
     db.query("review_gates", &[], |r| {
         let (ticket, revision, gate) = (bytes(&r, 0)?, number(&r, 1)?, Gate::read(&r)?);
-        if let Some((ask, of)) = asks.iter_mut().find(|(ask, _)| ask.revision == revision) {
-            *of = ask.due(gate).then_some(ticket);
+        if let Some((_, of)) = asks.iter_mut().find(|(ask, _)| ask.revision == revision) {
+            *of = Some((ticket, gate));
         }
         Ok(())
     })?;
+    if asks
+        .iter()
+        .any(|(_, of)| of.is_some_and(|(_, gate)| gate.cross.is_some()))
+    {
+        // One without a family could allow nothing.
+        let Some(own) = family::of_reviewer(db, reviewer)? else {
+            return Ok(None);
+        };
+        for (_, of) in &mut asks {
+            if let Some((ticket, gate)) = of {
+                family::judge(db, ticket, gate)?;
+                if !gate.cross.is_some_and(|c| c.takes(own)) {
+                    *of = None;
+                }
+            }
+        }
+    }
     asks.sort_unstable_by_key(|(ask, _)| (ask.at_ms, ask.revision));
-    for (ask, ticket) in asks {
-        let Some(ticket) = ticket else { continue };
+    for (ask, of) in asks {
+        let Some((ticket, gate)) = of else { continue };
+        if !ask.due(gate) {
+            continue;
+        }
         if aside.contains(&ask.revision) {
             continue;
         }
@@ -916,6 +987,7 @@ mod tests {
 
     const REST: Reviewers = Reviewers {
         online: true,
+        families: [None; MAX_REVIEWERS],
         reading: [0; MAX_REVIEWERS * (RUNS + 1)],
     };
 
@@ -935,6 +1007,8 @@ mod tests {
         let gate = |wait, allowed| Gate {
             wait,
             allowed,
+            covered: allowed,
+            cross: None,
             accepted: false,
             held: None,
             awaits: awaited::Awaited::NONE,

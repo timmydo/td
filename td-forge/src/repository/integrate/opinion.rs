@@ -4,6 +4,7 @@ use super::*;
 use awaited::Awaited;
 use td_alloc::SmallText;
 pub(in crate::repository) mod accept;
+pub(in crate::repository) mod family;
 pub(in crate::repository) mod remarks;
 pub(in crate::repository) mod wanted;
 
@@ -59,9 +60,9 @@ fn flag(r: &Row<'_>, at: usize) -> Result<bool, Failure> {
 }
 
 impl Switch {
-    fn load(db: &mut Db<'_>) -> Result<Self, Failure> {
+    fn load(db: &mut Db<'_>, query: &str) -> Result<Self, Failure> {
         let mut switch = Self::default();
-        db.query("review_auto", &[], |r| {
+        db.query(query, &[], |r| {
             switch = Self {
                 version: number(&r, 0)?,
                 on: flag(&r, 1)?,
@@ -89,11 +90,15 @@ pub(super) struct Gate {
     pub(super) wait: bool,
     /// This push is held until it is fixed, with a remark.
     pub(super) held: Option<Holder>,
-    /// A review allows this very candidate, or the owner accepted it.
+    /// Enough reviews allow this very candidate, or the owner accepted it.
     pub(super) allowed: bool,
     /// The owner accepted it despite its reviews, and that counts: for these
     /// commits of a push that is open. Nothing else says so.
     pub(super) accepted: bool,
+    /// A review allows it, whichever family that is of, or the owner did.
+    pub(super) covered: bool,
+    /// What the model families say, while the operator asks for other ones.
+    pub(super) cross: Option<family::Cross>,
     /// The issues that it waits for.
     pub(super) awaits: Awaited,
 }
@@ -113,6 +118,18 @@ impl Gate {
     /// Whether it still needs an agent's review.
     pub(super) fn missing(self) -> bool {
         !self.allowed
+    }
+
+    /// Which model family it still needs a review of, if that is asked for.
+    /// The owner's acceptance goes before it.
+    pub(super) fn lacks(self) -> Option<family::Lacks> {
+        self.cross.and_then(|c| c.lacks).filter(|_| !self.accepted)
+    }
+
+    /// Whether the owner can accept it despite its reviews: one asks for a
+    /// fix, or there is none of a family that it needs.
+    pub(super) fn can_be_accepted(self) -> bool {
+        !self.accepted && (self.wait || self.lacks().is_some())
     }
 }
 
@@ -202,12 +219,16 @@ fn newest(db: &mut Db<'_>, format: Format, topic: &str) -> Result<(u64, Id), Fai
 
 impl Gate {
     /// Without how the issues stand that its commits name to wait for.
+    /// While other model families are asked for, `family::judge` says more.
     pub(super) fn read(r: &Row<'_>) -> Result<Self, Failure> {
         let accepted = flag(r, 7)?;
+        let cross = flag(r, 8)?.then_some(family::Cross::UNREAD);
         Ok(Self {
             awaits: Awaited::unread(flag(r, 6)?),
             wait: flag(r, 2)? && !accepted,
-            allowed: flag(r, 3)? || accepted,
+            allowed: (flag(r, 3)? && cross.is_none()) || accepted,
+            covered: flag(r, 3)? || accepted,
+            cross,
             accepted,
             held: match (flag(r, 4)?, flag(r, 5)?) {
                 (true, _) => Some(Holder::Owner),
@@ -225,6 +246,9 @@ pub(super) fn gate(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<Gate, Failure> 
         Ok(())
     })?;
     let mut gate = found.ok_or(Failure::MissingCandidate)?;
+    if gate.cross.is_some() {
+        family::judge(db, ticket, &mut gate)?;
+    }
     if gate.awaits.named {
         gate.awaits = Awaited::read(db, ticket)?;
     }
@@ -244,6 +268,11 @@ pub(super) fn gates(db: &mut Db<'_>, items: &mut [queue::Item]) -> Result<(), Fa
         }
         Ok(())
     })?;
+    for item in items.iter_mut().filter(|item| item.gate.cross.is_some()) {
+        if let Some(p) = &item.prepared {
+            family::judge(db, &p.ticket, &mut item.gate)?;
+        }
+    }
     for item in items.iter_mut().filter(|item| item.gate.awaits.named) {
         if let Some(p) = &item.prepared {
             item.gate.awaits = Awaited::read(db, &p.ticket)?;
@@ -277,7 +306,7 @@ impl Review {
     }
 
     fn may_lead(&self, gate: Gate) -> bool {
-        self.latest && (gate.allowed || self.verdict == Verdict::Wait)
+        self.latest && (gate.covered || self.verdict == Verdict::Wait)
     }
 
     pub(super) fn load(
@@ -547,6 +576,9 @@ pub(in crate::repository) fn show(
     let latest = || list.iter().filter(|r| r.latest && before.is_none());
     let count = list.iter().filter(|r| r.latest).count();
     writeln!(out, "{topic} {tip} {count} {}", state.name())?;
+    if let Some(lacks) = newest.1.lacks().filter(|_| before.is_none()) {
+        writeln!(out, "Not reviewed enough{lacks}")?;
+    }
     if newest.1.accepted && before.is_none() {
         writeln!(out, "{}", own::ACCEPTED)?;
     }
@@ -579,12 +611,16 @@ pub(super) const COMMANDS: &[&str] = &[
     "review-request",
     "review-auto",
     "set-review-auto",
+    "cross-review",
+    "set-cross-review",
+    "families",
+    "set-family",
 ];
 
-fn show_auto(path: &Path, mut out: impl Write) -> Result<(), Failure> {
+fn show_switch(path: &Path, query: &str, mut out: impl Write) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
-        let switch = Switch::load(db)?;
+        let switch = Switch::load(db, query)?;
         let state = if switch.on { "on" } else { "off" };
         let actor = match switch.version {
             0 => "-",
@@ -595,7 +631,13 @@ fn show_auto(path: &Path, mut out: impl Write) -> Result<(), Failure> {
     })
 }
 
-fn set_auto(path: &Path, previous: &str, state: &str) -> Result<(), Failure> {
+fn set_switch(
+    admission: &impl Reservations,
+    path: &Path,
+    statement: &str,
+    (previous, state): (&str, &str),
+    mut out: impl Write,
+) -> Result<(), Failure> {
     let previous = previous_number(previous)?;
     previous.checked_add(1).ok_or(Failure::Usage)?;
     let on = match state {
@@ -607,14 +649,23 @@ fn set_auto(path: &Path, previous: &str, state: &str) -> Result<(), Failure> {
         Objects::open(path, &db.ready.store_id, false)?;
         apply(
             db,
-            "set_review_auto",
+            statement,
             &[
                 Arg::Value(Uint(previous)),
                 Arg::Value(Value::Bool(on)),
                 Arg::Value(Text(overrides::CLI_ACTOR)),
                 Arg::Value(Uint(checks::timestamp_ms())),
             ],
-        )
+        )?;
+        if on && statement == "set_cross_review" {
+            // It is on already, whatever becomes of what it says.
+            family::warn(admission, db, &mut out).map_err(|e| match e {
+                Failure::Io(e) => Failure::Committed(e),
+                e => e,
+            })?;
+            out.flush().map_err(Failure::Committed)?;
+        }
+        Ok(())
     })
 }
 
@@ -638,9 +689,24 @@ pub(super) fn run(
         ("review-request", (Some(topic), None, None)) => {
             wanted::request(admission, path, None, arg(topic)?, out)
         }
-        ("review-auto", (None, None, None)) => show_auto(path, out),
-        ("set-review-auto", (Some(previous), Some(state), None)) => {
-            set_auto(path, arg(previous)?, arg(state)?)
+        ("review-auto", (None, None, None)) => show_switch(path, "review_auto", out),
+        ("cross-review", (None, None, None)) => show_switch(path, "cross_review", out),
+        ("families", (None, None, None)) => family::show(admission, path, out),
+        ("set-family", (Some(role), Some(name), Some(family))) => {
+            family::set(path, [arg(role)?, arg(name)?, arg(family)?], out)
+        }
+        ("set-review-auto" | "set-cross-review", (Some(previous), Some(state), None)) => {
+            let statement = match command {
+                "set-review-auto" => "set_review_auto",
+                _ => "set_cross_review",
+            };
+            set_switch(
+                admission,
+                path,
+                statement,
+                (arg(previous)?, arg(state)?),
+                out,
+            )
         }
         _ => Err(Failure::Usage),
     }
@@ -706,6 +772,8 @@ mod tests {
             let gate = |held| Gate {
                 wait,
                 allowed,
+                covered: allowed,
+                cross: None,
                 accepted: false,
                 held,
                 awaits: Awaited::NONE,

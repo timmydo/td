@@ -745,6 +745,19 @@ pub(super) fn id32(hex: &str) -> [u8; 32] {
     out
 }
 
+/// Ask for reviews of other model families, with the `NAME FAMILY` of each
+/// reviewer. All but the first allow the push now.
+fn families(f: &Fixture, reviewers: &[&str]) {
+    for (n, reviewer) in reviewers.iter().enumerate() {
+        let (name, family) = reviewer.split_once(' ').unwrap();
+        f.run(&["set-family", "repo", "reviewer", name, family]);
+        if n > 0 {
+            assert!(opinion::posted(f, name, &opinion::line(f, "approve"), ""));
+        }
+    }
+    f.run(&["set-cross-review", "repo", "0", "on"]);
+}
+
 /// Every condition holds again inside the landing's transaction, however
 /// late it changed after the pass read it.
 #[test]
@@ -785,6 +798,35 @@ fn the_landing_transaction_rechecks_every_condition() {
         ("nothing but another review", |f, _, _| {
             opinion::review(f, "comment", "Yes.");
         }),
+        ("one family for unknown authors", |f, _, _| {
+            families(f, &["critic google"])
+        }),
+        ("nothing: two families for unknown authors", |f, _, _| {
+            families(f, &["critic google", "second openai"]);
+        }),
+        ("one family twice", |f, _, _| {
+            families(f, &["critic google", "second google"]);
+        }),
+        ("no family", |f, _, _| families(f, &[])),
+        ("alpha's own family", |f, _, _| {
+            families(f, &["critic openai"])
+        }),
+        ("nothing: alpha is of another family", |f, _, _| {
+            families(f, &["critic google"]);
+        }),
+        ("a wait beside alpha's other family", |f, _, _| {
+            families(f, &["critic google"]);
+            assert!(opinion::posted(
+                f,
+                "second",
+                &opinion::line(f, "wait"),
+                "No."
+            ));
+        }),
+        ("nothing: alpha's own family is accepted", |f, _, _| {
+            families(f, &["critic openai"]);
+            opinion::remarks::accept::accepted(f, TOPIC);
+        }),
         ("nothing: its issue is closed", |_, _, _| {}),
         ("its issue is open again", |f, _, _| {
             f.run(&["issue-reopen", "repo", "1001", "2"]);
@@ -803,6 +845,17 @@ fn the_landing_transaction_rechecks_every_condition() {
                     lines("a/x.rs", 10),
                     "x\n\nAfter: #1001\n\nChecks: a",
                 );
+                let p = ready(&f);
+                stand(&f, &p);
+                allow(&f);
+                (f, base, p)
+            }
+            name if name.contains("alpha") => {
+                let (f, base) = world("branch", RULES);
+                fs::write(f.scratch.join("a/x.rs"), lines("a/x.rs", 10)).unwrap();
+                f.git(&["commit", "-a", "-m", "by alpha"]);
+                push(&f);
+                f.run(&["set-family", "repo", "agent", "alpha", "openai"]);
                 let p = ready(&f);
                 stand(&f, &p);
                 allow(&f);

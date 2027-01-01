@@ -554,7 +554,7 @@ fn circle(
     Ok(None)
 }
 
-fn position(db: &mut Db<'_>, revision: u64, id: Id) -> Result<Option<u64>, Failure> {
+pub(super) fn position(db: &mut Db<'_>, revision: u64, id: Id) -> Result<Option<u64>, Failure> {
     let mut buf = [0; 64];
     let args = [
         Arg::Value(Uint(revision)),

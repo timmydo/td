@@ -1,4 +1,5 @@
-//! The owner accepts a push that a review asks to wait with (DESIGN.md,
+//! The owner accepts a push that a review asks to wait with, or that lacks one
+//! of another model family (DESIGN.md,
 //! "Accepting a push despite its review").
 use super::*;
 
@@ -60,9 +61,9 @@ pub(in super::super) fn accept(
                 if gate.accepted {
                     return Err(Failure::Review("it is accepted already"));
                 }
-                if !gate.wait {
+                if !gate.can_be_accepted() {
                     return Err(Failure::Review(
-                        "no review of its newest push asks for a fix",
+                        "no review of its newest push asks for a fix, nor is one of another model family missing",
                     ));
                 }
                 let reviews = read(admission, db, revision)?.len();

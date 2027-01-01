@@ -212,10 +212,11 @@ impl<'a> Branch<'a> {
     }
 
     /// How the review asked for stands, if it may be stuck.
-    fn halted(&self, look: &order::Look) -> Option<Progress> {
+    fn halted(&self, look: &order::Look) -> Option<(Progress, opinion::Gate)> {
         let mut items = look.queue.items.iter();
-        let stands = items.find(|i| i.revision == self.revision)?.review;
-        matches!(stands, Progress::Failed | Progress::Offline).then_some(stands)
+        let item = items.find(|i| i.revision == self.revision)?;
+        let stands = item.review;
+        matches!(stands, Progress::Failed | Progress::Offline).then_some((stands, item.gate))
     }
 }
 
@@ -446,7 +447,12 @@ impl<A: Reservations, W: Write> Teller<'_, A, W> {
         if let Some((stands, asked)) = branch.stuck {
             let text = match stands {
                 Progress::Failed => "the review failed; ask again with review-request",
-                _ => "no reviewer has been online for a while; tell the owner",
+                _ => match item.gate.lacks() {
+                    Some(_) => {
+                        "no reviewer that can review it has been online for a while; tell the owner"
+                    }
+                    None => "no reviewer has been online for a while; tell the owner",
+                },
             };
             let word = format_args!("review-{} {revision} {asked}", stands.name());
             self.say(name, word, format_args!("{text}"))?;
@@ -577,12 +583,12 @@ fn ask<'a>(
     if let Some(look) = look.as_ref().filter(halted) {
         connect(|db| {
             db.snapshot(|db| {
-                let away = wanted::long_away(db)?;
                 for thing in &mut things {
-                    let Some(stands) = thing.whole().and_then(|b| b.halted(look)) else {
+                    let Some((stands, gate)) = thing.whole().and_then(|b| b.halted(look)) else {
                         continue;
                     };
                     if let Thing::Branch(branch) = thing {
+                        let away = wanted::long_away(db, gate)?;
                         let asked = wanted::stuck(db, branch.revision, stands, away)?;
                         branch.stuck = asked.map(|at| (stands, at));
                     }

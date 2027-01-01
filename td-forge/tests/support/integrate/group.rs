@@ -802,6 +802,32 @@ fn a_branch_too_large_for_a_check_is_left_out() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_branch_without_a_review_by_another_family_is_left_out() {
+    let line = Line::new("branch", FILES);
+    for (name, family) in [("critic", "google"), ("second", "openai")] {
+        line.f
+            .run(&["set-family", "repo", "reviewer", name, family]);
+    }
+    line.f.run(&["set-cross-review", "repo", "0", "on"]);
+    // The owner pushed them, so each needs a second one: the group that had
+    // begun is none any more, and nothing lands.
+    assert_eq!(line.check("pass").get(BRANCH).unwrap(), TOPIC);
+    assert!(line.land().is_empty());
+    let second = |topic| {
+        let review = opinion::line_on(&line.f, topic, "approve");
+        assert!(opinion::posted(&line.f, "second", &review, ""));
+    };
+    second(OTHER);
+    second(THIRD);
+    assert_eq!(line.check("pass").get(BRANCH).unwrap(), THIRD);
+    assert_eq!(line.land(), [OTHER, THIRD]);
+    second(TOPIC);
+    line.check("pass");
+    assert_eq!(line.land(), [TOPIC]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn only_what_was_approved_and_reviewed_goes_into_a_group() {
     let line = Line::new("branch", FILES);
     // Not approved.

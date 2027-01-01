@@ -213,32 +213,51 @@ fn remark(
 struct Accept {
     revision: u64,
     reviews: usize,
+    /// What it lacks is a review by another model family.
+    lacking: bool,
     ticket: [u8; 32],
 }
 
 impl std::fmt::Display for Accept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let ticket = Id::Sha256(self.ticket);
-        write!(f, "{}.{}.{ticket}", self.revision, self.reviews)
+        let lacking = if self.lacking { ".lacking" } else { "" };
+        write!(f, "{}.{}.{ticket}{lacking}", self.revision, self.reviews)
     }
 }
 
 impl Accept {
     fn parse(value: &str) -> Result<Self, Failure> {
+        let (value, lacking) = match value.strip_suffix(".lacking") {
+            Some(value) => (value, true),
+            None => (value, false),
+        };
         let mut parts = value.splitn(3, '.');
         let mut next = || parts.next().ok_or(Failure::Usage);
         Ok(Self {
             revision: revision_number(next()?)?,
-            reviews: usize::try_from(revision_number(next()?)?).map_err(|_| Failure::Usage)?,
+            reviews: usize::try_from(previous_number(next()?)?).map_err(|_| Failure::Usage)?,
+            lacking,
             ticket: checks::digest(next()?)?,
         })
     }
 
     fn form(&self, page: &mut Page<'_, impl Reservations>, text: &str) -> Render {
-        page.markup(format_args!(r#"<form method="post" action="/issue" class="comment" id="accept"><input type="hidden" name="accept" value="{self}"><p>Good enough as it is? Accepted, this push gets its full check in its turn and lands once that passes and you have approved it: only this review's fix is skipped, not a hold, a PR below, an issue it waits for or a conflict.</p><label>Reason<textarea name="text" rows="2" required maxlength="{}">
+        let skips = if self.lacking {
+            "the missing review"
+        } else {
+            "this review's fix"
+        };
+        page.markup(format_args!(r#"<form method="post" action="/issue" class="comment" id="accept"><input type="hidden" name="accept" value="{self}"><p>Good enough as it is? Accepted, this push gets its full check in its turn and lands once that passes and you have approved it: only {skips} is skipped, not a hold, a PR below, an issue it waits for or a conflict.</p><label>Reason<textarea name="text" rows="2" required maxlength="{}">
 "#, opinion::MAX_TEXT))?;
         page.escape(text.as_bytes(), true)?;
-        page.text("</textarea></label><button>Accept despite the review</button></form>")
+        page.text("</textarea></label><button>")?;
+        page.text(if self.lacking {
+            "Accept without that review"
+        } else {
+            "Accept despite the review"
+        })?;
+        page.text("</button></form>")
     }
 }
 
@@ -294,6 +313,7 @@ pub(super) fn show(
                     Some((ticket, gate)) if gate.wait => Accept {
                         revision: talk.revision,
                         reviews: own.len(),
+                        lacking: false,
                         ticket: *ticket,
                     }
                     .form(page, "")?,
@@ -311,6 +331,15 @@ pub(super) fn show(
         }
     }
     page.text("</div>")?;
+    if let Some((ticket, _)) = accept.filter(|(_, gate)| !gate.wait && gate.can_be_accepted()) {
+        let lacking = Accept {
+            revision: talk.revision,
+            reviews: own.len(),
+            lacking: true,
+            ticket: *ticket,
+        };
+        lacking.form(page, "")?;
+    }
     if accept.is_some_and(|(_, gate)| gate.accepted) {
         accepted(page, talk.revision)?;
     }

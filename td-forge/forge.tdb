@@ -1,4 +1,4 @@
-store forge version 29;
+store forge version 30;
 
 role forge;
 abort moved = 1;
@@ -799,6 +799,173 @@ table remarks {
         or (accepts is not null and owner = true and hold in ('accept', 'lifted'))),
 }
 
+-- The model family of an agent or a reviewer, as an operator said it. What
+-- either says of its own model counts for nothing.
+table families {
+    role text(8),
+    name text(64),
+    family text(32),
+    actor text(64),
+    at_ms u64,
+    primary key (role, name),
+    check (role in ('agent', 'reviewer') and name != '' and family != '' and actor != ''),
+}
+
+-- Whether a review counts only from another model family than the authors'.
+table cross_review {
+    singleton u8,
+    version u64,
+    enabled bool,
+    actor text(64),
+    at_ms u64,
+    primary key (singleton),
+    check (singleton = 1 and version > 0 and actor != ''),
+}
+
+-- The agents that had a part in a candidate's commits, recorded once: ''
+-- stands for whoever is no agent. One without a row was not looked at yet.
+table candidate_authors {
+    ticket bytes(32),
+    name text(64),
+    primary key (ticket, name),
+}
+
+query cross_review() for forge {
+    select version, enabled, actor, at_ms from cross_review where singleton = 1
+}
+
+command set_cross_review(previous u64, enabled bool, actor text(64), at_ms u64) for forge {
+    require none cross_review where singleton = 1
+        and (version != $previous or enabled = $enabled) else stale;
+    require one repository where singleton = 1 and ($previous > 0 or $enabled = true) and
+        ($previous = 0 or exists(select version from cross_review where singleton = 1)) else stale;
+    insert cross_review (singleton, version, enabled, actor, at_ms)
+        values (1, $previous + 1, $enabled, $actor, $at_ms)
+        on conflict update set version = $previous + 1, enabled = $enabled, actor = $actor,
+            at_ms = $at_ms;
+}
+
+query families(role text(8), after text(64)) for forge {
+    select name, family, actor, at_ms from families where role = $role and name > $after
+    order by key limit 128
+}
+
+command set_family(role text(8), name text(64), family text(32), actor text(64), at_ms u64) for forge {
+    insert families (role, name, family, actor, at_ms) values ($role, $name, $family, $actor, $at_ms)
+        on conflict update set family = $family, actor = $actor, at_ms = $at_ms;
+}
+
+command unset_family(role text(8), name text(64)) for forge {
+    delete from families where role = $role and name = $name;
+}
+
+-- The families of the reviewers that ask for work, and when each last asked.
+query reviewer_families() for forge {
+    select r.name, f.family, r.asked_ms from reviewers as r
+        join families as f on f.role = 'reviewer' and f.name = r.name
+    order by key limit 64
+}
+
+-- The pushes of a branch from one generation to another by an agent, and
+-- whether another one is among them.
+query pushers(topic text(211), after u64, through u64) for forge {
+    select e.generation, p.name from events as e using by_topic
+        join agent_pushes as p on p.generation = e.generation
+    where e.name = $topic and e.submitted = true and e.generation > $after
+        and e.generation <= $through
+    order by key limit 1024
+}
+
+query pushed_by_none(topic text(211), after u64, through u64) for forge {
+    select e.generation from events as e using by_topic
+    where e.name = $topic and e.submitted = true and e.generation > $after
+        and e.generation <= $through
+        and not exists(select p.name from agent_pushes as p where p.generation = e.generation)
+    order by key limit 1 scan 256
+}
+
+-- The authors of the branches' current candidates.
+query open_authors() for forge {
+    select a.name from branches as b
+        join candidates as c on c.revision = b.submission and c.sequence = b.prepared
+        join candidate_authors as a limit 17 on a.ticket = c.ticket
+    where b.submission > 0 order by key limit 4096 scan 128
+}
+
+-- When an operator last put another tip in a branch's place, or made it.
+query branch_replaced(topic text(211)) for forge {
+    select replaced from branches where name = $topic
+}
+
+-- What tells a candidate's own commits: its push and the two ends of them,
+-- whether that push is listed by now, and whether all of it is.
+query commits_of(ticket bytes(32)) for forge {
+    select c.topic, c.revision, c.through, c.source_base,
+        exists(select u.revision from unlisted as u where u.revision = c.revision),
+        exists(select o.id from own_commits as o where o.revision = c.revision and o.position = 0
+            and o.whole = true)
+    from candidates as c using by_ticket where c.ticket = $ticket
+}
+
+-- The first push that is listed as holding each of some commits of a push.
+query held_first(revision u64, first u32, last u32) for forge {
+    select o.position, p.revision, e.name from own_commits as o
+        join own_commits as p using by_commit limit 1 on p.id = o.id
+        join events as e on e.generation = p.revision and e.position = 0
+    where o.revision = $revision and o.position >= $first and o.position < $last
+    order by key limit 256
+}
+
+-- The pushes before one that had one of its commits as their tip, those of
+-- drafts included, which are never listed: of each commit the newest 64.
+query tips_before(revision u64, first u32, last u32) for forge {
+    select o.position, e.generation, e.name from own_commits as o
+        join events as e using pushed limit 64 on e.new_tip = o.id and e.submitted = true
+            and e.generation < $revision
+    where o.revision = $revision and o.position >= $first and o.position < $last
+    order by key limit 256
+}
+
+-- Who had a part in a candidate's commits. What is recorded stays.
+command record_authors(ticket bytes(32), names [text(64); 17]) for forge {
+    require one candidates using by_ticket where ticket = $ticket else stale;
+    let new = select singleton from repository where singleton = 1
+        and not exists(select a.name from candidate_authors as a where a.ticket = $ticket);
+    for n in new {
+        for name in $names {
+            insert candidate_authors (ticket, name) values ($ticket, name) on conflict ignore;
+        }
+    }
+}
+
+-- The branches' current candidates whose authors are not recorded.
+query unauthored() for forge {
+    select c.ticket from branches as b
+        join candidates as c on c.revision = b.submission and c.sequence = b.prepared
+            and not exists(select a.name from candidate_authors as a where a.ticket = c.ticket)
+    where b.submission > 0 order by key limit 1025 scan 256
+}
+
+query authors(ticket bytes(32)) for forge {
+    select name from candidate_authors where ticket = $ticket order by key limit 17
+}
+
+query author_families(ticket bytes(32)) for forge {
+    select a.name, f.family from candidate_authors as a
+        join families as f on f.role = 'agent' and f.name = a.name
+    where a.ticket = $ticket order by key limit 17
+}
+
+-- The families whose reviews allow a candidate, as `review_gate` reads them.
+query review_families(ticket bytes(32)) for forge {
+    select r.reviewer, f.family from candidates as c using by_ticket
+        join agent_reviews as r using current limit 64 scan 130 on r.revision = c.revision
+            and r.latest = true and r.verdict != 'wait' and r.epoch = c.epoch
+            and r.through = c.through and r.source_base = c.source_base
+        join families as f on f.role = 'reviewer' and f.name = r.reviewer
+    where c.ticket = $ticket order by key limit 64
+}
+
 query review_auto() for forge {
     select version, enabled, actor, at_ms from review_auto where singleton = 1
 }
@@ -833,7 +1000,9 @@ query awaits_review(name text(211), revision u64, tip text(64)) for forge {
 
 -- With the run that a store of an earlier version may still hold.
 query reviewers() for forge {
-    select revision, name, until_ms, ticket, main, asked_ms from reviewers order by key limit 64
+    select revision, name, until_ms, ticket, main, asked_ms,
+        exists(select x.version from cross_review as x where x.singleton = 1 and x.enabled = true)
+    from reviewers order by key limit 64
 }
 
 -- What reviewers took and have not answered.
@@ -954,7 +1123,8 @@ command post_remark(topic text(211), revision u64, previous u64, author text(64)
 }
 
 -- The owner takes a branch's current push despite a review of it that asks to
--- wait, after its remark `previous`. `reviews` counts those they knew of. It
+-- wait, or without one of a model family it needs, after its remark
+-- `previous`. `reviews` counts those they knew of. It
 -- is for the commits of the candidate `ticket`, which may be an earlier one of
 -- the push. It ends the review asked for, and one that is running.
 command accept_push(topic text(211), revision u64, previous u64, ticket bytes(32),
@@ -966,8 +1136,10 @@ command accept_push(topic text(211), revision u64, previous u64, ticket bytes(32
         and epoch = $epoch and through = tip else stale;
     let known = select count(*) from agent_reviews where revision = $revision limit 64;
     require one repository where singleton = 1 and known = $reviews
-        and exists(select r.reviewer from agent_reviews as r using current
-            where r.revision = $revision and r.latest = true and r.verdict = 'wait' scan 130) else stale;
+        and (exists(select r.reviewer from agent_reviews as r using current
+            where r.revision = $revision and r.latest = true and r.verdict = 'wait' scan 130)
+            or exists(select x.version from cross_review as x
+                where x.singleton = 1 and x.enabled = true)) else stale;
     require none remarks where revision = $revision and ordinal = $previous + 1 else stale;
     require one repository where singleton = 1 and ($previous = 0 or
         exists(select ordinal from remarks where revision = $revision and ordinal = $previous)) else stale;
@@ -1118,7 +1290,8 @@ query review_gate(ticket bytes(32)) for forge {
         and exists(select r.ordinal from remarks as r using accepted
             join candidates as a using by_ticket on a.ticket = r.accepts
             where r.revision = c.revision and r.hold = 'accept' and a.epoch = c.epoch
-                and a.through = c.through and a.source_base = c.source_base scan 64)
+                and a.through = c.through and a.source_base = c.source_base scan 64),
+        exists(select x.version from cross_review as x where x.singleton = 1 and x.enabled = true)
     from candidates as c using by_ticket where c.ticket = $ticket
 }
 
@@ -1140,7 +1313,8 @@ query review_gates() for forge {
         and exists(select r.ordinal from remarks as r using accepted
             join candidates as a using by_ticket on a.ticket = r.accepts
             where r.revision = c.revision and r.hold = 'accept' and a.epoch = c.epoch
-                and a.through = c.through and a.source_base = c.source_base scan 64)
+                and a.through = c.through and a.source_base = c.source_base scan 64),
+        exists(select x.version from cross_review as x where x.singleton = 1 and x.enabled = true)
     from branches as b join candidates as c on c.revision = b.submission and c.sequence = b.prepared
     where b.submission > 0 order by key limit 1025 scan 128
 }
@@ -1394,7 +1568,8 @@ command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
             where revision = a.revision and context = a.context and attempt = a.attempt;
     }
     insert branches (name, tip, pack, submission, replaced)
-        values ($name, $tip, $pack, case when $received then $g else 0 end, 0)
+        values ($name, $tip, $pack, case when $received then $g else 0 end,
+            case when $received then 0 else $g end)
         on conflict update set tip = $tip, pack = $pack, series = 0,
             integrated = case when $received then integrated else '-' end,
             replaced = case when $received then replaced else $g end,
@@ -2988,6 +3163,42 @@ command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_m
             and not exists(select w.reviewer from agent_reviews as w using current
                 where w.revision = c.revision and w.latest = true and w.verdict = 'wait' scan 130)))
         else stale;
+    -- While that is asked for, those that allow it are of two model families,
+    -- or all its authors are of one and one of them is of another.
+    require one repository where singleton = 1 and
+        (not exists(select x.version from cross_review as x where x.singleton = 1 and x.enabled = true)
+        or exists(select k.ordinal from remarks as k using accepted
+            join candidates as a using by_ticket on a.ticket = k.accepts
+            where k.revision = c.revision and k.hold = 'accept' and a.epoch = $epoch
+                and a.through = c.through and a.source_base = c.source_base scan 64)
+        or exists(select r.reviewer from agent_reviews as r using current
+            join families as v on v.role = 'reviewer' and v.name = r.reviewer
+            where r.revision = c.revision and r.latest = true and r.verdict != 'wait'
+                and r.epoch = $epoch and r.through = c.through and r.source_base = c.source_base
+                and exists(select s.reviewer from agent_reviews as s using current
+                    join families as w on w.role = 'reviewer' and w.name = s.reviewer
+                    where s.revision = c.revision and s.latest = true and s.verdict != 'wait'
+                        and s.epoch = $epoch and s.through = c.through
+                        and s.source_base = c.source_base and w.family != v.family scan 130)
+            scan 130)
+        or (exists(select p.name from candidate_authors as p where p.ticket = $ticket)
+            and not exists(select p.name from candidate_authors as p where p.ticket = $ticket
+                and not exists(select f.family from families as f
+                    where f.role = 'agent' and f.name = p.name) scan 18)
+            and not exists(select p.name from candidate_authors as p
+                join families as f on f.role = 'agent' and f.name = p.name
+                where p.ticket = $ticket and exists(select q.name from candidate_authors as q
+                    join families as g on g.role = 'agent' and g.name = q.name
+                    where q.ticket = $ticket and g.family != f.family scan 18) scan 18)
+            and exists(select r.reviewer from agent_reviews as r using current
+                join families as v on v.role = 'reviewer' and v.name = r.reviewer
+                where r.revision = c.revision and r.latest = true and r.verdict != 'wait'
+                    and r.epoch = $epoch and r.through = c.through
+                    and r.source_base = c.source_base
+                    and not exists(select p.name from candidate_authors as p
+                        join families as f on f.role = 'agent' and f.name = p.name
+                        where p.ticket = $ticket and f.family = v.family scan 18)
+                scan 130))) else stale;
     require one candidates using by_ticket where ticket = $ticket
         and ($tested > 0 or scope = 'candidate' or sequence = 1
             or (exists(select g.key from check_groups as g
