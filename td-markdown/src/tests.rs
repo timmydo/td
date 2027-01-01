@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 use crate::{
-    parse, BlockKind, Document, Error, Level, Marker, SpanKind, Style, MAX_BYTES, MAX_DEPTH,
+    parse, work, BlockKind, Document, Error, Level, Marker, SpanKind, Style, MAX_BYTES, MAX_DEPTH,
 };
 
 /// Each block as one line: `^` when a blank line came before it, its
@@ -368,12 +368,13 @@ fn an_item_opened_blank_closes_at_a_blank_line() {
     assert_eq!(show("-\n  foo"), ["-P foo"]);
 }
 
-/// Each shape at a size where quadratic work takes seconds even
-/// optimised, and linear work milliseconds even unoptimised.
+/// Each shape at a size where quadratic work is thousands of steps for each
+/// byte. Linear work is few: most where nested parentheses are read again.
 #[test]
-fn pathological_runs_stay_fast() {
+fn pathological_runs_take_steps_in_line_with_their_length() {
+    const STEPS: usize = 100;
     for source in [
-        "*a ".repeat(50_000),
+        "*a a_ ".repeat(50_000),
         "_a _".repeat(50_000),
         "[".repeat(100_000),
         "[a](".repeat(50_000),
@@ -390,13 +391,12 @@ fn pathological_runs_stay_fast() {
         "http://a".to_string() + &")".repeat(50_000),
         "http://a".to_string() + &".)".repeat(50_000),
     ] {
-        let start = std::time::Instant::now();
-        let doc = parse(&source).unwrap();
+        let (doc, steps) = work::during(|| parse(&source).unwrap());
         check(&source, &doc);
-        let elapsed = start.elapsed();
         assert!(
-            elapsed.as_millis() < 1000,
-            "{elapsed:?} for {:?}",
+            steps <= STEPS * source.len(),
+            "{steps} steps for {} bytes of {:?}",
+            source.len(),
             source.get(..20)
         );
     }

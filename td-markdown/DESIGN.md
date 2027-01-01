@@ -156,8 +156,11 @@ escaped closing `#`; the depth and the length limits. Every range lies
 in the source on character boundaries, an image's markup holds its alt
 text, and every block's spans lie in its source in order, for every case
 and for 3000 seeded random inputs over a markup alphabet, and sixteen
-pathological shapes of up to 1 MiB (emphasis, brackets, links,
-backticks, autolinks, items, quotes, backslash and image breaks, nested
-images, parenthesised titles and URL trailers) each parse in under a
-second unoptimised, at sizes where quadratic work takes seconds
-optimised.
+pathological shapes of up to 1 MiB (emphasis, also closed by nothing,
+brackets, links, backticks, autolinks, items, quotes, backslash and
+image breaks, nested images, parenthesised titles and URL trailers)
+each parse in at most 100 steps per byte, at sizes where quadratic work
+takes thousands. The steps are counted, not timed, so a busy machine
+changes nothing: `work::add`, empty outside tests, counts the bytes looked
+at and the items and delimiters visited, and a new loop over any of them
+calls it.

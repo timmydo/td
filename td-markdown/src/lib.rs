@@ -11,6 +11,7 @@ mod block;
 mod inline;
 #[cfg(test)]
 mod tests;
+mod work;
 
 /// The longest source parsed, in bytes: a chat message's, as long as
 /// td-ui's message list holds in one section.

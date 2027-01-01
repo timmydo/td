@@ -5,7 +5,7 @@ use core::ops::Range;
 use td_std::collections::BTreeMap;
 use td_std::prelude::*;
 
-use crate::{Link, Span, SpanKind, Style};
+use crate::{work, Link, Span, SpanKind, Style};
 
 /// The deepest nesting of parentheses in a link's destination.
 const MAX_PARENS: usize = 32;
@@ -115,6 +115,7 @@ pub(crate) fn parse(source: &str, lines: &[Range<usize>], links: &mut Vec<Link>)
                 .iter()
                 .take_while(|&&b| b == b'`')
                 .count();
+            work::add(length);
             ticks.entry(length).or_default().push(at);
             at += length;
         } else {
@@ -140,6 +141,7 @@ pub(crate) fn parse(source: &str, lines: &[Range<usize>], links: &mut Vec<Link>)
 
 impl Inline<'_> {
     fn byte(&self, at: usize) -> Option<u8> {
+        work::add(1);
         self.text.as_bytes().get(at).copied()
     }
 
@@ -212,6 +214,7 @@ impl Inline<'_> {
                         .iter()
                         .take_while(|&&b| b == b'`')
                         .count();
+                    work::add(length);
                     let close = self.ticks.get(&length).and_then(|starts| {
                         let next = starts.partition_point(|&start| start <= at);
                         starts.get(next).copied()
@@ -220,6 +223,7 @@ impl Inline<'_> {
                         Some(close) => {
                             self.text_item(text, at);
                             let mut content = at + length..close;
+                            work::add(content.len());
                             let inner = self.text.get(content.clone()).unwrap_or("");
                             let padded = |c: Option<char>| c == Some(' ') || c == Some('\n');
                             if inner.len() >= 2
@@ -245,6 +249,7 @@ impl Inline<'_> {
                         .iter()
                         .take_while(|&&c| c == b)
                         .count();
+                    work::add(length);
                     self.text_item(text, at);
                     if b == b'~' && length > 2 {
                         self.push(Item::Text(at..at + length));
@@ -291,6 +296,7 @@ impl Inline<'_> {
                         .rev()
                         .take_while(|&&b| b == b' ')
                         .count();
+                    work::add(spaces);
                     let mut trail = at;
                     while trail > text && matches!(self.byte(trail - 1), Some(b' ' | b'\t')) {
                         trail -= 1;
@@ -448,6 +454,7 @@ impl Inline<'_> {
         self.process_emphasis(bottom);
         // Links do not nest: an autolink inside gives way, and no
         // bracket before this one opens a link.
+        work::add(self.items.len().saturating_sub(opener));
         for item in self.items.iter_mut().skip(opener + 1) {
             if matches!(item, Item::LinkStart(_) | Item::LinkEnd) {
                 *item = Item::Gone;
@@ -627,6 +634,7 @@ impl Inline<'_> {
     }
 
     fn delim(&self, node: usize) -> Option<&Delim> {
+        work::add(1);
         match self.items.get(self.nodes.get(node)?.item)? {
             Item::Delim(delim) => Some(delim),
             _ => None,
@@ -812,6 +820,7 @@ impl Inline<'_> {
                     *count += d;
                 }
             }
+            work::add(1);
             let mut style = Style::PLAIN;
             for (count, bit) in counts
                 .iter()
@@ -831,6 +840,7 @@ impl Inline<'_> {
                 }
                 Item::Code(range) => {
                     let mut from = range.start;
+                    work::add(range.len());
                     let inner = self.text.get(range.clone()).unwrap_or("");
                     for (offset, _) in inner.match_indices('\n') {
                         let at = range.start + offset;
@@ -850,6 +860,7 @@ impl Inline<'_> {
                     // Its alt text up to a line's end.
                     let inner = self.text.get(alt.clone()).unwrap_or("");
                     let end = inner.find('\n').map_or(alt.end, |at| alt.start + at);
+                    work::add(end - alt.start);
                     let markup = self.map_range(markup);
                     spans.push(Span {
                         kind: SpanKind::Image {

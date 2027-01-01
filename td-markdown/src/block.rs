@@ -3,7 +3,9 @@
 use core::ops::Range;
 use td_std::prelude::*;
 
-use crate::{inline, Block, BlockKind, Document, Level, Marker, Span, SpanKind, Style, MAX_DEPTH};
+use crate::{
+    inline, work, Block, BlockKind, Document, Level, Marker, Span, SpanKind, Style, MAX_DEPTH,
+};
 
 /// The columns a tab advances to the next multiple of.
 const TAB: usize = 4;
@@ -61,6 +63,7 @@ pub(crate) struct Parser<'a> {
 }
 
 fn byte(source: &str, pos: usize) -> Option<u8> {
+    work::add(1);
     source.as_bytes().get(pos).copied()
 }
 
@@ -280,6 +283,7 @@ impl<'a> Parser<'a> {
                 .get(start..)
                 .and_then(|rest| rest.find('\n'))
                 .map_or(self.source.len(), |at| start + at);
+            work::add(end - start);
             // A final newline ends the last line; it begins none.
             if start == self.source.len() && start > 0 {
                 break;
@@ -297,6 +301,7 @@ impl<'a> Parser<'a> {
     }
 
     fn text(&self, range: Range<usize>) -> &'a str {
+        work::add(range.len());
         self.source.get(range).unwrap_or("")
     }
 
