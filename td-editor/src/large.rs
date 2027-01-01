@@ -150,7 +150,7 @@ impl Index {
                 let line = prefix
                     .iter()
                     .rposition(|&b| b == b'\n')
-                    .map_or_else(|| if found == n as u64 { 0 } else { n }, |i| i + 1);
+                    .map_or(if found == n as u64 { 0 } else { n }, |i| i + 1);
                 hit = Some((n - line, query.len()));
                 found - (n - line) as u64
             }
