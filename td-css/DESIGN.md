@@ -78,7 +78,8 @@ Host-language enumerated attribute-value folding is not implemented.
 There are no namespace selectors, language selectors or shadow trees.
 Only `::before` and `::after` generate pseudo-elements (below).
 `:hover`, `:active`, `:focus`, `:focus-within`, `:focus-visible`,
-`:placeholder-shown`, `:target` and `:checked` use caller-reported state.
+`:placeholder-shown`, `:target`, `:checked` and `:popover-open` use
+caller-reported state.
 `StyleSet::uses_state` examines compiled selectors including logical
 arguments so a caller can skip updates to states the sheets never query.
 
@@ -205,7 +206,9 @@ ignores comments in `has_text`, supplies element-only sibling/child
 links, and keeps these observations stable for one operation. It owns
 HTML link semantics and dynamic `state(State)`, false by default.
 The caller supplies the hover, active and focus-within ancestor paths,
-focus, target, checked/selected and placeholder state. Private fields
+focus, target, checked/selected, placeholder and popover state.
+`PopoverOpen` reports a [showing popover](https://html.spec.whatwg.org/multipage/semantics-other.html#selector-popover-open).
+Private fields
 must always report false for `PlaceholderShown`. There is no visited
 State variant. No references or handles escape a matching call.
 Callbacks must return promptly; td-css cannot bound time spent inside a

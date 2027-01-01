@@ -159,7 +159,8 @@ apply a toggle map. Passive `markup_page` callers keep their fully
 expanded content.
 
 The style set records use of hover, active, focus, focus-within,
-placeholder and target selectors. Markup and scripted snapshots
+placeholder, target and popover selectors. No page currently displays
+a popover, so `:popover-open` matches nothing. Markup and scripted snapshots
 project requested pointer and focus paths in one byte per node while
 present. A fresh script snapshot rebuilds paths for connected nodes.
 Native markup can also project the fragment target. A change of

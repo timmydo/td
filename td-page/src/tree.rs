@@ -537,7 +537,7 @@ impl td_layout::StateProvider for Tree {
             State::Focus => self.interaction.focus == Some(node),
             State::Target => self.interaction.target == Some(node),
             State::FocusVisible => self.interaction.visible && self.interaction.focus == Some(node),
-            State::Checked => false,
+            State::Checked | State::PopoverOpen => false,
         }
     }
 

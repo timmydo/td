@@ -875,7 +875,12 @@ fn forgiving_lists_first_require_valid_any_value_syntax() {
 fn interaction_states_are_caller_reported_and_history_stays_absent() {
     use super::State;
     let mut nodes = tree();
-    nodes[3].states = vec![State::Hover, State::Focus, State::Target];
+    nodes[3].states = vec![
+        State::Hover,
+        State::Focus,
+        State::Target,
+        State::PopoverOpen,
+    ];
     nodes[6].states = vec![State::Checked, State::FocusVisible];
     for (selector, index, expected) in [
         (":hover:focus", 3, true),
@@ -886,6 +891,9 @@ fn interaction_states_are_caller_reported_and_history_stays_absent() {
         (":hover", 6, false),
         (":checked", 6, true),
         (":visited", 6, false),
+        (":popover-open", 6, false),
+        (":popover-open", 3, true),
+        (":not(:POPOVER-OPEN)", 3, false),
         (":is(:hover,:checked)", 6, true),
         (":not(:focus)", 6, true),
     ] {

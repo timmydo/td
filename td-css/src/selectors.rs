@@ -24,6 +24,7 @@ pub enum State {
     FocusVisible,
     Target,
     Checked,
+    PopoverOpen,
 }
 
 /// A cheap handle into a stable HTML tree. Siblings and children are elements
@@ -912,6 +913,7 @@ fn pseudo_class(
                     "focus-visible",
                     "target",
                     "checked",
+                    "popover-open",
                     "first-child",
                     "last-child",
                     "first-of-type",
@@ -938,6 +940,7 @@ fn pseudo_class(
                 "focus-visible" => Simple::State(State::FocusVisible),
                 "target" => Simple::State(State::Target),
                 "checked" => Simple::State(State::Checked),
+                "popover-open" => Simple::State(State::PopoverOpen),
                 "first-child" | "last-child" | "first-of-type" | "last-of-type" => Simple::Nth {
                     a: 0,
                     b: 1,

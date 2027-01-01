@@ -1672,7 +1672,8 @@ query tree. Live checkboxes supply :checked.
 Public text and search inputs supply :placeholder-shown when empty
 and carrying the placeholder attribute. Private fields never match.
 Disabled, enabled and required use current element attributes and
-ancestry. Other interaction states remain false. The element
+ancestry. Other interaction states remain false, including
+`:popover-open` even on elements with a popover attribute. The element
 receiver stays the scope even for closest. Matches include the
 receiver itself for closest, and only strict descendants for the
 two lookup methods. Each query sees the current tree, including

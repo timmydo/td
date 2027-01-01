@@ -212,6 +212,22 @@ fn attribute_limits_and_descriptors() {
 }
 
 #[test]
+fn a_popover_attribute_does_not_mean_the_popover_is_showing() {
+    let mut p = page("<article><div id=menu popover open></div></article>", false);
+    run(
+        &mut p,
+        r#"
+        const menu=document.getElementById("menu");
+        if(menu.matches(":popover-open")||menu.closest(":popover-open")!==null)throw 1;
+        if(document.querySelector("article:has(:popover-open)")!==null)throw 2;
+        if(document.querySelectorAll(":popover-open, [popover]:not(:popover-open)").length!==1)throw 3;
+        if(menu.matches(":is(:popover-open)")||!menu.matches(":not(:POPOVER-OPEN)"))throw 4;
+        try{document.querySelector(":popover-open()");throw 5}catch(e){if(e.name!=="SyntaxError")throw e}
+    "#,
+    );
+}
+
+#[test]
 fn svg_attribute_case_and_namespaces() {
     let mut p = page(
         "<svg id=x viewBox='0 0 1 1' xlink:href='url' xml:lang=en nonce=private><input id=y value=public /></svg>",

@@ -100,8 +100,8 @@ so a page's `all: unset` leaves it a box of its own.
 The default state provider returns false for all dynamic states.
 A caller can supply them through `StateProvider::state(NodeId, State)`
 and must keep them stable throughout a matching operation. It owns
-hover, active and focus-within propagation, focus, target and checked
-state. Only public empty text fields may report `PlaceholderShown`.
+hover, active and focus-within propagation, focus, target, checked
+and showing popover state. Only public empty text fields may report `PlaceholderShown`.
 td-css reads the current tree for disabled, enabled and required.
 For native disclosures a provider can supply the effective presence
 of an HTML details element's `open` attribute (an added attribute has
