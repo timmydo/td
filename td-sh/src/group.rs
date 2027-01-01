@@ -2270,6 +2270,9 @@ mod tests {
     /// lived through is not, whether it still can at its end or not.
     #[test]
     fn a_key_that_finds_a_program_at_its_end_is_the_jobs() {
+        if !process::alone(a_key_that_finds_a_program_at_its_end_is_the_jobs) {
+            return;
+        }
         let at_end = |group: &'static Group| {
             // The first time the thread catches up, the program has just started.
             BEFORE.set(Some(Box::new(move || {
@@ -2317,6 +2320,9 @@ mod tests {
     /// meanwhile, and the job goes on. Another one after that is the job's.
     #[test]
     fn a_key_in_a_stop_is_answered_by_its_number() {
+        if !process::alone(a_key_in_a_stop_is_answered_by_its_number) {
+            return;
+        }
         let waits = "trap \"\" INT; : > here; while [ ! -e go ]; do :; done";
         // Something else has its output open until `hold` is gone.
         let leaves = "trap - INT; /bin/sh -c \"while [ -e hold ]; do :; done\" &";

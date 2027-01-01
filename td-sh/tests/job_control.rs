@@ -2288,6 +2288,18 @@ impl Fixture {
     fn others(&self) -> std::io::Result<String> {
         Ok(self.session()?.into_iter().map(|it| it.1).collect())
     }
+
+    /// Wait until `count` of those processes are stopped. One that has been sent a stop
+    /// is running until the kernel next has it on a processor, and a job that is one
+    /// program is as its process is.
+    fn stopped(&self, count: usize) -> std::io::Result<()> {
+        let deadline = Instant::now() + PATIENCE;
+        while self.others()?.matches('T').count() < count {
+            assert!(Instant::now() < deadline, "{:?}", self.session()?);
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
 }
 
 /// `kill` at a prompt knows a signal by the names the program does, in any case,
@@ -2407,19 +2419,19 @@ fn a_kill_looks_its_jobs_up_first() -> Result<(), Box<dyn std::error::Error>> {
     for operands in ["%- %+", "%1 %+", "%- $!"] {
         shell.shown("sleep 100 & sleep 101 &")?;
         shell.shown(&format!("kill -STOP {operands}"))?;
+        shell.stopped(2)?;
+        let shown = shell.shown("jobs")?;
+        assert_eq!(shown.matches("Stopped").count(), 2, "{operands}: {shown:?}");
+        shell.shown("kill -9 %1 %2")?;
+        // The next two are to have the same numbers.
         let deadline = Instant::now() + PATIENCE;
-        while shell.others()? != "TT" {
+        while !shell.shown("jobs")?.trim().is_empty() {
             assert!(
                 Instant::now() < deadline,
                 "{operands}: {:?}",
                 shell.session()?
             );
-            std::thread::yield_now();
         }
-        let shown = shell.shown("jobs")?;
-        assert_eq!(shown.matches("Stopped").count(), 2, "{operands}: {shown:?}");
-        shell.shown("kill -9 %1 %2")?;
-        shell.shown("jobs")?;
     }
     Ok(())
 }
@@ -2541,6 +2553,7 @@ fn an_interrupted_kill_goes_no_further() -> Result<(), Box<dyn std::error::Error
     shell.transcript.until(b"sent\r\n");
     shell.key(INTERRUPT)?;
     assert!(shell.shown("echo sta''tus=$?")?.contains("status=130"));
+    shell.stopped(1)?;
     let shown = shell.shown("jobs")?;
     assert!(shown.contains("[1]+  Stopped"), "{shown:?}");
     assert!(shown.contains("[2]-  Running"), "{shown:?}");
@@ -2937,6 +2950,7 @@ fn a_leader_that_does_not_listen_blocks_nobody() -> Result<(), Box<dyn std::erro
     send("STOP", leader.trim())?;
     // More than a pipe holds.
     std::thread::sleep(Duration::from_secs(2));
+    shell.stopped(1)?;
     assert!(shell.shown("jobs")?.contains("Stopped"));
     shell.shown("bg")?;
     assert!(shell.shown("jobs")?.contains("Running"));
