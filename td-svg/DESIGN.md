@@ -54,7 +54,9 @@ the input. The first SVG-namespace `svg` element in tree order is the
 root; a document with none is `Error::NotSvg`. Parsing wraps td-html's
 refusals in `Markup`.
 
-`Options` has five fields:
+`Options` has six fields:
+- `labels` optionally supplies the 8 by 16 bitmap rows of printable
+  ASCII in order, from space to tilde. The default supplies none.
 - `color`: the `color` property's value at the root, which
   `currentColor` resolves to. It is black for an `<img>` picture, and
   the element's own computed `color` for an inline `<svg>`
@@ -360,10 +362,18 @@ the height is one for every width; an index finds them (§7).
   - A shape with `visibility: hidden`, or with neither fill nor stroke,
     draws nothing. Its geometry is not even read, unless a group's
     object bounding box needs it.
+- With a label face, text draws one horizontal run as in §2. The
+  caller supplies bitmap cells. Each maximal band of identical rows
+  contributes one rectangle for each contiguous run of ink. The whole
+  path takes the element's paint, opacity, clip and transform like a
+  basic shape. It can be drawn through use, but cannot define a clip.
+  Other scalars take the question mark cell. Runs past 256 cells draw
+  nothing. At four runs per row a shape can thus reach at most 65,536
+  rectangle edges before stroking.
 - `defs`, `symbol`, `clipPath`, `linearGradient` and `radialGradient`
   draw only when referenced.
 - Everything else draws nothing, nor do its descendants:
-  - `text`, `tspan` and `textPath` (text is not laid out);
+  - `text` without a label face, standalone `tspan` and `textPath`;
   - `image` and `foreignObject`;
   - `script`, and `style` as content;
   - `filter`, `mask`, `pattern` and `marker`;
@@ -573,6 +583,8 @@ the host), is held by the bytes its caller lets it read. A unit is:
 - one pending clip use passed as a group settles its bounding box: a
   group passes only those written while it was open, so each is passed
   at most `MAX_CLIP_NEST` times;
+- each text byte per pass, each visited child and 128 units for each
+  label cell examined for ink, plus measurement as in §2;
 - one segment made;
 - one step up the tree.
 
@@ -633,7 +645,8 @@ td-css's token bounds:
 
 ## 8. Known limits
 
-- Text is not drawn.
+- Text is limited to short bitmap labels (§§2, 4). Strokes follow
+  the rectangles of ink, including shared edges.
 - `mask`, `filter`, `pattern` and `marker` are not drawn. A `mask` or
   `filter` property is ignored, and its element still draws unmasked and
   unfiltered.

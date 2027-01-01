@@ -136,6 +136,9 @@ impl core::fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// Printable ASCII cells (space through tilde), most significant bit left.
+pub type LabelFace = [[u8; 16]; 95];
+
 /// What the caller decides.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Options {
@@ -160,6 +163,8 @@ pub struct Options {
     /// natural size, a missing side `DEFAULT_OBJECT_SIZE`'s; a side not
     /// finite or negative is the default's.
     pub object: Option<(f32, f32)>,
+    /// When present, draw short text runs with these 8 by 16 bitmaps.
+    pub labels: Option<&'static LabelFace>,
 }
 
 impl Options {
@@ -189,6 +194,7 @@ impl Default for Options {
             max_work: MAX_WORK,
             image: false,
             object: None,
+            labels: None,
         }
     }
 }

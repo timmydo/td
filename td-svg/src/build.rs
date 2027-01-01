@@ -321,6 +321,7 @@ pub(crate) struct Builder<'d, 's> {
     inline_root: Option<NodeId>,
     /// Not an image's: inline.
     inline: bool,
+    labels: Option<&'static crate::LabelFace>,
     out: Drawing,
 }
 
@@ -427,6 +428,7 @@ impl<'d, 's> Builder<'d, 's> {
             last_dashes: None,
             inline_root: None,
             inline: !options.image,
+            labels: options.labels,
             out: Drawing {
                 viewport: Viewport {
                     width: None,
@@ -543,7 +545,7 @@ impl<'d, 's> Builder<'d, 's> {
                 for (child, _) in self.document.children(id) {
                     work.charge(1)?;
                     if let Some(element) = svg_element(self.document, child) {
-                        if switchable(element, work)? {
+                        if switchable(element, self.labels.is_some(), work)? {
                             first = Some(child);
                             break;
                         }
@@ -780,7 +782,7 @@ impl<'d, 's> Builder<'d, 's> {
         };
         self.enter(at.depth)?;
         let name = element.name.as_str();
-        if !DRAWN.contains(&name) {
+        if !drawn(name, self.labels.is_some()) {
             return Ok(());
         }
         let (node, style) = self.style(id, element, &at.style)?;
@@ -1171,7 +1173,7 @@ impl<'d, 's> Builder<'d, 's> {
             }
         }
         let outer = core::mem::replace(&mut self.relative, 0);
-        let geometry = self.read_geometry(element, node, at)?;
+        let geometry = self.read_geometry(id, element, node, at)?;
         let axes = self.relative;
         self.relative = outer | axes;
         if let Some(node) = self.nodes.get_mut(slot) {
@@ -1259,26 +1261,35 @@ impl<'d, 's> Builder<'d, 's> {
 
     fn read_geometry(
         &mut self,
+        id: NodeId,
         element: &Element,
         node: &Node,
         at: &At,
     ) -> Result<Geometry, Error> {
-        let outline = self.outline(element, node, at)?;
         let start = self.out.segments.len();
-        let mut sink = Sink {
-            segments: &mut self.out.segments,
-            work: self.work,
-        };
-        match outline {
-            Outline::Data(d) => path::data(d, &mut sink)?,
-            Outline::Points(points, close) => path::points(points, close, &mut sink)?,
-            Outline::Rect(rect, radii) => path::rect(rect, radii, &mut sink)?,
-            Outline::Ellipse(center, radii) => path::ellipse(center, radii, &mut sink)?,
-            Outline::Line(from, to) => {
-                sink.add(Segment::Move(from))?;
-                sink.add(Segment::Line(to))?;
+        if let Some(face) = self.labels.filter(|_| element.name.as_str() == "text") {
+            let mut sink = Sink {
+                segments: &mut self.out.segments,
+                work: self.work,
+            };
+            crate::label::outline(self.document, id, element, self.memory, face, &mut sink)?;
+        } else {
+            let outline = self.outline(element, node, at)?;
+            let mut sink = Sink {
+                segments: &mut self.out.segments,
+                work: self.work,
+            };
+            match outline {
+                Outline::Data(d) => path::data(d, &mut sink)?,
+                Outline::Points(points, close) => path::points(points, close, &mut sink)?,
+                Outline::Rect(rect, radii) => path::rect(rect, radii, &mut sink)?,
+                Outline::Ellipse(center, radii) => path::ellipse(center, radii, &mut sink)?,
+                Outline::Line(from, to) => {
+                    sink.add(Segment::Move(from))?;
+                    sink.add(Segment::Line(to))?;
+                }
+                Outline::None => {}
             }
-            Outline::None => {}
         }
         let span = Span::of(&self.out.segments, start);
         match path::bounds(self.out.segments.get(start..).unwrap_or_default()) {
@@ -1818,10 +1829,14 @@ impl<'d, 's> Builder<'d, 's> {
     }
 }
 
+fn drawn(name: &str, labels: bool) -> bool {
+    DRAWN.contains(&name) || (labels && name == "text")
+}
+
 /// A `switch` draws its first child that is drawn here and names no
 /// condition, which it does not evaluate.
-fn switchable(element: &Element, work: &Work) -> Result<bool, Error> {
-    if !DRAWN.contains(&element.name.as_str()) {
+fn switchable(element: &Element, labels: bool, work: &Work) -> Result<bool, Error> {
+    if !drawn(element.name.as_str(), labels) {
         return Ok(false);
     }
     for name in CONDITIONS {

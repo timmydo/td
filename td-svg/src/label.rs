@@ -39,7 +39,7 @@ fn bounds(doc: &Document, id: NodeId, memory: &Budget, work: &Work) -> Result<Op
     };
     let length = |name| coordinate(e, name, work);
     let (x, y, width, height) = match e.name.as_str() {
-        "text" => return label(doc, id, e, memory, work).map(Some),
+        "text" => return run(doc, id, e, memory, work).map(|(rect, _)| Some(rect)),
         "rect" => (
             length("x")?,
             length("y")?,
@@ -139,13 +139,13 @@ fn metrics(element: &Element, memory: &Budget, work: &Work) -> Result<(f64, f64)
     Ok((size, align))
 }
 
-pub(crate) fn label(
+fn run(
     doc: &Document,
     id: NodeId,
     element: &Element,
     memory: &Budget,
     work: &Work,
-) -> Result<Rect, Error> {
+) -> Result<(Rect, usize), Error> {
     let (size, align) = metrics(element, memory, work)?;
     let mut count = 0usize;
     cells(doc, id, work, |_| {
@@ -153,23 +153,94 @@ pub(crate) fn label(
         Ok(())
     })?;
     if count == 0 || size == 0.0 {
-        return Ok(Rect::ZERO);
+        return Ok((Rect::ZERO, 0));
     }
     let x = coordinate(element, "x", work)? + coordinate(element, "dx", work)?;
     let y = coordinate(element, "y", work)? + coordinate(element, "dy", work)?;
     let width = size * 0.5 * count as f64;
-    Ok(Rect {
-        x: (x - width * align) as f32,
-        y: (y - size * 13.0 / 16.0) as f32,
-        width: width as f32,
-        height: size as f32,
+    Ok((
+        Rect {
+            x: (x - width * align) as f32,
+            y: (y - size * 13.0 / 16.0) as f32,
+            width: width as f32,
+            height: size as f32,
+        }
+        .clamped(),
+        count,
+    ))
+}
+
+/// A row run repeated down a band of equal scanlines becomes one
+/// rectangle. The usual shape path handles fill, clip and transforms.
+fn glyph(
+    rows: &[u8; 16],
+    x: f64,
+    y: f64,
+    px: f64,
+    sink: &mut crate::path::Sink<'_>,
+) -> Result<(), Error> {
+    let mut top = 0;
+    for band in rows.chunk_by(|a, b| a == b) {
+        let Some(&bits) = band.first() else { continue };
+        let mut col = 0;
+        while col < 8 {
+            if bits & (0x80 >> col) == 0 {
+                col += 1;
+                continue;
+            }
+            let left = col;
+            while col < 8 && bits & (0x80 >> col) != 0 {
+                col += 1;
+            }
+            crate::path::rect(
+                (
+                    x + f64::from(left) * px,
+                    y + top as f64 * px,
+                    f64::from(col - left) * px,
+                    band.len() as f64 * px,
+                ),
+                (0., 0.),
+                sink,
+            )?;
+        }
+        top += band.len();
     }
-    .clamped())
+    Ok(())
+}
+
+pub(crate) fn outline(
+    doc: &Document,
+    id: NodeId,
+    element: &Element,
+    memory: &Budget,
+    face: &crate::LabelFace,
+    sink: &mut crate::path::Sink<'_>,
+) -> Result<(), Error> {
+    let work = sink.work;
+    let (rect, count) = run(doc, id, element, memory, work)?;
+    // At most four runs of ink on each of sixteen rows in a cell.
+    if count > 256 || rect.height <= 0.0 || rect.width <= 0.0 {
+        return Ok(());
+    }
+    let px = f64::from(rect.height) / 16.;
+    let mut x = f64::from(rect.x);
+    cells(doc, id, work, |scalar| {
+        work.charge(8 * 16)?;
+        let pos = (scalar as usize).checked_sub(b' ' as usize);
+        if let Some(rows) = pos
+            .and_then(|i| face.get(i))
+            .or_else(|| face.get(usize::from(b'?' - b' ')))
+        {
+            glyph(rows, x, f64::from(rect.y), px, sink)?;
+        }
+        x += 8. * px;
+        Ok(())
+    })
 }
 
 /// Collapse spaces across text node and tspan boundaries. Descriptive
 /// elements are outside the run.
-pub(crate) fn cells(
+fn cells(
     doc: &Document,
     id: NodeId,
     work: &Work,

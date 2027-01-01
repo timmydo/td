@@ -40,6 +40,88 @@ fn object_bounds_charge_even_a_refused_text_run() {
     assert_eq!(spent, MAX_BOUNDS_WORK);
 }
 
+fn label_options() -> Options {
+    static FACE: LabelFace = {
+        let mut face = [[0; 16]; 95];
+        face[(b'A' - b' ') as usize] = [192, 192, 192, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        face[(b'?' - b' ') as usize] = [0xff; 16];
+        face
+    };
+    Options {
+        labels: Some(&FACE),
+        ..Options::default()
+    }
+}
+
+#[test]
+fn labels_in_a_switch_require_a_face_and_reuse_geometry_across_uses() {
+    let markup = svg(r##"<defs><text id="word" x="2" y="13">ñ</text></defs>
+      <switch><text>🧶</text><rect width="2" height="1"/></switch>
+      <use href="#word"/><use href="#word" x="10" fill="blue"/>
+      <text visibility="hidden">A</text><text font-size="0">A</text>"##);
+    let off = shapes(&read(&markup));
+    assert_eq!(off.len(), 1);
+    assert_eq!(off[0].bounds.width, 2.);
+    let drawing = parse(&markup, &budget(), label_options()).unwrap();
+    let shapes = shapes(&drawing);
+    assert_eq!(shapes.len(), 3);
+    assert_eq!(shapes[0].bounds.width, 8.);
+    assert_eq!(shapes[1].path, shapes[2].path);
+    assert_ne!(shapes[1].transform, shapes[2].transform);
+    assert_eq!(shapes[2].fill.unwrap().paint, Paint::Color(BLUE));
+}
+
+#[test]
+fn labels_charge_the_face_and_leave_the_rest_of_the_drawing_at_the_cell_bound() {
+    let markup = svg(&format!(
+        "<text>{}</text><text>{}</text><rect width='2' height='1'/>",
+        "A".repeat(256),
+        "A".repeat(257)
+    ));
+    let (read, spent) = parse_spent(&markup, &budget(), label_options());
+    let drawing = read.unwrap();
+    assert_eq!(shapes(&drawing).len(), 2);
+    assert_eq!(shapes(&drawing)[0].path.len, 256 * 10);
+    assert!(spent >= 256 * 8 * 16);
+    let opts = Options {
+        max_work: spent - 1,
+        ..label_options()
+    };
+    let (read, charged) = parse_spent(&markup, &budget(), opts);
+    assert!(matches!(read, Err(Error::Limit(Limit::Work))));
+    assert_eq!(charged, spent - 1);
+}
+
+#[test]
+fn labels_draw_at_the_measured_anchor_with_the_shape_paint() {
+    let markup = svg(
+        r#"<g fill="red"><text x="20" y="10" dx="1" dy="-1" text-anchor="middle" style="font-size: 8px">A<tspan>A</tspan></text></g>"#,
+    );
+    assert!(shapes(&read(&markup)).is_empty());
+    let drawing = parse(&markup, &budget(), label_options()).unwrap();
+    let shapes = shapes(&drawing);
+    assert_eq!(shapes.len(), 1);
+    let label = shapes[0];
+    assert_eq!(label.fill.unwrap().paint, Paint::Color(RED));
+    // Each A has two leftmost pixels on each of the first three rows,
+    // and its rightmost pixel on row four. The run starts at (17,2.5).
+    assert_eq!(
+        label.bounds,
+        Rect {
+            x: 17.,
+            y: 2.5,
+            width: 8.,
+            height: 2.
+        }
+    );
+    let path = drawing.segments(label.path);
+    assert_eq!(path.len(), 20);
+    assert_eq!(path[0], Segment::Move((17., 2.5)));
+    assert_eq!(path[2], Segment::Line((18., 4.)));
+    assert_eq!(path[5], Segment::Move((20.5, 4.)));
+    assert_eq!(path[10], Segment::Move((21., 2.5)));
+}
+
 fn shapes(drawing: &Drawing) -> Vec<Shape> {
     drawing
         .ops()
