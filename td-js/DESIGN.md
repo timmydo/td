@@ -173,10 +173,12 @@ the pattern with td-ecma-regex for §13.2.7.2 early errors, even inside
 unreachable code. A literal has a compilation work allowance of
 64 steps per UTF-16 unit plus 64 steps.
 
-The tree is one flat array of nodes, each a kind and a byte span, the
-span covering the node's whole source text for error messages and
-`Function.prototype.toString`; children are named by index, a list of
-them is a run in one shared array, and names and cooked values are
+The tree indexes nodes in reusable blocks of 1,024. The first block
+grows on demand, so a small tree can stay small. Clearing and walking
+a tree visit only blocks used by that parse. A node has a kind and a
+byte span covering its whole source text for error messages and
+`Function.prototype.toString`. Children are named by a flat index.
+A list of them is a run in one shared array. Names and cooked values are
 UTF-16 code units in one pool. Names are interned: equal names are one
 atom, found through a table hashed by SipHash-1-3 (over the names'
 UTF-16LE bytes) under a key the caller must supply from the host's

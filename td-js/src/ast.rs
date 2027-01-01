@@ -1,4 +1,4 @@
-//! The syntax tree the parser builds: one flat array of nodes, each with
+//! The syntax tree the parser builds: indexed blocks of nodes, each with
 //! its byte span, children named by index, lists of children in one
 //! shared array, and every name and literal value as UTF-16 code units in
 //! one pool, all charged to the caller's budget (td-js/DESIGN.md,
@@ -561,13 +561,84 @@ pub enum ExportBinding {
     Star(Atom),
 }
 
+// Parser IDs stay flat. Only the directory and a partial block need
+// replacement storage during growth.
+const NODE_BLOCK: usize = 1024;
+
+pub(crate) struct Nodes {
+    blocks: BudgetVec<BudgetVec<Node>>,
+    len: usize,
+}
+
+impl Nodes {
+    pub(crate) fn budget(&self) -> &Budget {
+        self.blocks.budget()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.blocks.split_last().map_or(0, |(last, full)| {
+            full.len() * NODE_BLOCK + last.capacity().min(NODE_BLOCK)
+        })
+    }
+
+    pub(crate) fn try_push(&mut self, node: Node) -> Result<(), BudgetError> {
+        if self.len.is_multiple_of(NODE_BLOCK) && self.len == self.capacity() {
+            let b = self.budget();
+            let mut block = if self.blocks.is_empty() {
+                BudgetVec::new(b)?
+            } else {
+                match td_alloc::BudgetVec::with_capacity(b, NODE_BLOCK) {
+                    Ok(block) => block,
+                    Err(BudgetError::Limit) => BudgetVec::new(b)?,
+                    Err(e) => return Err(e),
+                }
+            };
+            block.try_push(node)?;
+            self.blocks.try_push(block)?;
+        } else {
+            self.blocks
+                .get_mut(self.len / NODE_BLOCK)
+                .ok_or(BudgetError::Overflow)?
+                .try_push(node)?;
+        }
+        self.len += 1;
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        for block in self.blocks.iter_mut().take(self.len.div_ceil(NODE_BLOCK)) {
+            block.clear();
+        }
+        self.len = 0;
+    }
+
+    fn get(&self, i: usize) -> Option<&Node> {
+        self.blocks.get(i / NODE_BLOCK)?.get(i % NODE_BLOCK)
+    }
+
+    pub(crate) fn get_mut(&mut self, i: usize) -> Option<&mut Node> {
+        self.blocks.get_mut(i / NODE_BLOCK)?.get_mut(i % NODE_BLOCK)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Node> {
+        self.blocks
+            .iter()
+            .take(self.len.div_ceil(NODE_BLOCK))
+            .flat_map(|b| b.iter())
+    }
+}
+
 /// The tree's storage, the caller's to make, reuse and drop: each parse
 /// clears it and fills it again, its growth charged to the budget it was
 /// made from.
 pub struct Ast {
     pub(crate) module: Option<Module>,
     pub(crate) regexes: BudgetVec<td_alloc::BudgetShared<RegExp>>,
-    pub(crate) nodes: BudgetVec<Node>,
+    pub(crate) nodes: Nodes,
     pub(crate) lists: BudgetVec<NodeId>,
     pub(crate) units: BudgetVec<u16>,
     pub(crate) atoms: BudgetVec<Text>,
@@ -585,7 +656,10 @@ impl Ast {
         Ok(Ast {
             module: None,
             regexes: BudgetVec::new(budget)?,
-            nodes: BudgetVec::new(budget)?,
+            nodes: Nodes {
+                blocks: BudgetVec::new(budget)?,
+                len: 0,
+            },
             lists: BudgetVec::new(budget)?,
             units: BudgetVec::new(budget)?,
             atoms: BudgetVec::new(budget)?,
@@ -646,7 +720,7 @@ impl Ast {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.nodes.len() == 0
     }
 
     /// How many distinct names the tree holds.

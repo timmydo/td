@@ -14,6 +14,53 @@ fn parse(src: &str) -> Result<Ast, ParseErrorKind> {
 }
 
 #[test]
+fn a_large_tree_fits_alongside_live_module_sources_and_can_be_reused() {
+    let b = td_alloc::Budget::new(2560 << 10).unwrap();
+    let before = b.used();
+    let mut ast = Ast::new(&b).unwrap();
+    let mut scratch = Scratch::new(&b).unwrap();
+    let many = ";".repeat(40_000);
+    let root = parse_module(many.as_bytes(), &options(false), &mut ast, &mut scratch).unwrap();
+    let Kind::Script { body, .. } = ast.node(root).unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(ast.len(), 40_001);
+    for (i, &id) in ast.list(body).iter().enumerate() {
+        let node = ast.node(id).unwrap();
+        assert_eq!(node.span.start as usize, i);
+        assert_eq!(node.span.end as usize, i + 1);
+    }
+    let old = b.used();
+    parse_script(b"1", &options(false), &mut ast, &mut scratch).unwrap();
+    assert!(ast.node(root).is_none());
+    assert_eq!(ast.nodes.iter().count(), ast.len());
+    let root2 = parse_module(many.as_bytes(), &options(false), &mut ast, &mut scratch).unwrap();
+    assert_eq!(root, root2);
+    assert!(b.used() <= old + 4096);
+    drop((ast, scratch));
+    assert_eq!(b.used(), before);
+}
+
+#[test]
+fn an_interrupted_parse_can_reuse_both_full_and_partial_node_blocks() {
+    let b = td_alloc::Budget::new(2 << 20).unwrap();
+    let mut ast = Ast::new(&b).unwrap();
+    let mut scratch = Scratch::new(&b).unwrap();
+    let source = ";".repeat(8_300);
+    let pressure = b.charge(b.limit() - b.used() - (160 << 10)).unwrap();
+    let err = parse_module(source.as_bytes(), &options(false), &mut ast, &mut scratch).unwrap_err();
+    assert_eq!(err.kind, ParseErrorKind::OutOfMemory);
+    assert!(ast.len() > 1024);
+    drop(pressure);
+    let root = parse_module(source.as_bytes(), &options(false), &mut ast, &mut scratch).unwrap();
+    assert_eq!(ast.len(), 8301);
+    assert_eq!(ast.node(root).unwrap().span.end as usize, source.len());
+    parse_script(b"", &options(false), &mut ast, &mut scratch).unwrap();
+    assert_eq!(ast.nodes.iter().count(), 1);
+    assert!(ast.nodes.get_mut(1024).is_none());
+}
+
+#[test]
 fn static_attributes_name_their_feature() {
     let err = parse("import 'a' with {}").err().unwrap();
     assert_eq!(
