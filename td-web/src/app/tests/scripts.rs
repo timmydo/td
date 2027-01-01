@@ -16,7 +16,7 @@ fn script_builds_an_inline_svg_without_fetching_foreign_content() {
         for(const k of Object.keys(attrs))el.setAttribute(k,attrs[k]);
         return el;
     };
-    const svg=e("svg",{width:24,height:12,viewBox:"0 0 2 1"});
+    const svg=e("svg",{width:24,height:12,viewBox:"0 0 2 1",focusable:"false",display:"block"});
     svg.appendChild(e("div",{}));
     for(const name of ["title","desc"]){
         const label=e(name,{});
@@ -25,6 +25,14 @@ fn script_builds_an_inline_svg_without_fetching_foreign_content() {
     }
     const shape=e("rect",{width:2,height:1,fill:"blue"});
     svg.appendChild(shape);
+    const clip=e("clipPath",{id:"limit"});
+    clip.appendChild(e("rect",{width:.5,height:1}));
+    const defs=e("defs",{});
+    defs.appendChild(clip);
+    svg.appendChild(defs);
+    const bars=e("g",{"clip-path":"url(#limit)",filter:"url(https://example.org/f.svg#f)"});
+    bars.appendChild(e("rect",{width:2,height:1,fill:"yellow","clip-path":"url(https://example.org/c.svg#c)"}));
+    svg.appendChild(bars);
     const group=e("_group",{});
     group.appendChild(e("rect",{width:2,height:1,fill:"yellow"}));
     svg.appendChild(group);
@@ -39,6 +47,8 @@ fn script_builds_an_inline_svg_without_fetching_foreign_content() {
     assert_eq!(nodes.len(), 1);
     assert_eq!(fits(&app), vec![(nodes[0], 24, 12)]);
     let pixels = window_pixels(&mut app);
+    let (x, y) = picture_point(&app, nodes[0]);
+    assert_eq!(pixel(&app, &pixels, (x - 9, y)), [0, 255, 255, 255]);
     assert_eq!(
         pixel(&app, &pixels, picture_point(&app, nodes[0])),
         [255, 0, 0, 255]

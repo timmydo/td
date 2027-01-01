@@ -245,6 +245,17 @@ fn writable(
         || name.starts_with("aria-")
 }
 
+// td-html keeps the namespace when a qualified-name edit updates
+// an existing, parsed xmlns attribute.
+fn readable_name(element: &td_html::document::Element, a: &td_html::document::Attribute) -> bool {
+    use td_html::document::AttributeNamespace;
+    a.namespace == AttributeNamespace::None
+        || (element.namespace == Namespace::Svg
+            && a.namespace == AttributeNamespace::Xmlns
+            && a.prefix.is_none()
+            && a.name == "xmlns")
+}
+
 fn lookup<'a>(
     e: &'a td_html::document::Element,
     name: &str,
@@ -252,7 +263,7 @@ fn lookup<'a>(
 ) -> Option<&'a str> {
     for a in e.attributes.iter() {
         call.charge((a.name.len().min(name.len()) as u32).saturating_add(1));
-        if a.namespace == td_html::document::AttributeNamespace::None && a.name == name {
+        if readable_name(e, a) && a.name == name {
             return Some(a.value.as_str());
         }
     }
@@ -505,9 +516,7 @@ impl Dom {
                     };
                     let name = a.name.as_str();
                     return Ok(Reply::Text(
-                        if a.namespace == td_html::document::AttributeNamespace::None
-                            && self.controls.visible(id, e, name)
-                        {
+                        if readable_name(e, a) && self.controls.visible(id, e, name) {
                             if matches!(action, ValueAt) {
                                 a.value.as_str()
                             } else {
@@ -693,6 +702,26 @@ impl Dom {
                             | "offset"
                             | "stop-color"
                             | "stop-opacity"
+                            | "display"
+                            | "visibility"
+                            | "overflow"
+                            | "clip-path"
+                            | "clip-rule"
+                            | "clipPathUnits"
+                            | "transform-origin"
+                            | "text-align"
+                            | "text-anchor"
+                            | "dx"
+                            | "dy"
+                            | "filter"
+                            | "filterUnits"
+                            | "stdDeviation"
+                            | "flood-color"
+                            | "flood-opacity"
+                            | "focusable"
+                            | "tabindex"
+                            | "version"
+                            | "xmlns"
                     );
                 let public_input = self.controls.read(id).is_some();
                 let disabled = name == "disabled" && (public_input || html("button"));

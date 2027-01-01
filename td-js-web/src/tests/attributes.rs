@@ -247,6 +247,68 @@ fn svg_attribute_case_and_namespaces() {
 }
 
 #[test]
+fn chart_presentation_is_writable_only_with_the_svg_spelling() {
+    let mut p = page("<svg id=chart></svg><math id=m></math>", false);
+    run(
+        &mut p,
+        r#"
+        const ns="http://www.w3.org/2000/svg", svg=document.getElementById("chart");
+        const attrs=(el,entries)=>{
+            for (const [name,value] of Object.entries(entries)){
+                el.setAttribute(name,value);
+                if(el.getAttribute(name)!==value)throw name;
+                el.removeAttribute(name);
+                if(el.hasAttribute(name))throw name;
+            }
+        };
+        attrs(svg,{focusable:"false",version:"1.1",xmlns:ns,display:"block",overflow:"hidden",tabindex:"-1"});
+        attrs(document.createElementNS(ns,"text"),{"text-anchor":"middle","text-align":"center",
+            "transform-origin":"12 24",visibility:"visible",dx:"2",dy:"3"});
+        attrs(document.createElementNS(ns,"g"),{"clip-rule":"evenodd","clip-path":"url(#box)",filter:"url(#shadow)"});
+        attrs(document.createElementNS(ns,"clipPath"),{clipPathUnits:"userSpaceOnUse"});
+        attrs(document.createElementNS(ns,"filter"),{filterUnits:"userSpaceOnUse"});
+        attrs(document.createElementNS(ns,"feDropShadow"),{stdDeviation:"3","flood-color":"blue","flood-opacity":"0.3"});
+        for(const [el,name] of [[svg,"onload"],[svg,"onclick"],[svg,"href"],[svg,"xlink:href"],
+            [svg,"src"],[svg,"clippathunits"],[svg,"filterunits"],[svg,"stddeviation"],[document.getElementById("m"),"display"]]){
+            try{el.setAttribute(name,"no");throw name}catch(e){if(!(e instanceof TypeError))throw e}
+            if(el.hasAttribute(name))throw name;
+        }
+    "#,
+    );
+}
+
+#[test]
+fn parsed_svg_default_namespace_follows_qualified_attribute_edits() {
+    let mut p = page(
+        "<svg id=x xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'></svg>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const svg=document.getElementById("x"), ns="http://www.w3.org/2000/svg";
+        const attrs=svg.attributes;
+        if(svg.getAttribute("xmlns")!==ns || svg.getAttributeNames()+""!=="id,xmlns" ||
+            !svg.hasAttribute("xmlns") || attrs.length!==2 || attrs.item(1).value!==ns)throw 1;
+        if(svg.hasAttribute("xlink") || svg.hasAttribute("xmlns:xlink"))throw 2;
+        const changes=new MutationObserver(()=>{});
+        changes.observe(svg,{attributes:true,attributeOldValue:true});
+        svg.setAttribute("xmlns","other");
+        if(attrs.getNamedItem("xmlns").value!=="other" || svg.getAttribute("xmlns")!=="other")throw 3;
+        if(svg.toggleAttribute("xmlns") || svg.hasAttribute("xmlns") || attrs.length!==1)throw 4;
+        if(!svg.toggleAttribute("xmlns") || svg.getAttribute("xmlns")!=="")throw 5;
+        svg.removeAttribute("xmlns");
+        if(attrs.getNamedItem("xmlns")!==null || svg.getAttribute("xmlns")!==null)throw 6;
+        const edits=changes.takeRecords();
+        if(edits.length!==4 || edits[0].attributeName!=="xmlns" || edits[0].oldValue!==ns ||
+            edits[1].oldValue!=="other" || edits[2].oldValue!==null || edits[3].oldValue!=="")throw 7;
+        svg.setAttribute("xmlns",ns);
+        if(!svg.hasAttribute("xmlns") || attrs.item(1).value!==ns)throw 8;
+    "#,
+    );
+}
+
+#[test]
 fn reflected_html_and_aria_attributes_are_live_and_use_the_mutation_path() {
     let mut p = page(
         "<div title='old' hidden=UNTIL-FOUND lang=en dir=RTL></div><svg></svg>",

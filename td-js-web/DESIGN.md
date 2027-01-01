@@ -1396,6 +1396,9 @@ Element also exposes getAttribute, getAttributeNames, hasAttribute,
 setAttribute, removeAttribute and toggleAttribute. HTML elements
 fold ASCII name case. Reads cover non-namespaced attributes except
 nonces and value on inputs outside the public control set below.
+On SVG elements they also cover the unprefixed xmlns declaration.
+Setting a qualified name may retain that declaration's parsed namespace.
+Prefixed namespace declarations and XLink attributes remain hidden.
 The same visibility rules apply to the live attributes NamedNodeMap.
 It offers length, item, indexed and named reads, getNamedItem and
 iteration. Attr entries expose name, ownerElement and a live value.
@@ -1611,10 +1614,14 @@ raises NamespaceError and valid unsupported names raise TypeError.
 Parsed and constructed elements expose namespaceURI. SVGElement
 and SVGSVGElement share the ordinary element bindings and report
 ownerSVGElement within consecutive SVG ancestors. The inline painter
-skips subtrees whose names would change when parsed as SVG in HTML. Geometry, transform,
-viewBox, paint and gradient stop attributes on SVG elements are
-writable within the normal mutation budgets. This grants no URL
-attributes or event handlers.
+skips subtrees whose names would change when parsed as SVG in HTML.
+The normal mutation budgets cover geometry, transform, viewBox,
+paint and gradient stops, visibility and clipping, and the text,
+filter and root attributes listed in `dom/nodes.rs`. Their names
+are case-sensitive. The painter resolves only same-drawing fragment
+references. Text and filter attributes round trip in the DOM even
+where the painter ignores them (td-svg/DESIGN.md §§6, 8). No write
+grants a fetch, a link target or an event handler.
 Node navigation exposes parentNode, parentElement, firstChild,
 lastChild, previousSibling and nextSibling, with element-only siblings
 and first and last element children. Script can inspect nodeType,
@@ -1906,8 +1913,8 @@ yield one record per observer with the requested old value.
 Callbacks run in observer creation order and can queue another
 batch. Exceptions count as page errors.
 
-The initial binding reads non-namespaced attributes only. It
-resolves ancestors after a composite edit and clears transient
+The binding uses the attribute visibility rules above. It resolves
+ancestors after a composite edit and clears transient
 registrations together at the start of notification. MutationRecord
 fields are constant own properties. This leaves differences from
 DOM §4.3 for moves within a single compound edit and edits in one
