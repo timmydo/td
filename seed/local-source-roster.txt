@@ -24,6 +24,7 @@ td-forge-source td-forge engine,td-alloc,td-db,td-db-client,td-db-plan,td-db-ser
 td-https-source td-https td-acme,td-alloc,td-calendar,td-civil,td-crypto,td-fs,td-h1,td-http,td-json,td-primitives,td-std,td-tls,td-transport,td-x509
 td-install-vm-test-source td-install-vm-test
 td-jobs-source td-jobs td-alloc,td-calendar,td-civil,td-civil-std,td-fs,td-std
+td-mail-backup-source td-mail-backup td-alloc,td-calendar,td-civil,td-civil-std,td-db,td-db-types,td-fs,td-primitives,td-std
 td-mail-source td-mail td-charset,td-calendar,td-civil,td-civil-std,td-css,td-dom,td-encoding,td-fetch-client,td-fetch-protocol,td-fs,td-html,td-json,td-kv,td-kv-format,td-layout,td-math,td-page,td-picture,td-svg,td-svg-paint,td-av1,td-avif,td-gif,td-jpeg,td-png,td-primitives,td-webp,engine,td-inflate,td-regex,td-toml,td-std,td-alloc,td-draw,td-vt,td-widgets,td-keyboard,td-ui,td-font,td-coverage,td-pixels,td-unicode,td-url,td-test-compositor
 td-mixer-source td-mixer td-alloc,td-fs,td-mixer-model,td-pulse,td-pulse-protocol,td-draw,td-vt,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std
 td-mta-source td-mta td-acme,td-alloc,td-calendar,td-civil,td-crypto,td-db-client,td-db-types,td-encoding,td-fs,td-h1,td-header,td-html,td-http,td-json,td-mime,td-mta-schema,td-nfc,td-primitives,td-std,td-tls,td-transport,td-unicode,td-x509

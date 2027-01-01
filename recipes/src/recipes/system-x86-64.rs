@@ -6777,6 +6777,14 @@ fn collect_root_steps(
             link: "{root}/real-root/bin/td-jobs".into(),
         })?;
         add(Step::CopyTree {
+            from: "{in:td-mail-backup}".into(),
+            dest: "{root}/real-root{in:td-mail-backup}".into(),
+        })?;
+        add(Step::Symlink {
+            target: "{in:td-mail-backup}/bin/td-mail-backup".into(),
+            link: "{root}/real-root/bin/td-mail-backup".into(),
+        })?;
+        add(Step::CopyTree {
             from: "{in:td-taskmgr}".into(),
             dest: "{root}/real-root{in:td-taskmgr}".into(),
         })?;
@@ -8147,6 +8155,7 @@ const DESKTOP_INPUTS: &[&str] = &[
     "td-taskmgr",
     "td-time",
     "td-jobs",
+    "td-mail-backup",
     "td-disks",
     "td-review",
     "td-settings",
@@ -8545,6 +8554,7 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
                 "td-taskmgr",
                 "td-time",
                 "td-jobs",
+                "td-mail-backup",
                 "td-disks",
                 "td-review",
                 "td-settings",
@@ -11075,6 +11085,7 @@ td_login() {
             ("td-review", "td-review"),
             ("td-settings", "td-settings"),
             ("td-jobs", "td-jobs"),
+            ("td-mail-backup", "td-mail-backup"),
             ("td-agent", "td-agent"),
             ("td-sandbox", "td-sandbox"),
             ("td-photo", "td-photo"),
@@ -20417,6 +20428,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
             "td-pass",
             "td-desktop",
             "td-jobs",
+            "td-mail-backup",
             "td-dua",
             "td-settings",
             "td-software",
@@ -21038,6 +21050,7 @@ mod server_tests {
             "td-taskmgr",
             "td-time",
             "td-jobs",
+            "td-mail-backup",
             "td-disks",
             "td-review",
             "td-settings",

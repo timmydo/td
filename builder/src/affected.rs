@@ -1769,6 +1769,14 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
+    // td-jobs-test runs both static commands from the desktop image.
+    if (p.starts_with("td-jobs/") || p.starts_with("td-mail-backup/")) && !p.contains("..") {
+        sel.add_preflight("cargo-test");
+        sel.add_target("check");
+        sel.add_target("recipe-checks");
+        return;
+    }
+
     // The disk service compiles the shared volume settings and table.
     if (p.starts_with("td-disks/") || p.starts_with("td-disks-model/")) && !p.contains("..") {
         sel.add_preflight("cargo-test");
@@ -3512,6 +3520,11 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_preflight!("td-mixer/src/app.rs", "cargo-test");
     assert_target!("td-mixer/src/worker.rs", "check");
     assert_target!("td-mixer/Cargo.lock", "recipe-checks");
+    // td-jobs-test exercises both desktop commands.
+    assert_preflight!("td-jobs/src/session.rs", "cargo-test");
+    assert_target!("td-jobs/src/main.rs", "recipe-checks");
+    assert_preflight!("td-mail-backup/Cargo.toml", "cargo-test");
+    assert_target!("td-mail-backup/src/rotation.rs", "recipe-checks");
     // The disk usage analyzer as well: td-dua-test runs its headless modes.
     assert_target!("td-dua/src/window.rs", "check");
     assert_target!("td-dua/src/treemap.rs", "recipe-checks");
@@ -14125,6 +14138,7 @@ mod tests {
                 "td-db-server",
                 "td-db-types",
                 "td-forge",
+                "td-mail-backup",
                 "td-mta",
                 "td-mta-schema",
             ]

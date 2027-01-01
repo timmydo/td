@@ -163,43 +163,64 @@ changes nothing else here. [The switch](SERVER.md#the-switch) says more.
 
 ## Pull a backup every day
 
-The machine that keeps the backups needs `td-db-server`, which checks them. In
-a checkout of td at the revision the server runs, build it and put it on the
-path:
+A td desktop includes `td-mail-backup` and [td-jobs](../td-jobs/DESIGN.md).
+A copy contains all mail and credentials. Protect the machine that keeps
+it as carefully as the server.
 
-```text
-cargo build --release --locked --manifest-path td-db-server/Cargo.toml
-```
-
-Make an Ed25519 key without a passphrase on that machine, and give its public
-part to the server. It replaces the one before, and can run `backup` and
-`status` and nothing else:
+Make an Ed25519 key without a passphrase on that machine and give its
+public part to the server. This replaces the previous backup key. The
+key can run only `backup` and `status`.
 
 ```text
 ssh operator backup-key-set < mail-backup.pub
 ```
 
-`mail-backup` below is an SSH host entry with that key and the user `td-mta`,
-like `operator`. Run this once a day in a directory for nothing else:
+Make an SSH host entry named `mail-backup` with that key and user
+`td-mta`, like `operator`. Check the server's host key against the one
+you recorded and put it in `known_hosts` on this machine. The job
+refuses an unknown key and cannot ask questions.
+
+Reserve a private directory on a filesystem that supports hard links.
+Run these commands as yourself.
 
 ```text
-set -e
-umask 077
-rm -f -- mail-*.part
-new=mail-$(date +%Y-%m-%d)
-ssh mail-backup backup > "$new.part"
-td-db-server verify-backup --in "$new.part"
-mv -- "$new.part" "$new"
-ln -f -- "$new" "mail-week-$(date +%G-%V)"
-ls -r mail-????-??-?? | tail -n +8 | while read -r old; do rm -- "$old"; done
-ls -r mail-week-????-?? | tail -n +9 | while read -r old; do rm -- "$old"; done
-ssh mail-backup status
+mkdir -m 700 "$HOME/mail-copies"
+mkdir -p -m 700 "$HOME/.config/td-jobs"
 ```
 
-It keeps the last seven days and the last copy of each of eight weeks, and
-removes an old one only after a new one was verified. Run it from a scheduler
-that tells you when it fails. It fails when the copy is damaged or cut short,
-and when `status` finds something wrong.
+Save these two lines in `~/.config/td-jobs/mail-backup`. Jobs start in
+your home directory.
+
+```text
+every = day
+run = td-mail-backup pull mail-copies
+```
+
+The first pull starts within a scan of the unlocked desktop. If you
+miss several days, the next login catches up once. See its progress
+and last result with `td-jobs`, read the last output with
+`td-jobs log mail-backup` and request a fresh copy with
+`td-jobs run mail-backup`. The desktop reports a failure once. A job
+that fails retries after 15 minutes. If that fails, retries are six
+hours apart. An earlier regular run always takes precedence.
+
+The pull checks for a newer copy and a blocked destination before
+asking the server for a backup. It checks the downloaded file before
+replacing a copy or removing old ones. It keeps seven daily copies and
+the last copy of each of eight weeks, named `mail-YYYY-MM-DD` and
+`mail-week-YYYY-WW` in UTC. The ISO week year can differ from the
+calendar year.
+
+The final `status` fails the job if `attention` is nonempty. The new
+copy stays in place. The server reports a missing backup or one older
+than 36 hours. It counts from the last complete transfer. Check the
+local result too, since the server cannot tell whether the desktop
+saved it.
+
+To check a saved file again on the desktop, run
+`td-mail-backup verify "$HOME/mail-copies/mail-2026-01-31"`, substituting
+its date. A successful check is still only a check of the backup stream.
+Practise a restore too.
 
 ## Restore
 

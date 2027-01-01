@@ -1,0 +1,31 @@
+[package]
+name = "td-mail-backup"
+version = "0.1.0"
+edition = "2021"
+description = "Pull, verify and rotate mail server backups on a td desktop"
+license = "MIT"
+
+[workspace]
+
+[package.metadata.td-gate]
+trusted-test-root = true
+clippy-all-targets = true
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-civil = { path = "../td-civil" }
+td-civil-std = { path = "../td-civil-std" }
+td-db = { path = "../td-db" }
+td-fs = { path = "../td-fs" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

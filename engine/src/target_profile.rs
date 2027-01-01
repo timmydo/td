@@ -125,6 +125,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-login",
     "td-luks",
     "td-mail",
+    "td-mail-backup",
     "td-mixer",
     "td-mta",
     "td-mux",

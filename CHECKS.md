@@ -970,6 +970,9 @@ The forge, database and mail targets stage `td-forge`, `td-git`, `td-db`,
 select check and recipe-checks alongside host Cargo and affected readers,
 but for `td-forge/tests/`, which staging leaves out (`BUILD-CACHE.md`,
 "Local-source staging") and which selects host Cargo alone.
+The desktop's `td-jobs` and `td-mail-backup` select the same checks.
+The `td-jobs-test` recipe runs both static commands. The backup client
+also reads the database crates through the stream verifier.
 The static `td-https` target stages its own tree and local dependencies
 in its lock. These paths also select check and recipe-checks. Changes to
 `td-transport`, `td-http` or `td-acme` reach both services through the

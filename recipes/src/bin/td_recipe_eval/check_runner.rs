@@ -8546,6 +8546,7 @@ mod tests {
                 "td-login",
                 "td-luks",
                 "td-mail",
+                "td-mail-backup",
                 "td-mixer",
                 "td-mux",
                 "td-net",
