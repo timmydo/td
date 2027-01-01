@@ -7,11 +7,12 @@ The shell confines thirteen Linux syscalls to one instruction in
 `td-sh/src/sys.rs`, and a fourteenth, `rt_sigreturn(2)`, to the
 trampoline its one signal handler returns through. The `umask` and
 `trap` builtins and process guards use `umask(2)` and `rt_sigaction(2)`,
-and `rt_sigaction` also installs that handler: an interactive shell has it,
-and a shell can use it for a catchable signal it ignores while starting
-a program with the default. The line editor uses three value-pinned
-`ioctl(2)` requests, and `read -t` and
-the waits an interrupt can end use `poll(2)` on one descriptor.
+and `rt_sigaction` also installs that handler. An interactive shell uses it
+for the keys and a script for the signals its traps answer. A shell can
+also use it for a catchable signal it ignores when starting a program
+with the default. The line editor uses three value-pinned `ioctl(2)`
+requests. `read -t` and waits an interrupt can end use `poll(2)` on one
+descriptor.
 
 `ulimit` uses x86-64 `prlimit64(302)` with PID zero and a typed
 resource (CPU, file, data, stack, core, processes, descriptors or address
@@ -97,11 +98,11 @@ the keys stop its jobs and not itself. Its children get the default back as
 described for `trap` below, and so does a program it becomes with `exec`.
 
 The thread a shell starts with only waits for the one that runs it. It
-blocks SIGINT, SIGQUIT and SIGTSTP with `rt_sigprocmask` before it starts
-that one, which first restores the prior mask. The kernel then gives a key's
+blocks every signal that a trap may catch with `rt_sigprocmask` before it
+starts that one, which first restores the prior mask. The kernel then gives a
 signal to the shell's own thread, unless other threads run a part of a
 pipeline or a job, so the handler has run before a `wait4` there returns the
-child the key was meant for.
+child a key was meant for, or the `kill` that sent the signal.
 
 The foreground command starts only once its group owns the terminal. `Command`
 returns after the child has executed, so the shell spawns itself,
@@ -222,21 +223,14 @@ run no code. The ignore is not shell bookkeeping. POSIX makes `trap ''
 SIG` a real kernel disposition, INHERITED ACROSS `execve`, so it is the
 half of `trap` that has to reach the children a script starts; recording
 it in a table would leave `trap '' INT; long_job` interruptible and every
-other shell's scripts wrong under this one. The catching half is not
-served, and `trap 'action' SIG` therefore asks for `SIG_DFL` — honest
-about the shell dying on the signal rather than pretending an action is
-waiting to run.
+other shell's scripts wrong under this one.
 
-The third, `Record`, is the one HANDLER, and it exists because an
-interactive shell must survive Ctrl-C whatever it is doing, and stop
-doing it. `SIG_DFL` ends the session and `SIG_IGN` loses the key, so the
-signal has to be written down. `record` is that and nothing more: for
-SIGINT and for SIGTSTP, which only a job's holder records, it adds one to a
-static `AtomicU32` each, and for SIGQUIT, the other signal a shell installs
-it for, it does nothing. It takes no lock,
-allocates nothing and calls nothing, so it may run on any thread between
-any two instructions. A second signal may interrupt it, so its mask is
-empty.
+The third, `Record`, installs the shell's one signal handler. A script can
+then answer a signal with a trap and an interactive shell can notice
+Ctrl-C. `record` adds one to the signal's own static `AtomicU32`, found by
+a checked index. It takes no lock, allocates nothing and calls nothing,
+so it may run on any thread between any two instructions. Its empty mask
+allows another signal to interrupt it.
 
 The kernel returns from a handler through a function the program
 supplies, which on x86-64 is all of `restore`: `mov rax, 15` and
@@ -251,10 +245,53 @@ shell issues `poll`, which counts its remaining time itself, and the
 sleeps and timed waits of `std`, which do the same. The holder's `poll`
 returns to it instead, since the signal is what it waits for.
 
-A shell reading commands at a prompt has it for as long as it does:
-`start_listening` installs it before the login profiles are read and
-`stop_listening` puts the default back once the session is over, so that
-Ctrl-C can end a shell waiting for its jobs.
+`trap 'action' SIG` in a script selects `Record` for a catchable signal
+whose disposition the shell may change. The interpreter runs the action
+on its own thread after the command during which the count moved, including
+a whole pipeline. A foreground program finishes first. A caught signal
+can interrupt `wait`, `read` or the opening of a fifo, giving that command
+status 128 plus the signal number. An open or descriptor error keeps
+its own status even with a trap pending. An untrapped SIGINT that kills a
+foreground command ends the script even if another signal has an action
+pending. A wait inside an action polls only for other signals that
+can end that wait.
+
+Deliveries of one signal before its action starts share that action.
+The interpreter checks all pending signals again when the action
+finishes normally, including another delivery of the same signal.
+The action has its own conditions for `set -e`. A bare `exit` or a bare
+`return` that leaves the action uses the status on entry to it. A
+function called by the action handles its own `return`.
+
+The script can still answer signals during its EXIT action. Once that
+action finishes, `stop_catching` puts the signals the script still
+catches back at their defaults before it waits for process substitutions
+and background jobs. It leaves ignored signals alone.
+
+Only the script itself runs signal actions. An interactive shell runs
+only the EXIT action, including under `-i -c`. A clone shares the script's
+process. Its own signal actions stay in its trap table, and the script
+can still catch a signal sent during the clone's work. `sys::may_catch`
+excludes SIGKILL and SIGSTOP, SIGCHLD for the reason below, the two
+signals reserved by the C library, and signals that would recur on return
+from the handler. The latter include processor faults that repeat the
+faulting instruction and SIGTTIN and SIGTTOU on a restarted system call.
+
+A signal received while reading the next line of script text from stdin
+is answered after the next command, or at EOF before EXIT if there is
+no next command. With a job or a pipeline running, the kernel may give a signal
+to another thread of the shell, and the action can come one command
+later. The kernel discards a signal while the process
+has it at `SIG_IGN`. In a non-concurrent `( … )` or `$( … )`, `trap '' SIG`
+installs that ignore immediately. It lasts until changed again or until
+`Subshell::drop` restores the enclosing disposition. A concurrent clone
+(a pipeline stage, background job or process substitution) installs its
+own ignore only for the duration of a spawn.
+
+At a prompt, `start_listening` installs `Record` for SIGINT and SIGQUIT
+before the login profiles are read. At session end, `stop_listening`
+restores the default for each key the shell may change and the operator
+has not ignored. Ctrl-C can then end the EXIT action or the wait for jobs.
 
 During a spawn, a child can need the default for a signal the shell
 ignores. A guard can stand while the foreground waits for a program and
@@ -333,15 +370,12 @@ kernel would take it, because `SIG_IGN` there is POSIX's request that
 children be AUTO-REAPED and would leave every external command reporting
 `ECHILD` instead of its status.
 
-Two limits of the ignore are worth writing down beside it. `trap ''`
-cannot carry SIGPIPE into a child, because `std::process::Command`
-undoes the runtime's ignore in every child it spawns and neither end of
-that is reachable from safe code; undoing it in the shell instead would
-make td-sh die on a closed stdout as dash does, which is a different
-failure mode for every write in the crate and so a change of its own.
-And a non-empty action asks for `SIG_DFL` rather than leaving an
-inherited ignore standing, so the table and the process never describe
-different shells.
+`builtin::may_install` leaves an ignore inherited at startup in place
+even when `trap` lists a non-empty action for that signal. A script can
+replace its own `trap ''` with an action on a catchable signal, which
+installs `Record`. SIGPIPE has a separate limit on inheritance.
+`std::process::Command` undoes the runtime's ignore in every child it
+spawns, so `trap '' PIPE` cannot carry that ignore into a child.
 
 This surface PASSES POINTERS, which is why `options(nomem)` stays
 absent: the option is a promise about the FUNCTION, not about today's
@@ -354,9 +388,9 @@ Deliberately NOT in that surface: reading the mask out of
 `/proc/self/status`'s `Umask:` field (real and safe, but it answers only
 half the builtin, so it would buy a `/proc` dependency without removing
 the syscall); `chmod`/`fchmod` (`std::fs::set_permissions` covers them);
-`sigaltstack(2)` — this shell runs on no alternate stack; a handler that
-does more than count, or for another signal, which is what running
-`trap`'s actions would need.
+`sigaltstack(2)` — this shell runs on no alternate stack. No handler
+does more than count. All evaluation of trap text takes place outside
+the handler.
 
 An additional syscall or another `ioctl` request is an amendment here;
 `td-sh/src/main.rs`'s confinement tests assert the roster and its
@@ -367,7 +401,8 @@ neighbours (`TCSETSW`, `TCSETSF`, `TIOCSWINSZ`, `TIOCSTI`, `TIOCSCTTY`)
 absent from `sys.rs` entirely, since `TCSETS` mistyped as `0x5404` is
 `TCSETSF` and the in-code roster cannot tell them apart, that the two
 code-free handler words are pinned by value and named in `sys.rs` alone,
-that the three actions, the body of `record` and the whole of `restore`
+that `signal_set` checks `may_catch` for `Record` and which signals that
+excludes, that the three actions, the body of `record` and the whole of `restore`
 are as written and no other function is `extern "C"`, the whole `asm!`
 block including which register each argument lands in and that
 `options(nomem)` stays absent, that the crate names the unsafe lint only
@@ -388,9 +423,9 @@ in the SHIPPED build for the reason the termios and winsize lengths are.
 against `/proc/self/status` — `Umask:` for one, the `SigIgn:` mask for
 the other — `poll` is asked about a real pipe, whose readiness the
 test controls from both ends, and a process of the test's own installs
-`record`, is sent both signals, and goes on. `term.rs`'s test issues the
-`ioctl` against
-a descriptor that is not a terminal and requires `ENOTTY` back, since
+`record`, receives SIGQUIT, SIGINT and SIGTSTP, and checks their separate
+counts. `term.rs`'s test issues the `ioctl` against a descriptor that is
+not a terminal and requires `ENOTTY` back, since
 the gate has no terminal to ask. Every assertion above is about source
 TEXT, and a wrapper that returned a plausible value without issuing
 anything would satisfy all of them.
@@ -474,11 +509,14 @@ a change made by another thread in that moment would be undone, and could
 leave the shell deaf for good: `trap`, `exec`, the end of a subshell and
 the end of the session change a disposition under the lock a spawn holds.
 
-A SCRIPT ends on Ctrl-C, and the rest of this section is about scripts.
-One waiting for a child leaves the decision to the child: the shell
-ignores SIGINT and SIGQUIT for exactly as long as it waits, so the
-driver's signal ends the command, and the shell infers its own interrupt
-from that death. NOT inside a pipeline, though, and that exception
+The following rules concern scripts with SIGINT and SIGQUIT at their
+defaults. The wait guard leaves an ignore or a recording handler in
+place. For a default signal the guard installs an ignore while a script
+waits for a foreground program. A successful disposition change under
+the same lock cancels the guard's restoration for that signal. A
+refused change leaves it in force. The terminal's signal reaches the child,
+and the shell infers its own interrupt from a child dying of SIGINT.
+The guard does not cover a pipeline. That exception
 is load-bearing: stages are threads of one process, so a guard taken by
 the stage waiting on `cat` covers the stage running `while :; do :;
 done` as well — and that one can only ever be stopped by a signal. The
@@ -489,11 +527,7 @@ delivered to the process GROUP, which is what the terminal driver sends
 and what the Ctrl-C above means. For one aimed at the SHELL ALONE bash
 does not agree, and that half is a real cost of the exemption rather
 than a tie: `sleep 1 | cat; echo AFTER` under `kill -INT <shell>` prints
-`AFTER` under bash and exits 130 here. Any supervisor that signals a
-shell by pid sees it. Closing it needs a script to record the signal as
-an interactive shell does, or stages in processes of their own, since
-what the exemption gives up is the shell's own protection for exactly as
-long as a pipeline runs.
+`AFTER` under bash and ends td-sh by SIGINT.
 
 A script's BACKGROUND JOB is exempt for the same reason and by the same
 flag, which is named `concurrent` rather than `in_pipeline` because a
@@ -530,18 +564,14 @@ builtin in dash and bash: `kill -INT $$` is the POSIX idiom for a script
 to end itself as if by the terminal, and no child dies of that signal.
 So no guard is taken for a command of that name, and SIGINT and SIGQUIT end
 the shell before `kill` returns, as SIGTERM and SIGHUP do with any command.
-`trap '' INT` keeps the shell, as the kernel then ignores the signal, and
-`trap 'action' INT` does not, like that of any other signal. Ctrl-C while
-`kill` runs ends the script, as it also does where the command it waits for
-dies of the key. A program of another name that signals the shell, as in
+A program of another name that signals the shell, as in
 `env kill -INT $$`, is waited for like any other, and the signal is lost if
 it does not die of it, as in bash.
 
 Inside a pipeline no guard is held, so `{ kill -INT $$; echo alive; } |
 cat` ends the whole shell where bash prints `alive`, and a `( … )` or a
 `$( … )` is a part of the shell's process, so a `kill -INT $$` in one
-ends the shell at once. Closing the first needs a script to record the
-signal, or the stages in processes of their own.
+ends the shell at once.
 
 A BACKGROUND JOB can run while that guard is held, on a terminal whose
 `ICANON`, `ECHO` and `ISIG` the editor has cleared for the line being

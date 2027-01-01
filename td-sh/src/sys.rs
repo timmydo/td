@@ -31,14 +31,14 @@
 //! `trap '' SIG` needs, which POSIX defines as a real kernel disposition rather
 //! than shell bookkeeping: an ignore survives `execve`, so it is the half of
 //! `trap` that has to reach the CHILDREN a shell starts. The third is `record`,
-//! which adds one to a counter for SIGINT, to another for SIGTSTP, and does
-//! nothing for any other signal. An interactive shell has it for SIGINT and
+//! which adds one to the signal's counter. A script has it for each signal that
+//! `trap 'action' SIG` is to answer, and runs the action after the command during
+//! which the count moved (`exec.rs`). An interactive shell has it for SIGINT and
 //! SIGQUIT, so that neither ends the session (`interrupt.rs`), and any shell has it
 //! for a catchable signal it ignores when starting a program with the default
-//! (`process.rs`). It returns through `restore`, the two
-//! instructions x86-64 asks a program to supply for that. `execve` puts it back
-//! to the default, so no child ever holds it. The action of `trap 'action' SIG`
-//! is still never run.
+//! (`process.rs`). It returns through `restore`, the two instructions x86-64 asks a
+//! program to supply for that. `execve` puts it back to the default, so no child
+//! ever holds it.
 //!
 //! Both readbacks below make the same argument, and it is `losetup`'s: nothing
 //! observable distinguishes a mask or a disposition that did not take. The wrong
@@ -107,29 +107,33 @@ const SIG_IGN: usize = 1;
 const SA_RESTORER: usize = 0x0400_0000;
 const SA_RESTART: usize = 0x1000_0000;
 
-/// The SIGINTs `record` has counted, wrapping.
-static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
+/// What `record` has counted of each signal, by its number, wrapping.
+static COUNTS: [AtomicU32; SIG_MAX as usize + 1] =
+    [const { AtomicU32::new(0) }; SIG_MAX as usize + 1];
 
-/// How many interrupts this process has recorded. Only a difference between two
+/// How many of `signo` this process has recorded. Only a difference between two
 /// answers means anything.
+pub(super) fn recorded(signo: u8) -> u32 {
+    COUNTS
+        .get(usize::from(signo))
+        .map_or(0, |count| count.load(Ordering::SeqCst))
+}
+
+/// How many interrupts this process has recorded.
 pub(super) fn interrupts() -> u32 {
-    INTERRUPTS.load(Ordering::SeqCst)
+    recorded(2)
 }
 
 /// The same for SIGTSTPs.
-static SUSPENDS: AtomicU32 = AtomicU32::new(0);
-
 pub(super) fn suspends() -> u32 {
-    SUSPENDS.load(Ordering::SeqCst)
+    recorded(20)
 }
 
 /// The one signal handler. An atomic add is all it does, which is safe on any
 /// thread at any instruction: no lock, no allocation, no call into `std`.
 extern "C" fn record(signo: i32) {
-    if signo == 2 {
-        INTERRUPTS.fetch_add(1, Ordering::SeqCst);
-    } else if signo == 20 {
-        SUSPENDS.fetch_add(1, Ordering::SeqCst);
+    if let Some(count) = COUNTS.get(signo as usize) {
+        count.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -712,9 +716,16 @@ pub(super) fn restore_mask(Mask(previous): Mask) -> std::io::Result<()> {
     .map(drop)
 }
 
-/// Block SIGINT, SIGQUIT and SIGTSTP, for `interrupt::Withheld`.
-pub(super) fn block_keys() -> std::io::Result<Mask> {
-    block(Mask(1 << (2 - 1) | 1 << (3 - 1) | 1 << (20 - 1)))
+/// Block every signal that `may_catch` allows, for `interrupt::Withheld`.
+pub(super) fn block_caught() -> std::io::Result<Mask> {
+    let caught = (1..=SIG_MAX).filter(|&signo| may_catch(signo));
+    block(Mask(caught.fold(0, |mask, signo| mask | bit(signo))))
+}
+
+/// `signo` in a kernel `sigset_t`.
+pub(super) fn bit(signo: u8) -> u64 {
+    1u64.checked_shl(u32::from(signo).wrapping_sub(1))
+        .unwrap_or(0)
 }
 
 /// Take the terminal back for this process's own group.
@@ -887,10 +898,9 @@ fn poll_ready(fd: RawFd, event: u32, timeout_ms: i32, go_on: bool) -> Result<boo
 pub enum Disposition {
     Default,
     Ignore,
-    /// Count it if it is SIGINT or SIGTSTP, and carry on. What an interactive
-    /// shell has where a script has the default, and what any shell has, where it
-    /// ignores a catchable signal, as a program starts that is to get the
-    /// default.
+    /// Count it and carry on. Used for signals a script catches, a prompt's
+    /// keys and catchable signals ignored by a shell starting a child that
+    /// needs the default.
     Record,
 }
 
@@ -1325,8 +1335,7 @@ mod tests {
     }
 
     /// `record` runs, returns through `restore` and leaves the thread as it was,
-    /// and counts SIGINT and SIGTSTP, each by itself, and SIGQUIT not at all. It
-    /// also answers for `execve`: the recorder is not inherited, so a program under
+    /// and counts each signal by itself. It also answers for `execve`: the recorder is not inherited, so a program under
     /// it dies of the signal.
     #[test]
     fn a_recorded_signal_is_counted_and_survived() {
@@ -1350,7 +1359,11 @@ mod tests {
             assert_eq!(signal_get(signo).unwrap(), Some(Disposition::Record));
         }
         let before = (interrupts(), suspends());
+        let quits = recorded(3);
         kill("QUIT", std::process::id());
+        while recorded(3) == quits {
+            std::thread::yield_now();
+        }
         kill("INT", std::process::id());
         while interrupts() == before.0 {
             std::thread::yield_now();

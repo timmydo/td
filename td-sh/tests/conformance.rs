@@ -1652,7 +1652,7 @@ fn an_ignore_trap_is_inherited_by_a_child() -> Result<(), Box<dyn std::error::Er
             // guard's pair this also catches the KERNEL disposition not being handed
             // back, which for INT and QUIT a spawn normalises away first.
             (format!("( trap '' {sig} ); {child}"), 0),
-            // A catcher cannot be installed, so it leaves the default behind.
+            // `execve` makes what the shell catches the default.
             (format!("trap 'echo x' {sig}; {child}"), 0),
             // The pair that pins `fork_shell` CARRYING `sig_may_set`, and the only
             // pair that can: from outside, a subshell that cleared an inherited
@@ -3219,7 +3219,8 @@ fn a_background_command_is_the_process_dollar_bang_names() -> Result<(), Box<dyn
 
 /// A signal that the shell's own `kill` sends it has come before `kill` ends, and
 /// decides how the shell ends, each time: one that is lost now and then needs more
-/// than one round to be seen. Nothing after it runs, and no action does.
+/// than one round to be seen. Nothing after it runs, and no action does but that of
+/// a trap of the script itself, which then goes on.
 #[test]
 fn a_shell_ends_by_the_signal_its_own_command_sends() -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::process::ExitStatusExt as _;
@@ -3242,8 +3243,6 @@ fn a_shell_ends_by_the_signal_its_own_command_sends() -> Result<(), Box<dyn std:
             ("( exec kill -SIG $$ ); echo on", true),
             ("exec kill -SIG $$; echo on", true),
             ("trap 'echo end' EXIT; kill -SIG $$; echo on", true),
-            ("trap 'echo no' SIG; kill -SIG $$; echo on", true),
-            ("trap 'echo no' SIG; ( kill -SIG $$ ); echo on", true),
             ("( trap 'echo no' SIG; kill -SIG $$ ); echo on", true),
             ("( trap 'echo no' SIG; exec kill -SIG $$ ); echo on", true),
             ("trap 'echo no' SIG; exec kill -SIG $$; echo on", true),
@@ -3286,15 +3285,486 @@ fn an_interrupt_of_the_group_ends_a_script_that_waits_for_kill(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::process::CommandExt as _;
     for program in ["kill", "env kill"] {
-        for before in ["", "trap 'echo no' INT; "] {
+        for (before, goes_on) in [("", false), ("trap 'echo caught' INT; ", true)] {
             let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
-                .args(["-c", &format!("{before}{program} -INT 0; echo on")])
+                .args(["-c", &format!("{before}{program} -INT 0; echo on $?")])
                 .stdin(std::process::Stdio::null())
                 .process_group(0)
                 .output()?;
             let said = String::from_utf8_lossy(&out.stdout);
-            assert!(!out.status.success(), "{before}{program}: {out:?}");
-            assert_eq!(said, "", "{before}{program}");
+            assert_eq!(out.status.success(), goes_on, "{before}{program}: {out:?}");
+            let wanted = if goes_on { "caught\non 130\n" } else { "" };
+            assert_eq!(said, wanted, "{before}{program}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_interactive_command_does_not_catch_term() -> std::io::Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+        .args([
+            "-i",
+            "-c",
+            "trap 'echo caught' TERM; kill -TERM $$; echo on",
+        ])
+        .output()?;
+    assert_eq!(out.status.signal(), Some(15), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    Ok(())
+}
+
+/// The child queues USR1 before it dies. Only a normal exit leaves the script
+/// to answer USR1, even when the exit code is the same as for SIGINT.
+#[test]
+fn a_pending_trap_cannot_hide_an_untrapped_interrupt() -> std::io::Result<()> {
+    let child = |end| format!(r#""$TD_SH" -c 'kill -USR1 "$1"; {end}' child "$$""#);
+    let dies = child("exec kill -INT $$");
+    let interrupted = (Some(130), "");
+    for (command, wanted) in [
+        (child("exit 130"), (Some(0), "usr1\non 130\n")),
+        (format!("( {dies} )"), interrupted),
+        (format!("x=$({dies})"), interrupted),
+        (format!("{dies} | :"), interrupted),
+        (dies, interrupted),
+    ] {
+        let script = format!("trap 'echo usr1' USR1; {command}; echo on $?");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+            .env("TD_SH", env!("CARGO_BIN_EXE_td-sh"))
+            .args(["-c", &script])
+            .output()?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!((out.status.code(), &*said), wanted, "{script}: {out:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_script_restores_caught_signals_before_its_final_wait() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Command, Stdio};
+
+    let dir = td_fs::TempDir::new("td-sh-exit-signal")?;
+    assert!(Command::new("mkfifo")
+        .arg(dir.join("hold"))
+        .status()?
+        .success());
+    // Only the exiting shell holds fd 3. Its close gives the worker EOF
+    // after EXIT has run, whether the worker is a job or a substitution.
+    let mut signals = Vec::new();
+    for work in [
+        "{ read x < hold; kill -HUP $$; kill -TERM $$; } & exec 3>hold",
+        "exec 3> >(read x; kill -USR1 $$)",
+    ] {
+        let script = format!(
+            "trap '' HUP; trap 'exit 7' TERM; trap 'echo usr' USR1; \
+             trap 'echo exit $?; kill -USR1 $$; {work}' EXIT; kill -TERM $$"
+        );
+        let mut shell = Command::new(env!("CARGO_BIN_EXE_td-sh"))
+            .args(["-c", &script])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let ended = wait_within(&mut shell, std::time::Duration::from_secs(10))?;
+        let out = shell.wait_with_output()?;
+        assert!(ended, "{script}: {out:?}");
+        assert_eq!(out.stdout, b"exit 7\nusr\n", "{script}: {out:?}");
+        signals.push(out.status.signal());
+    }
+    assert_eq!(signals, [Some(15), Some(10)]);
+    Ok(())
+}
+
+#[test]
+fn a_pending_trap_does_not_hide_a_redirection_failure() -> std::io::Result<()> {
+    for (command, code, stdout) in [(":", 1, ""), ("echo no", 0, "usr 1\non 1\n")] {
+        for (redir, message) in [
+            (r#"< "$(kill -USR1 $$; echo /dev/null/no)""#, "can't open"),
+            (
+                r#"3>&- >&"$(kill -USR1 $$; echo 3)""#,
+                "bad file descriptor",
+            ),
+        ] {
+            let script = format!("trap 'echo usr $?' USR1; {command} {redir}; echo on $?");
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+                .args(["-c", &script])
+                .output()?;
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(message),
+                "{script}: {out:?}"
+            );
+            assert_eq!(out.status.code(), Some(code), "{script}: {out:?}");
+            assert_eq!(out.stdout, stdout.as_bytes(), "{script}: {out:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_repeated_signal_runs_before_the_next_command_or_exit() -> std::io::Result<()> {
+    let action = "n=$((n+1)); [ $n = 1 ] && kill -TERM $$; echo $n";
+    let mut said = Vec::new();
+    for tail in ["; echo on", ""] {
+        let script = format!("n=0; trap '{action}' TERM; kill -TERM $${tail}");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+            .args(["-c", &script])
+            .output()?;
+        assert!(out.status.success(), "{script}: {out:?}");
+        said.push(out.stdout);
+    }
+    assert_eq!(said, [b"1\n2\non\n".as_slice(), b"1\n2\n"]);
+    Ok(())
+}
+
+#[test]
+fn a_trap_has_its_own_errexit_context() -> std::io::Result<()> {
+    for command in [
+        "if kill -TERM $$; then :; fi",
+        "while kill -TERM $$; do break; done",
+        "! kill -TERM $$",
+        "kill -TERM $$ && :",
+        "kill -TERM $$ || :",
+    ] {
+        let script = format!("set -e; trap 'false; echo no' TERM; {command}; echo on");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+            .args(["-c", &script])
+            .output()?;
+        assert_eq!(out.status.code(), Some(1), "{script}: {out:?}");
+        assert!(out.stdout.is_empty(), "{script}: {out:?}");
+    }
+    // The action's own condition and the interrupted one are both exempt.
+    let script = "set -e; trap 'false || echo caught' TERM; \
+                  if kill -TERM $$; false; then echo no; else echo on; fi";
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+        .args(["-c", script])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"caught\non\n");
+    Ok(())
+}
+
+#[test]
+fn a_bare_return_leaving_a_trap_uses_the_interrupted_status() -> std::io::Result<()> {
+    let script = "helper() { false; return; }; \
+                  trap 'helper; echo helper=$?; return' TERM; \
+                  f() { (kill -TERM $$; exit 7); echo no; }; f; echo f=$?";
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+        .args(["-c", script])
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"helper=1\nf=7\n", "{out:?}");
+    Ok(())
+}
+
+#[test]
+fn a_stdin_script_answers_a_signal_before_eof() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read as _, Write as _};
+    use std::process::{Command, Stdio};
+    for (exit, tail, said) in [
+        ("", "", "usr\n"),
+        (
+            "trap 'echo exit $?' EXIT;",
+            "\n# no more commands\n",
+            "usr\nexit 7\n",
+        ),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_td-sh"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        write!(
+            input,
+            "{exit} trap 'echo usr; exit 7' USR1; echo ready\n{tail}"
+        )?;
+        let mut ready = [0; 6];
+        child.stdout.as_mut().unwrap().read_exact(&mut ready)?;
+        assert_eq!(&ready, b"ready\n");
+        let sent = Command::new("kill")
+            .arg("-USR1")
+            .arg(child.id().to_string())
+            .status()?;
+        assert!(sent.success());
+        drop(input);
+        let out = child.wait_with_output()?;
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        assert_eq!(out.stdout, said.as_bytes(), "{out:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_trap_sees_and_preserves_the_pipeline_statuses() -> std::io::Result<()> {
+    for (before, wanted) in [
+        ("PIPESTATUS=mine;", "in 6 mine\nout 6 mine\n"),
+        ("", "in 6 5 6\nout 6 5 6\n"),
+    ] {
+        let script = format!(
+            r#"{before}
+            trap 'echo in $? "${{PIPESTATUS[@]}}"; unset PIPESTATUS' TERM
+            (exit 5) | {{ kill -TERM $$; exit 6; }}
+            echo out $? "${{PIPESTATUS[@]}}""#
+        );
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+            .arg0("bash")
+            .args(["-c", &script])
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), wanted, "{script}");
+    }
+    Ok(())
+}
+
+/// A successful unset itself publishes a fresh PIPESTATUS. A bad second
+/// operand leaves the name absent when the action unwinds to EXIT.
+#[test]
+fn a_trap_restores_unset_pipeline_statuses_on_error() -> std::io::Result<()> {
+    let script = r#"
+        trap 'echo exit $? "${PIPESTATUS[@]}"' EXIT
+        trap 'unset PIPESTATUS bad-name' TERM
+        (exit 5) | { kill -TERM $$; exit 6; }
+        echo no"#;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+        .arg0("bash")
+        .args(["-c", script])
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(out.stdout, b"exit 2 5 6\n", "{out:?}");
+    Ok(())
+}
+
+/// A script runs the action of its trap after the command during which the signal
+/// came, and goes on with the `$?` it had. Each has a process group of its own, as
+/// some signal all of it.
+#[test]
+fn a_script_runs_the_action_of_a_signal() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    let ends = |code: i32| (Some(code), None);
+    let goes_on = ends(0);
+    for (script, wanted, end) in [
+        // Of every signal, and once `kill` has ended.
+        (
+            "for s in HUP INT QUIT USR1 USR2 ALRM TERM TSTP; do trap \"echo $s \\$?\" $s; \
+             f() { return 7; }; { kill -$s $$; f; echo on $?; }; done",
+            "HUP 0\non 7\nINT 0\non 7\nQUIT 0\non 7\nUSR1 0\non 7\nUSR2 0\non 7\n\
+             ALRM 0\non 7\nTERM 0\non 7\nTSTP 0\non 7\n",
+            goes_on,
+        ),
+        ("trap 'false' TERM; kill -TERM $$; echo $?", "0\n", goes_on),
+        // bash's array too, and not a variable of that name in another shell.
+        (
+            "PIPESTATUS=mine; trap 'false | false' TERM; kill -TERM $$; echo $PIPESTATUS; \
+             ln -s \"$TD_SH\" bash; ./bash -c 'trap \"false | false\" TERM; \
+             (exit 5) | { kill -TERM $$; exit 6; }; echo ${PIPESTATUS[@]} $?'",
+            "mine\n5 6 6\n",
+            goes_on,
+        ),
+        // What the action does to the script.
+        (
+            "trap 'echo end' EXIT; trap 'echo term; exit' TERM; \
+             ( kill -TERM $$; exit 7 ); echo no",
+            "term\nend\n",
+            ends(7),
+        ),
+        ("trap 'exit 3' INT; kill -INT $$; echo no", "", ends(3)),
+        (
+            "trap 'break' TERM; while :; do kill -TERM $$; done; echo on",
+            "on\n",
+            goes_on,
+        ),
+        (
+            "trap 'return 5' TERM; f() { kill -TERM $$; echo no; }; f; echo $?",
+            "5\n",
+            goes_on,
+        ),
+        (
+            "set -e; trap 'false; echo no' TERM; kill -TERM $$; echo no",
+            "",
+            ends(1),
+        ),
+        // A trap taken away, by the action too, leaves the signal its default.
+        (
+            "trap 'echo no' TERM; trap - TERM; kill -TERM $$; echo no",
+            "",
+            (None, Some(15)),
+        ),
+        (
+            "trap 'trap - TERM; echo bye; kill -TERM $$' TERM; kill -TERM $$; echo no",
+            "bye\n",
+            (None, Some(15)),
+        ),
+        // A different signal runs at once.
+        (
+            "trap 'kill -USR1 $$; echo term' TERM; trap 'echo usr' USR1; kill -TERM $$",
+            "usr\nterm\n",
+            goes_on,
+        ),
+        // The shell's own work, and waits that only the signal ends.
+        (
+            "trap 'echo usr; exit 3' USR1; { sleep .1; kill -USR1 $$; } & while :; do :; done",
+            "usr\n",
+            ends(3),
+        ),
+        (
+            "trap 'echo usr $?' USR1; { sleep .1; kill -USR1 $$; } & sleep 30 > /dev/null & \
+             p=$!; wait $p; echo $?; kill $p",
+            "usr 138\n138\n",
+            goes_on,
+        ),
+        (
+            "trap 'echo int' INT; { sleep .1; kill -INT $$; } & read x < hold; echo $?; \
+             { sleep .1; kill -INT $$; } & read x <> hold; echo $?",
+            "int\n130\nint\n130\n",
+            goes_on,
+        ),
+        // No output is lost by one, nor is a wait with an end of its own given up.
+        (
+            "trap 'echo usr' USR1; { sleep .1; kill -USR1 $$; } & sleep .4; echo $?",
+            "usr\n0\n",
+            goes_on,
+        ),
+        // Ctrl-C ends what runs, also the work of a clone, and not the script.
+        (
+            "trap 'echo int' INT; { sleep .1; kill -INT 0; } & sleep 30; echo $?",
+            "int\n130\n",
+            goes_on,
+        ),
+        (
+            "trap 'echo int' INT; { sleep .1; kill -INT 0; } & ( while :; do :; done ); echo $?",
+            "int\n130\n",
+            goes_on,
+        ),
+        (
+            "trap 'echo int' INT; { sleep .1; kill -INT 0; } & while :; do :; done | cat; echo on",
+            "int\non\n",
+            goes_on,
+        ),
+        (
+            "trap 'echo int' INT; { sleep .1; kill -INT 0; } & x=$(echo a; sleep 30); echo $x",
+            "int\na\n",
+            goes_on,
+        ),
+        (
+            "trap 'kill -INT 0; echo cleaned $?; exit 1' INT; kill -INT $$; echo no",
+            "cleaned 130\n",
+            ends(1),
+        ),
+        // Only the shell that installed an ignore can replace it with an action.
+        (
+            "trap '' TERM; \"$TD_SH\" -c 'trap \"echo no\" TERM; kill -TERM $$; echo child'; \
+             trap 'echo parent' TERM; kill -TERM $$",
+            "child\nparent\n",
+            goes_on,
+        ),
+        // A clone changes what the process does with the signal for its own end only.
+        (
+            "trap 'echo term' TERM; ( trap - TERM; : ); ( trap '' TERM; kill -TERM $$ ); \
+             ( trap 'echo no' TERM; kill -TERM $$ ); kill -TERM $$; echo on",
+            "term\nterm\non\n",
+            goes_on,
+        ),
+        (
+            "trap : INT; ( trap '' QUIT; : ); kill -QUIT $$; echo no",
+            "",
+            (None, Some(3)),
+        ),
+    ] {
+        let scratch = td_fs::TempDir::new("td-sh-caught")?;
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(scratch.join("hold"))
+            .status()?;
+        assert!(fifo.success());
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+            .args(["-c", &format!("ulimit -c 0; {script}")])
+            .env("TD_SH", env!("CARGO_BIN_EXE_td-sh"))
+            .current_dir(scratch.path())
+            .stdin(std::process::Stdio::null())
+            .process_group(0)
+            .output()?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        let got = (out.status.code(), out.status.signal());
+        assert_eq!((&*said, got), (wanted, end), "{script}: {out:?}");
+    }
+    Ok(())
+}
+
+/// The three signals that are to stop a script, from a program it runs and from
+/// another process, wherever the script is: the action runs once, and the script then
+/// leaves or goes on as that says.
+#[test]
+fn the_action_of_a_signal_runs_wherever_it_comes() -> Result<(), Box<dyn std::error::Error>> {
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+    // The program that the script waits for goes on after the signal, and is waited for.
+    let itself = "\"$TD_SH\" -c \"kill -SIG $$; echo ran\"";
+    let other = "\"$TD_SH\" -c ': > ready; while [ ! -e sent ]; do :; done; echo ran'";
+    let places = [
+        ("PROGRAM; echo on $?", "ran\n", "on 0\n"),
+        (
+            "for i in 1 2 3; do echo $i; [ $i != 2 ] || PROGRAM; done; echo on",
+            "1\n2\nran\n",
+            "3\non\n",
+        ),
+        // A loop of the shell's own work, which only the action ends.
+        ("LOOP; echo on", "", "on\n"),
+        ("( PROGRAM ); echo on $?", "ran\n", "on 0\n"),
+        // A subshell whose program outlives the signal goes on first, as at a Ctrl-C.
+        ("( PROGRAM; echo in ); echo on", "ran\nin\n", "on\n"),
+    ];
+    for signal in ["INT", "TERM", "HUP"] {
+        for outside in [false, true] {
+            for (place, before, after) in places {
+                for exits in [false, true] {
+                    let scratch = td_fs::TempDir::new("td-sh-wherever")?;
+                    let (program, first) = if outside {
+                        (other, ": > ready")
+                    } else {
+                        (itself, "kill -SIG $$")
+                    };
+                    let work = place
+                        .replace("PROGRAM", program)
+                        .replace("LOOP", &format!("{first}; while [ ! -e over ]; do :; done"));
+                    let leave = if exits { "; exit 3" } else { "" };
+                    let script = format!("trap 'echo caught; : > over{leave}' SIG; {work}")
+                        .replace("SIG", signal);
+                    let mut shell = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+                        .args(["-c", &script])
+                        .env("TD_SH", env!("CARGO_BIN_EXE_td-sh"))
+                        .current_dir(scratch.path())
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()?;
+                    let deadline = std::time::Instant::now() + PATIENCE;
+                    let mut sent = !outside;
+                    while shell.try_wait()?.is_none() {
+                        if !sent && scratch.join("ready").exists() {
+                            let kill = std::process::Command::new("kill")
+                                .args([format!("-{signal}"), shell.id().to_string()])
+                                .status()?;
+                            assert!(kill.success(), "{script}");
+                            std::fs::write(scratch.join("sent"), "")?;
+                            sent = true;
+                        }
+                        if std::time::Instant::now() > deadline {
+                            shell.kill()?;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    let out = shell.wait_with_output()?;
+
+                    let after = if exits { "" } else { after };
+                    assert_eq!(
+                        (&*String::from_utf8_lossy(&out.stdout), out.status.code()),
+                        (
+                            &*format!("{before}caught\n{after}"),
+                            Some(if exits { 3 } else { 0 })
+                        ),
+                        "outside {outside}: {script}"
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -4126,14 +4596,8 @@ fn a_stages_trap_reaches_its_own_children_only() -> Result<(), Box<dyn std::erro
 /// `x=$(sleep 100); echo after` printing `after`, which is the loop nothing can
 /// stop wearing a different hat.
 ///
-/// Driven from a child that signals ITSELF, because the terminal's own Ctrl-C
-/// needs a terminal this crate cannot open without `unsafe`. That works because
-/// td-sh installs no SIGINT handler and so cannot be told directly that it was
-/// interrupted: it INFERS one from a foreground child dying of SIGINT, and the
-/// inference cannot tell a group signal from a child signalled alone. bash can,
-/// because it has a handler to be told with; the precise version of this arrives
-/// with the handler amendment or with job control, and until then this is the
-/// behaviour and this pins it.
+/// With SIGINT at its default the script infers the interrupt from a foreground
+/// child dying of it, so a child that signals itself exercises the same path.
 #[test]
 fn an_interrupt_is_not_confined_to_a_clone() -> Result<(), Box<dyn std::error::Error>> {
     let shell = PathBuf::from(env!("CARGO_BIN_EXE_td-sh"));

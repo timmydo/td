@@ -23,7 +23,7 @@ use crate::ast::{
 use crate::builtin;
 use crate::expand;
 use crate::group;
-use crate::interrupt::{Interrupted, Interrupts};
+use crate::interrupt::{Caught, Interrupts};
 use crate::parser::{self, Aliases};
 use crate::pattern;
 use crate::process::{self, Fds};
@@ -34,7 +34,11 @@ use crate::process::{self, Fds};
 pub enum Sig {
     Break(u32),
     Continue(u32),
-    Return(i32),
+    /// A bare return that leaves a trap takes its status from the trap.
+    Return {
+        code: i32,
+        bare: bool,
+    },
     Exit(i32),
     /// dash's `sh_error`/`EXERROR`: abandon the command being run. Identical to
     /// `Exit` everywhere except an interactive top level, which catches it and
@@ -45,6 +49,8 @@ pub enum Sig {
     Abort(i32),
     /// A refused reservation invalidates the enclosing evaluation, including captured output.
     Allocation,
+    /// A wait ended by a signal the script will answer after this command.
+    Caught(u8),
     /// The terminal interrupted the shell: a foreground child died of SIGINT,
     /// or an interactive shell counted one itself (`interrupt.rs`).
     ///
@@ -60,12 +66,6 @@ pub enum Sig {
 }
 
 pub type R<T> = Result<T, Sig>;
-
-impl From<Interrupted> for Sig {
-    fn from(_: Interrupted) -> Self {
-        Self::Interrupt(128 + i32::from(process::SIGINT))
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Var {
@@ -94,6 +94,29 @@ pub struct Var {
     /// even with no elements (`a=()`, `local -a a`). An array never reaches a
     /// child's environment, as bash never exports one.
     pub array: Option<Vec<(usize, String)>>,
+}
+
+impl Var {
+    fn copy_in(&self, allowance: &impl Reservations) -> R<Self> {
+        let copy = |text: &str| crate::allocation::string_in(allowance, text).map_err(oom);
+        let value = self.value.as_deref().map(copy).transpose()?;
+        let array = if let Some(items) = &self.array {
+            let mut saved =
+                crate::allocation::with_capacity_in(allowance, items.len()).map_err(oom)?;
+            for (index, text) in items {
+                crate::allocation::push_in(allowance, &mut saved, (*index, copy(text)?))
+                    .map_err(oom)?;
+            }
+            Some(saved)
+        } else {
+            None
+        };
+        Ok(Self {
+            value,
+            array,
+            ..*self
+        })
+    }
 }
 
 /// The two names whose value is COMPUTED at each read.
@@ -399,19 +422,22 @@ pub struct Shell {
     /// substitution), not a forked process. `exec` must not replace the real
     /// process from one, or the rest of the script would be lost with it.
     pub cloned: bool,
-    /// Set while a trap action runs, to the status the shell was exiting with.
+    /// Set while a trap action runs, to the status on entry to the action.
     /// POSIX makes that the value a bare `exit` in the action reports.
     pub trap_status: Option<i32>,
     /// `trap` actions by signal number, 0 being EXIT. An empty action is POSIX's
     /// "ignore", and that half of `trap` is REAL: it installs `SIG_IGN`, which
-    /// the kernel then hands to every child. Only EXIT is ever RUN, though —
-    /// CATCHING a signal needs a handler this shell cannot install (see the
-    /// crate-root note), so the rest are kept so that `trap` reports them
-    /// faithfully.
+    /// the kernel then hands to every child. The action of EXIT always runs, and
+    /// that of a signal where `catches` says so. The rest are kept so that `trap`
+    /// reports them faithfully.
     pub traps: BTreeMap<u8, String>,
-    /// Whether td-sh may set each signal's disposition, answered once by asking
-    /// the kernel the first time `trap` names it and cached because after the
-    /// first change it can no longer be asked. `false` means the process
+    /// The signals of those actions, in the shell that runs them.
+    pub caught: Caught,
+    /// The signals that the shells around this clone catch, for which the process
+    /// has to keep its handler.
+    pub caught_outside: u64,
+    /// Whether td-sh may set each signal's disposition, answered once at
+    /// startup before any thread can change it. `false` means the process
     /// STARTED with something other than `SIG_DFL` installed, which is not
     /// td-sh's to overwrite: POSIX says a signal ignored on entry cannot be
     /// trapped or reset, and Rust's runtime ignores SIGPIPE and handles
@@ -419,8 +445,8 @@ pub struct Shell {
     /// copies dash's `sigmode`.
     pub sig_may_set: BTreeMap<u8, bool>,
     /// Dispositions this shell CHANGED, and whether each was IGNORED before it
-    /// did — the undo a real fork would not need. One bit says which to put
-    /// back because `SIG_IGN` and `SIG_DFL` are the only two td-sh installs.
+    /// did. For other dispositions `interrupts` and `caught_outside` say
+    /// whether to restore the default or the recording handler.
     /// Recorded only in a clone, and only on the FIRST change to each signal, so
     /// every entry already holds the parent's value and the list is bounded by
     /// the signal count.
@@ -664,7 +690,49 @@ impl Shell {
     pub fn listening(&self) -> Interrupts {
         match self.ignorer(process::SIGINT) {
             Some(_) => self.interrupts.deafened(),
+            None if self.caught.has(process::SIGINT) => self.caught.waiting_for(process::SIGINT),
             None => self.interrupts,
+        }
+    }
+
+    /// The same for a wait that has no end of its own, as `wait`, `read` and the
+    /// open of a fifo: every signal that the shell catches ends one.
+    pub fn attending(&self) -> Interrupts {
+        if self.caught.signals() == 0 {
+            self.listening()
+        } else {
+            self.caught.waiting_for_all()
+        }
+    }
+
+    /// Only an interrupted wait can turn a pending trap into the command's
+    /// status. A child that died of an untrapped SIGINT ends the script.
+    pub fn wait_interrupted(&self) -> Sig {
+        match self.caught.come() {
+            Some(signo) => Sig::Caught(signo),
+            None => Sig::Interrupt(128 + i32::from(process::SIGINT)),
+        }
+    }
+
+    /// Whether this shell runs the action its trap has for `signo`: a script, and
+    /// none of its clones. They share the process, and a signal sent to that is the
+    /// script's.
+    pub fn catches(&self, signo: u8) -> bool {
+        !self.interactive
+            && !self.cloned
+            && self.interrupts == Interrupts::Fatal
+            && crate::interrupt::may_catch(signo)
+            && self.traps.get(&signo).is_some_and(|it| !it.is_empty())
+            && self.ignorer(signo).is_none()
+    }
+
+    /// What SIGINT does to a clone of this shell. One of a script that catches it
+    /// dies of it, as a process would that has the default again.
+    pub fn for_clone(&self) -> Interrupts {
+        if self.caught.has(process::SIGINT) {
+            Interrupts::Abandon(self.caught.seen(process::SIGINT))
+        } else {
+            self.interrupts
         }
     }
 
@@ -859,6 +927,8 @@ impl Shell {
             aliases: Aliases::new(),
             cloned: false,
             traps: BTreeMap::new(),
+            caught: Caught::none(),
+            caught_outside: 0,
             sig_may_set: BTreeMap::new(),
             sig_installed: Vec::new(),
             stderr_epipe: AtomicBool::new(false),
@@ -1006,6 +1076,8 @@ impl Shell {
             aliases: Aliases::new(),
             cloned: false,
             traps: BTreeMap::new(),
+            caught: Caught::none(),
+            caught_outside: 0,
             sig_may_set: BTreeMap::new(),
             sig_installed: Vec::new(),
             stderr_epipe: AtomicBool::new(false),
@@ -1423,11 +1495,7 @@ impl Shell {
         Ok(())
     }
 
-    /// The entry for `name`, made an array: created if absent, and keeping a
-    /// scalar's value as its element 0. Every write ORs in `set -a`'s export,
-    /// as `set_var` does, though an array never reaches the environment.
-    fn array_entry(&mut self, name: &str) -> R<&mut Var> {
-        let allexport = self.opts.allexport;
+    fn var_entry(&mut self, name: &str) -> R<&mut Var> {
         if !self.vars.contains_key(name) {
             let key = crate::allocation::string_in(&self.allowance, name).map_err(oom)?;
             let var = Var {
@@ -1440,7 +1508,15 @@ impl Shell {
             };
             crate::hash_map::insert(&self.allowance, &mut self.vars, key, var).map_err(oom)?;
         }
-        let var = self.vars.get_mut(name).ok_or(Sig::Abort(1))?;
+        self.vars.get_mut(name).ok_or(Sig::Abort(1))
+    }
+
+    /// The entry for `name`, made an array: created if absent, and keeping a
+    /// scalar's value as its element 0. Every write ORs in `set -a`'s export,
+    /// as `set_var` does, though an array never reaches the environment.
+    fn array_entry(&mut self, name: &str) -> R<&mut Var> {
+        let allexport = self.opts.allexport;
+        let var = self.var_entry(name)?;
         var.exported |= allexport;
         if var.array.is_none() {
             var.array = Some(Vec::new());
@@ -1628,7 +1704,9 @@ pub fn run_program(sh: &mut Shell, src: &str) -> i32 {
         Err(Sig::Allocation) => sh.allocation_status(),
         // A `return` outside a function ends the script with its operand, as in
         // dash and ash; POSIX leaves it unspecified.
-        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Interrupt(code) | Sig::Return(code)) => code,
+        Err(
+            Sig::Exit(code) | Sig::Abort(code) | Sig::Interrupt(code) | Sig::Return { code, .. },
+        ) => code,
         // A stray break/continue is not an error worth ending the process over.
         Err(_) => sh.status,
     };
@@ -1730,7 +1808,7 @@ pub fn end_environment(sh: &mut Shell, result: R<()>) -> R<End> {
         Ok(end) if end.interrupted => return Ok(end),
         Ok(end) => end.status,
         // A `return` has nowhere left to return to, and its operand is the status.
-        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return(code)) => code,
+        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return { code, .. }) => code,
         Err(Sig::Allocation) => return refused(sh),
         // A stray break or continue goes no further.
         Err(_) => sh.status,
@@ -1750,6 +1828,7 @@ pub fn finish_environment(sh: &mut Shell, status: i32) -> i32 {
     } else {
         run_exit_trap(sh, status)
     };
+    builtin::stop_catching(sh);
     let who = sh.listening();
     if sh.procsubs.finish(&mut sh.fds, &mut sh.jobs, who) {
         sh.allocation_status()
@@ -2066,7 +2145,12 @@ fn run_untimed(sh: &mut Shell, pipe: &Pipeline) -> R<()> {
             let cmds = pipe.cmds.clone();
             group::foreground(sh, move |sh| process::run_pipeline(sh, &cmds))?;
         } else {
-            process::run_pipeline(sh, &pipe.cmds)?;
+            let result = process::run_pipeline(sh, &pipe.cmds);
+            if sh.caught.signals() == 0 {
+                result?;
+            } else {
+                answer_caught(sh, result)?;
+            }
         }
     }
     if pipe.bang {
@@ -2103,9 +2187,76 @@ pub fn run_command(sh: &mut Shell, cmd: &Cmd) -> R<()> {
     // mode runs through HERE, so its own post-check still happens and nothing
     // is left pending for that guard to step over. The command's own error
     // wins, being the more specific answer.
-    result?;
+    if sh.caught.signals() == 0 {
+        result?;
+        epipe_pending(sh)?;
+        return interrupt_pending(sh);
+    }
+    answer_caught(sh, result)
+}
+
+/// What a command that came to `result` leaves of the signals that the shell catches.
+fn answer_caught(sh: &mut Shell, result: R<()>) -> R<()> {
+    match result {
+        Err(Sig::Caught(signo)) => {
+            let code = 128 + i32::from(signo);
+            sh.set_status(code);
+            sh.set_pipestatus(std::iter::once(code))?;
+        }
+        result => result?,
+    }
     epipe_pending(sh)?;
-    interrupt_pending(sh)
+    interrupt_pending(sh)?;
+    run_caught(sh)
+}
+
+/// Answer pending signals, coalescing those that came before their action
+/// began. The same signal can be pending again when its action finishes.
+pub(crate) fn run_caught(sh: &mut Shell) -> R<()> {
+    while let Some(signo) = sh.caught.come() {
+        // Left for a command that is less deep.
+        if sh.run_depth >= MAX_RUN_DEPTH {
+            return Ok(());
+        }
+        // A copy, as the action may change the trap.
+        let mut action = String::new();
+        if let Some(text) = sh.traps.get(&signo) {
+            push_str_in(&sh.allowance, &mut action, text).map_err(oom)?;
+        }
+        let status = sh.status;
+        let statuses = match sh.vars.get("PIPESTATUS") {
+            Some(var) if sh.bash => Some(var.copy_in(&sh.allowance)?),
+            _ => None,
+        };
+        let outer = sh.trap_status;
+        sh.trap_status = Some(status);
+        // A condition around the interrupted command does not test the action.
+        let suppressed = std::mem::take(&mut sh.errexit_suppressed);
+        // The shell goes on after it, also where the action takes the trap away.
+        sh.last_at = None;
+        sh.caught.begin(signo);
+        sh.run_depth += 1;
+        let result = run_source(sh, &action);
+        sh.run_depth -= 1;
+        sh.caught.end(signo);
+        sh.errexit_suppressed = suppressed;
+        sh.trap_status = outer;
+        if let Some(saved) = statuses {
+            *sh.var_entry("PIPESTATUS")? = saved;
+        } else if sh.bash {
+            sh.vars.remove("PIPESTATUS");
+        }
+        // A helper called by the action catches its own return before here.
+        if let Err(Sig::Return { bare: true, .. }) = result {
+            return Err(Sig::Return {
+                code: status,
+                bare: false,
+            });
+        }
+        result?;
+        sh.set_status(status);
+    }
+    Ok(())
 }
 
 /// Abandon the command list once an interactive shell has counted an interrupt.
@@ -2115,8 +2266,10 @@ pub(crate) fn interrupt_pending(sh: &Shell) -> R<()> {
     if job.is_some_and(|job| !job.group().checkpoint()) {
         return Err(group::KILLED);
     }
-    if sh.listening().pending() {
-        return Err(Interrupted.into());
+    let who = sh.listening();
+    // One that the shell catches is for the end of the command.
+    if !matches!(who, Interrupts::Caught(..)) && who.pending() {
+        return Err(Sig::Interrupt(128 + i32::from(process::SIGINT)));
     }
     Ok(())
 }
@@ -3459,7 +3612,7 @@ fn call_function(
     sh.params = saved_params;
     sh.loop_depth = saved_loop_depth;
     match result {
-        Err(Sig::Return(code)) => {
+        Err(Sig::Return { code, .. }) => {
             sh.set_status(code);
             Ok(())
         }
@@ -4577,6 +4730,25 @@ mod tests {
             let (_, o, e) = run_capturing_bash(src);
             assert_eq!((o.as_str(), e.as_str()), (out, ""), "{src}");
         }
+    }
+
+    #[test]
+    fn saving_pipestatus_charges_each_reservation() {
+        use crate::allocation::Alloc;
+        let mut sh = super::Shell::new_for_test();
+        sh.bash = true;
+        sh.set_pipestatus([5, 6, 7].into_iter()).unwrap();
+        let var = sh.vars.get("PIPESTATUS").unwrap();
+        // One vector and three non-empty strings.
+        for limit in 0..4 {
+            assert!(matches!(
+                var.copy_in(&Alloc::new(limit)),
+                Err(super::Sig::Allocation)
+            ));
+        }
+        let saved = var.copy_in(&Alloc::UNLIMITED).unwrap();
+        assert_eq!(saved.value, var.value);
+        assert_eq!(saved.array, var.array);
     }
 
     /// `set -a` exports what a script assigns, which `PIPESTATUS` never is.

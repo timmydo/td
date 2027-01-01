@@ -1810,7 +1810,7 @@ fn run_in_front(
     }
     match step {
         Ok(step) => finish(sh, step),
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(Interrupted.into()),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(sh.wait_interrupted()),
         Err(e) => Err(refused(sh, &e)),
     }
 }

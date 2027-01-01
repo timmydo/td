@@ -12,8 +12,9 @@
 //! The confined kernel interface for that handoff, signals, terminal state,
 //! readiness and umask is documented in UNSAFE.md, td-sh and pinned below.
 //!
-//! The action of `trap 'action' SIG` is recorded and never run. `trap '' SIG` is
-//! real, and reaches the children a script starts, as POSIX requires. An
+//! A script runs the action of `trap 'action' SIG` after the command during which
+//! the signal came; an interactive shell and a clone only record it. `trap '' SIG`
+//! is real, and reaches the children a script starts, as POSIX requires. An
 //! interactive shell counts SIGINTs and abandons what it was running
 //! (`interrupt.rs`). Pipeline stages now STREAM, on threads joined by
 //! `std::io::pipe` descriptors — no `unsafe`, which is why that was a
@@ -588,7 +589,7 @@ fn read_profile(sh: &mut Shell, path: &str) -> Option<i32> {
         }
         // A `return` outside a function is unspecified; ash takes the operand
         // as `$?` and carries on, which is what `return 5` reports there.
-        Err(exec::Sig::Return(code)) => {
+        Err(exec::Sig::Return { code, .. }) => {
             sh.set_status(code);
             None
         }
@@ -616,7 +617,7 @@ fn next_stdin_line() -> parser::More {
         // Verbatim, terminator included: whether the last line ended in a
         // newline is what decides whether a trailing `\` continues it.
         line::ScriptLine::Line(text) => parser::More::Line(text),
-        // A script answers no interrupt.
+        // A script answers caught signals after the next command or at EOF.
         line::ScriptLine::Eof | line::ScriptLine::Interrupted => parser::More::Eof,
         line::ScriptLine::Failed(e) => parser::More::Failed(e),
     }
@@ -653,25 +654,12 @@ fn stdin_script(sh: &mut Shell) -> i32 {
             sh.set_status(2);
             return 2;
         }
-        let Some(outcome) = unit else {
-            return sh.status;
-        };
-        match outcome {
-            Ok(list) => match exec::run_list(sh, &list) {
-                Ok(()) => {}
-                Err(exec::Sig::Allocation) => return sh.allocation_status(),
-                Err(
-                    exec::Sig::Exit(code)
-                    | exec::Sig::Abort(code)
-                    | exec::Sig::Interrupt(code)
-                    | exec::Sig::Return(code),
-                ) => return code,
-                // `break`/`continue` never reach here; `run_list` catches those
-                // lower down.
-                Err(_) => return sh.status,
-            },
-            Err(e) if e.is_out_of_memory() => return sh.allocation_status(),
-            Err(e) => {
+        let eof = unit.is_none();
+        let ran = match unit {
+            None => exec::run_caught(sh),
+            Some(Ok(list)) => exec::run_list(sh, &list),
+            Some(Err(e)) if e.is_out_of_memory() => return sh.allocation_status(),
+            Some(Err(e)) => {
                 // Through the shell's own fd 2, as `run_source` reported a parse
                 // error before this, so a script that redirected it still sees
                 // the message where it sent everything else.
@@ -679,6 +667,17 @@ fn stdin_script(sh: &mut Shell) -> i32 {
                 sh.set_status(2);
                 return 2;
             }
+        };
+        match ran {
+            Ok(()) if !eof => {}
+            Err(exec::Sig::Allocation) => return sh.allocation_status(),
+            Err(
+                exec::Sig::Exit(code)
+                | exec::Sig::Abort(code)
+                | exec::Sig::Interrupt(code)
+                | exec::Sig::Return { code, .. },
+            ) => return code,
+            _ => return sh.status,
         }
     }
 }
@@ -1583,9 +1582,10 @@ mod confinement {
             "constSA_RESTORER:usize=0x0400_0000;",
             "constSA_RESTART:usize=0x1000_0000;",
             "fnrecorder()->usize{recordasextern\"C\"fn(i32)asusize}",
-            "extern\"C\"fnrecord(signo:i32){ifsigno==2{\
-             INTERRUPTS.fetch_add(1,Ordering::SeqCst);}\
-             elseifsigno==20{SUSPENDS.fetch_add(1,Ordering::SeqCst);}}",
+            "extern\"C\"fnrecord(signo:i32){\
+             ifletSome(count)=COUNTS.get(signoasusize){\
+             count.fetch_add(1,Ordering::SeqCst);}}",
+            "staticCOUNTS:[AtomicU32;SIG_MAXasusize+1]=",
         ] {
             assert_eq!(sys.matches(pin).count(), 1, "{pin}");
         }
@@ -1765,7 +1765,8 @@ mod confinement {
             "letown=i32::try_from(std::process::id())",
             "hand_terminal(own)}",
             "block(Mask(1<<(22-1)))?;",
-            "block(Mask(1<<(2-1)|1<<(3-1)|1<<(20-1)))}",
+            "letcaught=(1..=SIG_MAX).filter(|&signo|may_catch(signo));\
+             block(Mask(caught.fold(0,|mask,signo|mask|bit(signo))))}",
             "if!changeable(signo)||(want==Disposition::Record&&!may_catch(signo)){",
             "constFAULTS:&[u8]=&[4,5,7,8,11,31];",
             "constRAISED_AGAIN:&[u8]=&[21,22];",

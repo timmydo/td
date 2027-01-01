@@ -1238,12 +1238,12 @@ fn a_nested_shell_answers_its_own_interrupts() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// The first thread of a shell waits for the one that runs it, and leaves the
-/// keys to that one: SIGINT, SIGQUIT and SIGTSTP. With the first thread free to
-/// take them, the interrupt a nested shell has answered could be counted only
-/// after that shell had ended.
+/// The first thread of a shell waits for the one that runs it, and leaves every
+/// signal that a shell counts to that one. With the first thread free to take the
+/// keys, the interrupt a nested shell has answered could be counted only after that
+/// shell had ended, and the action of a trap could run a command late.
 #[test]
-fn the_shells_own_thread_takes_the_keys() -> Result<(), Box<dyn std::error::Error>> {
+fn the_shells_own_thread_takes_the_signals() -> Result<(), Box<dyn std::error::Error>> {
     let mut shell = interactive(":")?;
     std::fs::write(
         shell.directory.path().join("masks"),
@@ -1269,10 +1269,11 @@ fn the_shells_own_thread_takes_the_keys() -> Result<(), Box<dyn std::error::Erro
         }
     }
     let own = own.ok_or_else(|| format!("no first thread in {shown:?}"))?;
-    // SIGINT, SIGQUIT and SIGTSTP, beside whatever the test was started with.
-    let keys = 0x8_0006;
-    assert_eq!(own & keys, keys, "{shown:?}");
-    assert_eq!(others, [own & !keys], "{shown:?}");
+    // All but 4, 5, 7, 8, 9, 11, 17, 19, 21, 22 and 31 to 33, beside whatever the
+    // test was started with.
+    let counted = 0xffff_fffe_3fca_fa27;
+    assert_eq!(own & counted, counted, "{shown:?}");
+    assert_eq!(others, [own & !counted], "{shown:?}");
     Ok(())
 }
 
@@ -1344,13 +1345,17 @@ fn an_interrupted_profile_leaves_a_session() -> Result<(), Box<dyn std::error::E
 #[test]
 fn an_interrupt_ends_a_shell_that_is_leaving() -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::process::ExitStatusExt;
-    let mut shell = started(":", "exec ./child")?;
-    shell.fifo("hold")?;
-    shell.say("trap 'echo BY''E' EXIT; { : < hold; } & exit")?;
-    shell.transcript.until(b"BYE\r\n");
-    shell.terminal.master().write_all(INTERRUPT)?;
-    shell.session.leaves()?;
-    assert_eq!(shell.session.end()?.signal(), Some(2));
+    for setup in [":", "trap 'echo caught' INT"] {
+        let mut shell = interactive(":")?;
+        shell.fifo("hold")?;
+        shell.say(&format!(
+            "{setup}; trap 'echo BY''E' EXIT; {{ : < hold; }} & exit"
+        ))?;
+        shell.transcript.until(b"BYE\r\n");
+        shell.terminal.master().write_all(INTERRUPT)?;
+        shell.session.leaves()?;
+        assert_eq!(shell.session.end()?.signal(), Some(2), "{setup}");
+    }
     // One whose profile leaves never was at a prompt.
     let mut shell = started(":", "exec ./child")?;
     shell.fifo("hold")?;

@@ -1708,8 +1708,11 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Started, String> {
     // interrupt guard and the kernel's signal dispositions are one cell shared
     // with whatever else is running, so neither is a job's to touch.
     child.concurrent = true;
-    // The interactive foreground's interrupt is not for it.
-    child.interrupts = child.interrupts.for_job();
+    // The interactive foreground's interrupt is not for it. A script's ends its jobs
+    // as well, whether it ends the script or has an action there.
+    if child.caught_outside == 0 {
+        child.interrupts = child.interrupts.for_job();
+    }
     // POSIX 2.9.3: with job control disabled for asynchronous lists,
     // an asynchronous list's stdin is `/dev/null` BEFORE any explicit
     // redirection. Set on the table here, so a redirect the list writes for

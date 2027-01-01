@@ -9,7 +9,7 @@
 use crate::allocation::format_in;
 use crate::ast::TimeFormat;
 use crate::exec::{Ignorer, Local, Shell, Sig, R};
-use crate::interrupt::{Interrupted, Interrupts, KEYS};
+use crate::interrupt::{Interrupts, KEYS};
 use crate::jobs::{Listing, Resumed};
 use crate::process::{self, write_fd};
 use crate::{ast, exec};
@@ -101,7 +101,7 @@ fn fg(sh: &mut Shell, argv: &[String]) -> R<()> {
     match sh.jobs.resume(at, true, who) {
         Ok(Resumed::Foreground(result)) => process::job_status(sh, result),
         Ok(Resumed::Group(step)) => crate::group::finish(sh, step),
-        Ok(Resumed::Interrupted) => Err(Interrupted.into()),
+        Ok(Resumed::Interrupted) => Err(sh.wait_interrupted()),
         Ok(Resumed::Background(_) | Resumed::Already) => ok(sh),
         Err(why) => no_job(sh, argv.get(1), why),
     }
@@ -235,13 +235,13 @@ fn list_jobs(sh: &mut Shell, argv: &[String]) -> R<()> {
 /// and the corpus records dash at 2 -- `wait %nonexistent` -- which is the
 /// reference this shell follows.
 fn wait(sh: &mut Shell, argv: &[String]) -> R<()> {
-    let who = sh.listening();
+    let who = sh.attending();
     let operands = match argv.get(1..) {
         None => &[][..],
         Some(rest) => rest,
     };
     if operands.is_empty() {
-        sh.jobs.wait_all(who)?;
+        sh.jobs.wait_all(who).map_err(|_| sh.wait_interrupted())?;
         return status(sh, 0);
     }
     // `nextopt` reads options from the FRONT only, so a word past the first
@@ -262,7 +262,7 @@ fn wait(sh: &mut Shell, argv: &[String]) -> R<()> {
         operands = operands.get(1..).unwrap_or(&[]);
     }
     if operands.is_empty() {
-        sh.jobs.wait_all(who)?;
+        sh.jobs.wait_all(who).map_err(|_| sh.wait_interrupted())?;
         return status(sh, 0);
     }
     // One that has been waited for is gone, and another the current job.
@@ -284,7 +284,11 @@ fn wait(sh: &mut Shell, argv: &[String]) -> R<()> {
                 err_line(sh, &format!("{operand}: no such job"));
                 return status(sh, 2);
             };
-            last = sh.jobs.wait_id(id, who)?.unwrap_or(127);
+            last = sh
+                .jobs
+                .wait_id(id, who)
+                .map_err(|_| sh.wait_interrupted())?
+                .unwrap_or(127);
             continue;
         }
         // A pid is DIGITS, so this is not `str::parse` -- that accepts a leading
@@ -303,7 +307,11 @@ fn wait(sh: &mut Shell, argv: &[String]) -> R<()> {
         // agrees -- `wait <unknown> $p` reports `$p`'s status and `wait $p
         // <unknown>` reports 127 -- where returning here waited for neither.
         last = match operand.parse::<u32>() {
-            Ok(id) => sh.jobs.wait_id(id, who)?.unwrap_or(127),
+            Ok(id) => sh
+                .jobs
+                .wait_id(id, who)
+                .map_err(|_| sh.wait_interrupted())?
+                .unwrap_or(127),
             Err(_) => 127,
         };
     }
@@ -327,7 +335,7 @@ fn out_with(sh: &mut Shell, bytes: &[u8], code: i32) -> R<()> {
         Ok(()) => sh.set_status(code),
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Err(sigpipe()),
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(Interrupted.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(sh.wait_interrupted()),
         Err(e) => {
             err_line(sh, &format!("write error: {}", exec::strerror(&e)));
             sh.set_status(1);
@@ -460,11 +468,11 @@ pub fn refuse_exit(sh: &mut Shell) -> bool {
 }
 
 fn ret(sh: &mut Shell, argv: &[String]) -> R<()> {
-    let code = match argv.get(1) {
-        Some(s) => number(sh, s)?,
-        None => sh.status,
+    let (code, bare) = match argv.get(1) {
+        Some(s) => (number(sh, s)?, false),
+        None => (sh.status, true),
     };
-    Err(Sig::Return(code))
+    Err(Sig::Return { code, bare })
 }
 
 /// busybox ash's `is_number`: every character a digit, so a sign or a space
@@ -1580,7 +1588,9 @@ fn read(sh: &mut Shell, argv: &[String]) -> R<()> {
                 code = 1;
                 break;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(Interrupted.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                return Err(sh.wait_interrupted())
+            }
             // A read error is SILENT, as in ash: the descriptor being unreadable
             // (`-u` naming a closed one) reports only through the status.
             Err(_) => {
@@ -1906,10 +1916,10 @@ pub fn may_install(sh: &mut Shell, signo: u8) -> bool {
 ///
 /// This is the half of `trap` that leaves the shell: an ignore is inherited
 /// across `execve`, so `trap '' INT` has to reach the CHILDREN a script starts,
-/// and shell-side bookkeeping alone cannot do that. The catching half is not
-/// served, so a non-empty action asks for the default, which is honest: the
-/// shell dies on the signal, or an interactive one goes back to its prompt,
-/// rather than pretending an action will run.
+/// and shell-side bookkeeping alone cannot do that. A non-empty action has the
+/// kernel count the signal where the shell will run it (`Shell::catches`).
+/// Elsewhere the prompt's keys, an enclosing script's catches and inherited
+/// ignores keep their own dispositions.
 ///
 /// Returns whether it succeeded, so a kernel that disagrees is REPORTED rather
 /// than leaving the table and the process describing different shells.
@@ -1944,10 +1954,16 @@ fn apply_disposition(sh: &mut Shell, signo: u8) -> bool {
         return true;
     }
     let ignored = sh.ignorer(signo) == Some(Ignorer::Trap);
+    if sh.catches(signo) {
+        sh.caught.add(signo);
+    } else {
+        sh.caught.remove(signo);
+    }
     let want = disposition(sh, signo);
     let prev = match crate::process::set_disposition(signo, want) {
         Ok(prev) => prev,
         Err(e) => {
+            sh.caught.remove(signo);
             err_line(sh, &e);
             return false;
         }
@@ -1962,8 +1978,8 @@ fn apply_disposition(sh: &mut Shell, signo: u8) -> bool {
         sh.sig_installed.push(signo);
     }
     // Only a CLONE has anything to undo, and only its first change to a signal
-    // saw the value its parent left. `may_set_signal` has already established
-    // the entry disposition was `SIG_DFL`, so `prev` is never a handler.
+    // saw the value its parent left. `Subshell::drop` can reconstruct a
+    // recording handler from the enclosing shell's catches and keys.
     if sh.cloned {
         if let Some(prev) = prev {
             if !sh.sig_undo.iter().any(|(n, _)| *n == signo) {
@@ -1979,7 +1995,8 @@ fn apply_disposition(sh: &mut Shell, signo: u8) -> bool {
 pub(crate) fn disposition(sh: &Shell, signo: u8) -> crate::sys::Disposition {
     match sh.ignorer(signo) {
         Some(_) => crate::sys::Disposition::Ignore,
-        None => sh.interrupts.unignored(signo),
+        None if sh.caught.has(signo) => crate::sys::Disposition::Record,
+        None => sh.interrupts.unignored(sh.caught_outside, signo),
     }
 }
 
@@ -2018,8 +2035,22 @@ pub fn stop_listening(sh: &mut Shell) {
     }
 }
 
-/// `trap [action] condition...`. Only EXIT ever fires an ACTION: a non-empty one
-/// for any other condition is recorded and reported but never delivered. An EMPTY
+/// After EXIT no command remains to answer a recorded signal. Leave
+/// ignores alone while the script waits for its workers.
+pub fn stop_catching(sh: &mut Shell) {
+    if sh.caught.signals() == 0 {
+        return;
+    }
+    for signo in 1..=crate::sys::SIG_MAX {
+        if sh.caught.has(signo) {
+            sh.caught.remove(signo);
+            let _ = crate::process::set_disposition(signo, crate::sys::Disposition::Default);
+        }
+    }
+}
+
+/// `trap [action] condition...`. The ACTION of EXIT always runs, that of a signal in
+/// a script (`Shell::catches`); any other is recorded and reported only. An EMPTY
 /// action is different — it is POSIX's "ignore", and `apply_disposition` gives
 /// it to the kernel, which is what makes it hold across `exec` and in children.
 fn trap(sh: &mut Shell, argv: &[String]) -> R<()> {
@@ -2990,7 +3021,7 @@ fn dot(sh: &mut Shell, argv: &[String]) -> R<()> {
     // that cannot be opened, before any of it runs.
     let text = match process::read_source(sh, &path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(Interrupted.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(sh.wait_interrupted()),
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         // ash quotes the name here and nowhere else (`can't open '%s'`,
         // ash.c:11257), and reports through `perror` as `cd` does.
@@ -3046,7 +3077,7 @@ fn dot(sh: &mut Shell, argv: &[String]) -> R<()> {
         }
     }
     match ran {
-        Err(Sig::Return(code)) => status(sh, code),
+        Err(Sig::Return { code, .. }) => status(sh, code),
         other => other,
     }
 }
@@ -7974,13 +8005,6 @@ mod tests {
         assert_eq!((status, out.as_str()), (0, "status=1\n"));
     }
 
-    /// `trap ''` is the half of `trap` that leaves the shell, so it has to reach
-    /// the kernel; `trap 'action'` is the half that cannot be served without a
-    /// handler, so it asks for the default rather than pretending.
-    ///
-    /// Each `run_capturing` is a fresh SHELL in this one PROCESS, where a real
-    /// script would be a process of its own — so INT is put back between them,
-    /// which is what a new process would have found.
     /// `signal_get` without the `Result`/`Option` scaffolding, and without
     /// naming the module's items anywhere but here: the confinement tests refuse
     /// an import out of `sys`, and repeating the whole path at every assertion
@@ -8004,10 +8028,8 @@ mod tests {
     }
 
     #[test]
-    fn an_ignore_trap_reaches_the_kernel_and_a_catcher_asks_for_the_default() {
-        if !crate::process::alone(
-            an_ignore_trap_reaches_the_kernel_and_a_catcher_asks_for_the_default,
-        ) {
+    fn a_trap_reaches_the_kernel() {
+        if !crate::process::alone(a_trap_reaches_the_kernel) {
             return;
         }
 
@@ -8018,12 +8040,34 @@ mod tests {
             "`trap '' INT` did not reach the kernel, so no child would inherit it"
         );
 
-        // A catcher needs a handler this shell has no trampoline for, so the
-        // disposition it asks for is the honest one: the shell dies on the
-        // signal rather than looking like an action is waiting to run.
-        reset(2);
-        assert_eq!(run_capturing("trap 'echo x' INT").0, 0);
-        assert!(defaulted(2));
+        // Only the script's catchable signals are recorded, and only until EXIT.
+        let recorded =
+            |signo| crate::sys::signal_get(signo).unwrap() == Some(crate::sys::Disposition::Record);
+        for (src, signo, counted) in [
+            ("trap 'echo x' INT", 2, true),
+            (
+                "trap 'echo x' TERM; ( trap - TERM ); ( trap '' TERM )",
+                15,
+                true,
+            ),
+            ("trap 'echo x' INT; trap - INT", 2, false),
+            ("( trap 'echo x' INT; exec no_such_cmd_xyz )", 2, false),
+            ("trap 'echo x' TTIN ILL CHLD", 21, false),
+            ("trap 'echo x' TTIN ILL CHLD", 4, false),
+            ("trap 'echo x' TTIN ILL CHLD", 17, false),
+        ] {
+            reset(signo);
+            crate::process::capturing(|sh| {
+                assert!(crate::exec::run_source(sh, src).is_ok(), "{src}");
+                assert_eq!(
+                    (recorded(signo), defaulted(signo)),
+                    (counted, !counted),
+                    "{src}"
+                );
+                crate::exec::finish_environment(sh, sh.status)
+            });
+            assert!(defaulted(signo), "after {src}");
+        }
 
         // Within ONE shell the ignore can be taken back, because that shell
         // already knows the process started with INT defaulted.

@@ -30,7 +30,7 @@ use crate::exec::{
     R,
 };
 use crate::fd_exec::Gate;
-use crate::interrupt::{Interrupted, Interrupts, Worker};
+use crate::interrupt::{Interrupts, Worker};
 
 /// One entry in the shell's descriptor table. Everything shareable is behind an
 /// `Arc` so a subshell or pipeline stage inherits the same open file (and its
@@ -330,7 +330,7 @@ pub fn read_byte(sh: &Shell, fd: u32) -> std::io::Result<Option<u8>> {
 }
 
 fn read_open(sh: &Shell, fd: u32, mut open: &File, into: &mut [u8]) -> std::io::Result<usize> {
-    let who = sh.listening();
+    let who = sh.attending();
     if let Some(job) = terminal_job(sh, fd, open.as_raw_fd()) {
         if !opened_to_read(sh, open.as_raw_fd()) {
             return Err(std::io::Error::from_raw_os_error(EBADF));
@@ -406,7 +406,7 @@ pub fn read_ready(sh: &Shell, fd: u32, timeout_ms: i32) -> Result<bool, String> 
             return Ok(true);
         }
     };
-    let who = sh.listening();
+    let who = sh.attending();
     let job = terminal_job(sh, fd, raw);
     // To ask whether there is any input is not to read, and stops no job.
     if let Some(job) = job.filter(|_| timeout_ms != 0) {
@@ -607,12 +607,12 @@ pub fn apply_redirs(sh: &mut Shell, redirs: &[Redir]) -> R<RedirOutcome> {
                 sh.fds.set(STDERR, target);
                 saved.entries.push((STDERR, prev_err));
             }
-            Ok(Err(())) => {
-                // A recoverable open/dup failure: roll back this command's earlier
-                // redirections, set the failure status, and report "skip".
+            Ok(Err(error)) => {
                 restore_redirs(sh, saved);
-                // A fifo's open an interrupt gave up is one of them.
                 exec::interrupt_pending(sh)?;
+                if matches!(error, OpenError::Interrupted) {
+                    return Err(sh.wait_interrupted());
+                }
                 sh.set_status(REDIR_ERROR);
                 return Ok(RedirOutcome::Failed);
             }
@@ -687,10 +687,16 @@ fn plan_redirs<'a>(sh: &mut Shell, redirs: &'a [Redir]) -> R<Vec<(u32, Plan<'a>)
     Ok(plans)
 }
 
-/// Phase 2. Opens what phase 1 decided. A failure here is recoverable: the
-/// message is printed and `Ok(Err(()))` is returned so `apply_redirs` can turn it
-/// into a skipped command.
-fn open_planned(sh: &mut Shell, dest: u32, plan: &Plan) -> R<Result<Opened, ()>> {
+enum OpenError {
+    Reported,
+    Interrupted,
+}
+
+type OpenResult = Result<Opened, OpenError>;
+
+/// Phase 2. Keep a reported open or dup error separate from a wait
+/// abandoned for a signal. A here-document can still fail to expand.
+fn open_planned(sh: &mut Shell, dest: u32, plan: &Plan) -> R<OpenResult> {
     if dest > 2 && !matches!(plan, Plan::Same | Plan::Close) {
         // F_DUPFD_CLOEXEC checks the floor against RLIMIT_NOFILE. EMFILE
         // means the floor is valid but every slot above it is occupied.
@@ -746,16 +752,16 @@ fn open_planned(sh: &mut Shell, dest: u32, plan: &Plan) -> R<Result<Opened, ()>>
     }
 }
 
-fn bad_descriptor(sh: &mut Shell, fd: u32) -> Result<Opened, ()> {
+fn bad_descriptor(sh: &mut Shell, fd: u32) -> OpenResult {
     let _ = exec::diag(sh, &format!("{fd}: bad file descriptor"));
-    Err(())
+    Err(OpenError::Reported)
 }
 
 /// The one open that TRUNCATES, which three plans want and only `>|` wants
 /// unguarded. Written once so `set -C` is an argument rather than an `if` each
 /// of them has to remember: `>` and the `>&word` that writes both streams pass
 /// the option, `>|` passes false because overriding it is what that spelling is.
-fn truncating_open(sh: &mut Shell, name: &str, guarded: bool) -> Result<Opened, ()> {
+fn truncating_open(sh: &mut Shell, name: &str, guarded: bool) -> OpenResult {
     if guarded {
         return noclobber_open(sh, name);
     }
@@ -768,7 +774,7 @@ fn truncating_open(sh: &mut Shell, name: &str, guarded: bool) -> Result<Opened, 
 /// ash reaches it by assigning `errno = EEXIST` and jumping to `ecreate`
 /// (ash.c:5570, and 5566 for the re-check), so the message falls out of the
 /// errno rather than being a string of its own.
-fn noclobber_refuse(sh: &mut Shell, name: &str) -> Result<Opened, ()> {
+fn noclobber_refuse(sh: &mut Shell, name: &str) -> OpenResult {
     let e = std::io::Error::from_raw_os_error(EEXIST);
     open_failed(sh, name, OpenKind::Create, &e)
 }
@@ -778,7 +784,7 @@ fn noclobber_refuse(sh: &mut Shell, name: &str) -> Result<Opened, ()> {
 /// create. Looking first follows a dangling symlink: `ln -s missing lnk;
 /// set -C; echo x >lnk` created `missing`, where the `O_EXCL` below refuses the
 /// link, and it races a target swapped between the two. ash.c:5554.
-fn noclobber_open(sh: &mut Shell, name: &str) -> Result<Opened, ()> {
+fn noclobber_open(sh: &mut Shell, name: &str) -> OpenResult {
     let mut opts = OpenOptions::new();
     opts.write(true);
     match std::fs::metadata(sh.resolve(name)) {
@@ -812,17 +818,9 @@ fn to_both(opened: Opened) -> Opened {
 
 /// The one place a failed redirection is reported, so the verb and the word are
 /// chosen from `kind` rather than at each call site.
-fn open_failed(
-    sh: &mut Shell,
-    name: &str,
-    kind: OpenKind,
-    e: &std::io::Error,
-) -> Result<Opened, ()> {
-    // `apply_redirs` answers an interrupt, which is no failure of the file's.
-    if e.kind() != std::io::ErrorKind::Interrupted {
-        let _ = exec::diag(sh, &open_error(name, kind, e));
-    }
-    Err(())
+fn open_failed(sh: &mut Shell, name: &str, kind: OpenKind, e: &std::io::Error) -> OpenResult {
+    let _ = exec::diag(sh, &open_error(name, kind, e));
+    Err(OpenError::Reported)
 }
 
 /// `can't open ./x: no such file` -- ash's `"can't open %s: %s"`, which is not
@@ -848,7 +846,7 @@ fn here_input(bytes: &[u8]) -> std::io::Result<Fd> {
     Ok(file_entry(file))
 }
 
-fn open_file(sh: &mut Shell, name: &str, opts: &OpenOptions, kind: OpenKind) -> Result<Opened, ()> {
+fn open_file(sh: &mut Shell, name: &str, opts: &OpenOptions, kind: OpenKind) -> OpenResult {
     // `>"$empty"` is ENOENT to the kernel, but `resolve` joins a relative target
     // onto the cwd and joining "" yields the cwd ITSELF -- so this opened the
     // current directory and succeeded, and `<"$empty"` then handed a directory's
@@ -862,8 +860,12 @@ fn open_file(sh: &mut Shell, name: &str, opts: &OpenOptions, kind: OpenKind) -> 
         // The open waits for the other end.
         sh.offer = None;
     }
-    match open_waiting(sh.listening(), &path, opts) {
+    let who = sh.attending();
+    match open_waiting(who, &path, opts) {
         Ok(f) => Ok(Opened::To(file_entry(f))),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted && who.pending() => {
+            Err(OpenError::Interrupted)
+        }
         Err(e) => open_failed(sh, name, kind, &e),
     }
 }
@@ -938,14 +940,15 @@ enum StageError {
 /// to its prompt. That is what decides both raising one from a dead child and
 /// letting one out of a clone: under `trap '' INT`, or a SIGINT ignored on entry,
 /// the signal would have done nothing to this shell and there is no death to stand
-/// in for. The end of the job that the shell is in ends it too.
+/// in for. A shell that catches SIGINT runs its action instead. The end of the job
+/// that the shell is in ends it too.
 ///
 /// Asked of the shell and never of the kernel, whose disposition is one for every
 /// thread: a stage or a job changes its traps without moving it, and a standing
 /// guard has it say `Ignore` of a shell that is only busy.
 pub(super) fn dies_of_interrupt(sh: &Shell) -> bool {
     let who = sh.listening();
-    !who.is_deaf() || who.pending()
+    !sh.caught.has(SIGINT) && (!who.is_deaf() || who.pending())
 }
 
 /// End an in-process clone an interrupt reached, and answer whether the interrupt
@@ -1138,8 +1141,9 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
     // pipeline, and is asked the same boundary question every other clone is
     // -- once, out here, with every stage's clone already dropped and its
     // dispositions back. An interactive shell asks the last stage alone, as bash
-    // does: in `yes | less` the interrupt is `less`'s, and `yes` died of it.
-    let earlier = match sh.interrupts {
+    // does: in `yes | less` the interrupt is `less`'s, and `yes` died of it. So does
+    // a script that goes on after it.
+    let earlier = match sh.listening() {
         Interrupts::Fatal => 0,
         _ => outcomes.len().saturating_sub(1),
     };
@@ -1560,7 +1564,18 @@ pub(crate) fn set_disposition(
     signo: u8,
     want: crate::sys::Disposition,
 ) -> Result<Option<crate::sys::Disposition>, String> {
-    undisturbed(|| crate::sys::signal_set(signo, want))
+    change_disposition(signo, || crate::sys::signal_set(signo, want))
+}
+
+fn change_disposition<T, E>(signo: u8, install: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    // Held where it is poisoned too: the lock is wanted, not the count.
+    let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = install()?;
+    // Only a successful change supersedes what the guard must restore.
+    for (restore, &held) in guard.restore.iter_mut().zip(HELD) {
+        *restore &= held != signo;
+    }
+    Ok(previous)
 }
 
 /// Run `work` while no spawn on another thread has moved a disposition.
@@ -1593,7 +1608,8 @@ impl InterruptibleChild {
         //
         // So a script's pipeline is simply not covered: Ctrl-C ends it and the
         // script, as it does under bash. An interactive shell needs no cover.
-        if sh.concurrent || sh.interrupts != Interrupts::Fatal {
+        let prompts = sh.interrupts != Interrupts::Fatal && sh.caught_outside == 0;
+        if sh.concurrent || prompts {
             return Self { held: false };
         }
         let Ok(mut guard) = GUARD.lock() else {
@@ -1805,7 +1821,8 @@ impl Drop for Subshell {
             let want = if ignored {
                 crate::sys::Disposition::Ignore
             } else {
-                self.shell.interrupts.unignored(signo)
+                let shell = &self.shell;
+                shell.interrupts.unignored(shell.caught_outside, signo)
             };
             let _ = set_disposition(signo, want);
         }
@@ -1897,7 +1914,7 @@ pub fn fork_shell(sh: &mut Shell) -> Subshell {
         killed: false,
         errexit_suppressed: sh.errexit_suppressed,
         interactive: false,
-        interrupts: sh.interrupts,
+        interrupts: sh.for_clone(),
         group: sh.group.as_ref().map(crate::group::Member::share),
         // The process goes on ignoring them for the prompt, whichever of its
         // clones resets a trap.
@@ -1926,14 +1943,15 @@ pub fn fork_shell(sh: &mut Shell) -> Subshell {
         // POSIX 2.12: a subshell resets the traps it inherited to their defaults,
         // so only one it sets ITSELF runs when its environment ends -- but one set
         // to IGNORE (dash's empty action) stays ignored, and keeps being reported.
-        // The kernel already holds SIG_IGN for those, so nothing is re-applied
-        // here; the ones dropped were never more than table entries.
+        // The enclosing shell's handlers stay installed for the shared process.
         traps: sh
             .traps
             .iter()
             .filter(|(_, action)| action.is_empty())
             .map(|(signo, action)| (*signo, action.clone()))
             .collect(),
+        caught: crate::interrupt::Caught::none(),
+        caught_outside: sh.caught_outside | sh.caught.signals(),
         // Carried exactly as `fork(2)` copies dash's `sigmode`: the answer is
         // about how the PROCESS started, so a clone that re-derived it would
         // read back a disposition its own parent installed and mistake it for
@@ -2389,7 +2407,9 @@ pub fn exec_replace(sh: &mut Shell, argv: &[String], arg0: Option<&str>) -> R<()
     // same one that invariant carries, a shell that does not hand over while
     // such a job runs.
     let who = sh.listening();
-    sh.jobs.join_threads(who)?;
+    sh.jobs
+        .join_threads(who)
+        .map_err(|_| sh.wait_interrupted())?;
 
     let file = sh.cwd.program(&sh.allowance, resolved.as_os_str());
     let mut cmd = external_command(
@@ -3041,7 +3061,7 @@ fn run_external(
             job_status(sh, status)
         }
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Err(Interrupted.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Err(sh.wait_interrupted()),
         Err(e) => {
             let (why, code) = exec_failure(&e);
             let _ = exec::diag(sh, &format!("{program}: {why}"));
@@ -3535,6 +3555,31 @@ mod tests {
                 assert_eq!(sys::signal_get(key), Ok(Some(after)));
             }
             drop(held);
+        }
+    }
+
+    /// A trap set while another thread waits under a guard is not undone by the end
+    /// of that.
+    #[test]
+    fn a_guard_does_not_take_back_a_trap() {
+        use crate::sys;
+        if !super::alone(a_guard_does_not_take_back_a_trap) {
+            return;
+        }
+        let mut sh = crate::exec::Shell::new_for_test();
+        // A refused change leaves the guard's own ignore for it to undo.
+        let guard = super::InterruptibleChild::hold(&mut sh);
+        assert_eq!(sys::signal_get(2), Ok(Some(sys::Disposition::Ignore)));
+        assert!(super::change_disposition(2, || Err::<(), _>(())).is_err());
+        drop(guard);
+        assert_eq!(sys::signal_get(2), Ok(Some(sys::Disposition::Default)));
+        for want in [sys::Disposition::Record, sys::Disposition::Ignore] {
+            sys::signal_set(2, sys::Disposition::Default).unwrap();
+            let guard = super::InterruptibleChild::hold(&mut sh);
+            super::set_disposition(2, want).unwrap();
+            drop(guard);
+            assert_eq!(sys::signal_get(2), Ok(Some(want)));
+            assert_eq!(sys::signal_get(3), Ok(Some(sys::Disposition::Default)));
         }
     }
 
