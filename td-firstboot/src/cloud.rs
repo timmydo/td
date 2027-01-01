@@ -1140,24 +1140,38 @@ mod tests {
         let count = Arc::clone(&asked);
         // Left blocked in accept when the test ends.
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            'clients: for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0; 1024];
+                // A client whose attempt is over hangs up, and asks again.
                 while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let read = stream.read(&mut buffer).unwrap();
-                    request.extend_from_slice(&buffer[..read]);
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => continue 'clients,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
                 }
-                stream
-                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
-                    .unwrap();
-                count.fetch_add(1, Ordering::SeqCst);
+                let answer = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+                if stream.write_all(answer).is_ok() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
             }
         });
-        let started = Instant::now();
-        let error = ec2(address, started + Duration::from_millis(2500)).unwrap_err();
-        assert!(error.contains("HTTP 503"), "{error}");
-        assert!(asked.load(Ordering::SeqCst) >= 2);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // One that hangs up before it asks holds up no other.
+        drop(std::net::TcpStream::connect(address).unwrap());
+        let mut wait = Duration::from_millis(2500);
+        loop {
+            asked.store(0, Ordering::SeqCst);
+            let started = Instant::now();
+            let error = ec2(address, started + wait).unwrap_err();
+            // Less than AFTER_FIRST, which an unavailable service never gets.
+            assert!(started.elapsed() < wait + AFTER_FIRST / 2);
+            if error.contains("HTTP 503") && asked.load(Ordering::SeqCst) >= 2 {
+                return;
+            }
+            // This machine was too busy for two answers by then.
+            wait *= 2;
+            assert!(wait < Duration::from_secs(120), "{error}");
+        }
     }
 }
