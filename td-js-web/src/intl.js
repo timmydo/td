@@ -1,4 +1,4 @@
-// UTC and fixed English labels for page and worker realms.
+// UTC and built-in labels for page and worker realms.
 (()=>{
     "use strict";
     const apply=Reflect.apply, define=Object.defineProperty, create=Object.create, object=Object;
@@ -35,7 +35,7 @@
         if(!(n>=least && n<=most)) throw new Invalid("Digit count out of range");
         return floor(n);
     }
-    function locales(input) {
+    function locales(input,calendar=false) {
         const out=[];
         if(input===undefined) return out;
         if(input===null) throw new Bad("Expected locales");
@@ -52,8 +52,9 @@
             if(s.length>255 || !apply(exec,/^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$|^[A-Za-z]{5,8}(-[A-Za-z0-9]{1,8})*$/,[s]))
                 throw new Invalid("Invalid language tag");
             const name=apply(lower,s,[]);
-            if(name!=="en" && part(name,0,3)!=="en-")continue;
-            let canonical="en";
+            let canonical=part(name,0,2);
+            if(name.length>2 && name[2]!=="-")continue;
+            if(canonical!=="en" && !(calendar && canonical==="es"))continue;
             for(let a=3;a<s.length;) {
                 let end=apply(index,s,["-",a]);
                 if(end===-1) end=s.length;
@@ -69,11 +70,7 @@
         }
         return out;
     }
-    function supportedLocalesOf(input,config=undefined) {
-        const out=locales(input);
-        choice(options(config).localeMatcher,["lookup","best fit"]);
-        return out;
-    }
+
     function writer(parts) {
         const items=[];
         return {
@@ -89,7 +86,11 @@
             if(!state) throw new Bad("Incompatible formatter");
             return state;
         }
-        property(ctor,"supportedLocalesOf",supportedLocalesOf);
+        property(ctor,"supportedLocalesOf",function supportedLocalesOf(input,config=undefined) {
+            const out=locales(input,ctor===DateTimeFormat);
+            choice(options(config).localeMatcher,["lookup","best fit"]);
+            return out;
+        });
         define(ctor,"prototype",{__proto__:null,writable:false});
         define(proto,tag,{__proto__:null,configurable:true,value:"Intl."+name});
         define(proto,"format",{__proto__:null,configurable:true,get(){
@@ -241,14 +242,21 @@
     const minuteOf=date.getUTCMinutes, secondOf=date.getUTCSeconds, msOf=date.getUTCMilliseconds;
     const months=["January","February","March","April","May","June","July","August","September","October","November","December"];
     const weekdays=["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+    const monthsES=["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
+    const weekdaysES=["domingo","lunes","martes","miércoles","jueves","viernes","sábado"];
+    function calendarLocale(requested) {
+        const list=locales(requested,true);
+        if(!list.length || part(list[0],0,2)!=="es")return "en-US";
+        return list[0]==="es-ES" || part(list[0],0,6)==="es-ES-"?"es-ES":"es";
+    }
     const widths=["long","short","narrow"], numeric=["numeric","2-digit"], styles=["full","long","medium","short"];
     function DateTimeFormat(requested=undefined,config=undefined) {
         if(!new.target) return new DateTimeFormat(requested,config);
-        locales(requested);
+        const locale=calendarLocale(requested), spanish=locale!=="en-US";
         const o=options(config);
         choice(o.localeMatcher,["lookup","best fit"]);
-        const s={__proto__:null,locale:"en-US",calendar:"gregory",numberingSystem:"latn",timeZone:"UTC"};
-        const h12=o.hour12, selected=choice(o.hourCycle,["h11","h12","h23","h24"],"h12");
+        const s={__proto__:null,locale,calendar:"gregory",numberingSystem:"latn",timeZone:"UTC"};
+        const h12=o.hour12, selected=choice(o.hourCycle,["h11","h12","h23","h24"],spanish?"h23":"h12");
         const cycle=h12===undefined ? selected : h12?"h12":"h23";
         const zone=o.timeZone;
         if(zone!==undefined) {
@@ -289,7 +297,7 @@
             if(f.second && !f.minute)f.minute="2-digit";
             s.hourCycle=cycle;
             s.hour12=cycle==="h11" || cycle==="h12";
-            if(!s.hour12)f.hour="2-digit";
+            if(!s.hour12 && !spanish)f.hour="2-digit";
             if(f.minute)f.minute="2-digit";
         }
         if(f.second && f.minute)f.second="2-digit";
@@ -311,28 +319,42 @@
         const words=f.month==="long" || f.month==="short" || f.month==="narrow";
         const hasDate=f.weekday || f.month || f.day || f.year || f.era;
         const hasTime=f.hour || f.minute || f.second || f.fractionalSecondDigits || f.dayPeriod;
+        const es=s.locale!=="en-US";
         if(f.weekday) {
-            emit("weekday",label(weekdays[apply(weekdayOf,d,[])],f.weekday));
+            const n=apply(weekdayOf,d,[]);
+            const weekday=es && f.weekday==="narrow"?"DLMXJVS"[n]:label((es?weekdaysES:weekdays)[n],f.weekday);
+            emit("weekday",weekday);
             if(f.month || f.day || f.year)literal(", ");
+        }
+        const separator=f.month==="long"?" de ":words?" ":"/";
+        if(es && f.day) {
+            emit("day",padded(apply(dayOf,d,[]),f.day));
+            if(f.month)literal(separator);
         }
         if(f.month) {
             const m=apply(monthOf,d,[]);
-            emit("month",words?label(months[m],f.month):padded(m+1,f.month));
+            let value;
+            if(!words)value=padded(m+1,f.month);
+            else if(es && f.month==="narrow")value=apply(upper,monthsES[m][0],[]);
+            else if(es && f.month==="short" && m===8)value="sept";
+            else value=label((es?monthsES:months)[m],f.month);
+            emit("month",value);
         }
-        if(f.day) {
+        if(!es && f.day) {
             if(f.month)literal(words?" ":"/");
             emit("day",padded(apply(dayOf,d,[]),f.day));
         }
         if(f.year) {
-            if(f.month || f.day)literal(words && f.day?", ":words?" ":"/");
+            if(f.month || f.day)literal(es?separator:words && f.day?", ":words?" ":"/");
             emit("year",padded(year<1?1-year:year,f.year));
         }
         if(f.era) {
             if(f.weekday || f.month || f.day || f.year)literal(" ");
             const era=year<1?"BC":"AD";
-            emit("era",f.era==="long"?(year<1?"Before Christ":"Anno Domini"):f.era==="narrow"?era[0]:era);
+            if(es)emit("era",f.era==="long"?(year<1?"antes de Cristo":"después de Cristo"):year<1?"a. C.":"d. C.");
+            else emit("era",f.era==="long"?(year<1?"Before Christ":"Anno Domini"):f.era==="narrow"?era[0]:era);
         }
-        if(hasDate && hasTime)literal(f.month==="long"?" at ":", ");
+        if(hasDate && hasTime)literal(!es && f.month==="long"?" at ":", ");
         const h=apply(hourOf,d,[]);
         if(f.hour) {
             const value=s.hourCycle==="h12"?(h%12||12):s.hourCycle==="h11"?h%12:s.hourCycle==="h24"?(h||24):h;
@@ -347,18 +369,21 @@
             emit("second",padded(apply(secondOf,d,[]),f.second));
         }
         if(f.fractionalSecondDigits) {
-            if(f.second)literal(".");
+            if(f.second)literal(es?",":".");
             emit("fractionalSecond",part(part("00"+string(apply(msOf,d,[])),-3),0,f.fractionalSecondDigits));
         }
         if(s.hour12 || (!f.hour && f.dayPeriod)) {
             if(f.hour || f.minute || f.second || f.fractionalSecondDigits)literal(" ");
             const period=h<6 || h>=21?"at night":h<12?"in the morning":h<18?"in the afternoon":"in the evening";
-            emit("dayPeriod",f.dayPeriod?period:h<12?"AM":"PM");
+            if(es) {
+                const when=h<6?"de la madrugada":h<12?"de la mañana":h<20?"de la tarde":"de la noche";
+                emit("dayPeriod",f.dayPeriod?when:h<12?"a. m.":"p. m.");
+            } else emit("dayPeriod",f.dayPeriod?period:h<12?"AM":"PM");
         }
         if(f.timeZoneName) {
             literal(hasTime?" ":", ");
             const z=f.timeZoneName;
-            emit("timeZoneName",z==="long"?"Coordinated Universal Time":z==="short"?"UTC":"GMT");
+            emit("timeZoneName",z==="long"?(es?"tiempo universal coordinado":"Coordinated Universal Time"):z==="short"?"UTC":"GMT");
         }
         return w.finish();
     }

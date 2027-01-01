@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn intl_spanish_chart_fields_round_trip_without_swapping_day_and_month() {
+    let mut p = page("", false);
+    run(
+        &mut p,
+        r#"
+        const fmt=new Intl.DateTimeFormat("es",{timeZone:"UTC",weekday:"narrow",
+            day:"numeric",month:"numeric",year:"numeric",hour:"numeric",minute:"numeric",second:"numeric"});
+        const d=Date.UTC(2026,11,27,0,3,5);
+        const fields=fmt.format(d).split(/(?:, | |\/|:)/g);
+        if(fields.length!==7 || fields[0]!=="D" ||
+           Date.UTC(+fields[3],fields[2]-1,+fields[1],+fields[4],+fields[5],+fields[6])!==d)throw 1;
+        if(fmt.resolvedOptions().locale!=="es" || fmt.resolvedOptions().hourCycle!=="h23")throw 2;
+        if(fmt.formatToParts(d).map(p=>p.type+":"+p.value).join("|")!==
+           "weekday:D|literal:, |day:27|literal:/|month:12|literal:/|year:2026|literal:, |hour:0|literal::|minute:03|literal::|second:05")throw 3;
+        const week=new Intl.DateTimeFormat("es-ES",{weekday:"narrow"});
+        let narrow="";
+        for(let i=0;i<7;i++)narrow+=week.format(d+86400000*i);
+        if(narrow!=="DLMXJVS")throw 4;
+        const full=Intl.DateTimeFormat(["fr","ES-es","en"],{dateStyle:"full"});
+        if(full.resolvedOptions().locale!=="es-ES" || full.format(d)!=="domingo, 27 de diciembre de 2026")throw 5;
+        if(Intl.DateTimeFormat(["en","es"]).format(d)!=="12/27/2026")throw 6;
+        if(Intl.DateTimeFormat.supportedLocalesOf(["ES","en","es","es-es"]) + ""!=="es,en,es-ES")throw 7;
+        if(Intl.NumberFormat.supportedLocalesOf("es").length)throw 8;
+        if(Intl.DateTimeFormat("es",{hour12:true,hour:"numeric",minute:"numeric"}).format(d)!=="12:03 a. m.")throw 9;
+        if(Intl.DateTimeFormat("es",{hour:"2-digit",minute:"numeric"}).format(d)!=="00:03")throw 10;
+    "#,
+    );
+}
+
+#[test]
 fn intl_chart_dates_are_utc_and_have_bound_formatters() {
     let mut p = page("", false);
     run(

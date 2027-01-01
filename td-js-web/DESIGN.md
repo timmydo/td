@@ -607,11 +607,15 @@ receives the credentials binding.
 
 The page and worker installers expose a subset of the
 [ECMA-402](https://tc39.es/ecma402/) date and number formatters.
-Only `en-US` with Latin digits, the Gregorian calendar and UTC is
-available, including when another language is requested. The basic
-language tag check accepts up to 256 entries of up to 255 units each.
-`supportedLocalesOf` reports English requests. There is no host locale,
-time zone database or CLDR input.
+Both default to `en-US` with Latin digits. Calendar output is
+Gregorian in UTC. The date formatter also supports Spanish, using
+Spain's day-first order, weekday initials and 24-hour clock by
+default. The first supported request selects the calendar locale.
+Spanish variants fall back to `es` when they do not match `es-ES`.
+The basic language tag check accepts up to 256 entries of up to 255
+units each. `supportedLocalesOf` reports English requests for both
+formatters and Spanish requests for dates. There is no host locale,
+time zone database or external locale data input.
 
 Both constructors work with or without new. Each keeps a private
 record in its own realm, captures the intrinsics it needs and

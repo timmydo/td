@@ -452,10 +452,11 @@ fn intl_formats_worker_chart_labels_without_network_access() {
         const worker=new Worker("work.js");
         worker.onmessage=e=>document.querySelector("p").textContent=e.data;
         </script>"#,
-        r#"postMessage(new Intl.DateTimeFormat("en").format(0)+" "+new Intl.NumberFormat().format(1205))"#,
+        r#"postMessage(new Intl.DateTimeFormat("en").format(0)+" "+new Intl.NumberFormat().format(1205)
+            +" "+new Intl.DateTimeFormat("es-ES").format(Date.UTC(2026,11,27)))"#,
     );
     drain(&mut page);
-    result(&mut page, "1/1/1970 1,205");
+    result(&mut page, "1/1/1970 1,205 27/12/2026");
 }
 
 #[test]
