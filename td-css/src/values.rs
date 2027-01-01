@@ -1104,6 +1104,11 @@ impl Specified {
 }
 
 impl ComputedStyle {
+    /// Share the already-substituted map with an inline drawing.
+    pub fn custom_properties(&self) -> Result<variables::CustomProperties, td_alloc::BudgetError> {
+        self.custom.try_clone()
+    }
+
     /// The inherited, substituted token value; None is missing or invalid.
     pub fn custom_property(&self, name: &str) -> Option<&[Component]> {
         self.custom.get(name)

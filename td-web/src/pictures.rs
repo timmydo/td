@@ -26,7 +26,7 @@ use crate::blocking::{self, Blocking, Screen, Tally};
 use crate::cookies::{self, Site};
 use crate::document::{Dropped, Lane, Renderer};
 use crate::fetch::{self, Ask, Failure, Loaded, RequestPolicy};
-use crate::picture::{self, Format};
+use crate::picture::{self, DrawingStyle, Format};
 use crate::subresource::{self, fetch_thread, Slot, Slots};
 use td_adblock::Kind;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
@@ -395,13 +395,14 @@ struct Repainted {
 }
 
 /// What an inline drawing is painted for beside its box in device pixels:
-/// its box's color, its `currentColor`; the window's scale; and the
+/// its box's color and any variable context, the window's scale and the
 /// exact CSS size of its box (`Laid::laid_size`), its viewport and what its media
 /// queries read, none for one painted at its natural size. Its device
 /// pixels round that size, so a painting for them alone may read
 /// another.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Look {
+    variables: [u64; 2],
     color: [u8; 4],
     scale: f64,
     viewport: Option<(f32, f32)>,
@@ -1846,6 +1847,10 @@ impl Pictures {
                 entry.state = State::Refused(Why::Skipped);
                 continue;
             };
+            let Ok(style) = DrawingStyle::new(laid, entry.node, color) else {
+                entry.state = State::Refused(Why::Room);
+                continue;
+            };
             let Ok(inbox) = self.inbox.try_clone() else {
                 entry.state = State::Refused(Why::Room);
                 continue;
@@ -1855,6 +1860,7 @@ impl Pictures {
                 continue;
             }
             entry.look = Some(Look {
+                variables: laid.drawing_revision(entry.node),
                 color,
                 scale: laid.want.density(),
                 viewport,
@@ -1867,7 +1873,7 @@ impl Pictures {
                     armed: true,
                 },
                 node: entry.node,
-                color,
+                style,
                 object,
             };
             if let Err(drawn) = job.each.push_within_capacity(drawn) {
@@ -2226,9 +2232,11 @@ impl Pictures {
         let entry = self.entries.get(next.at)?;
         let source = match inline.source() {
             Some(body) => Source::Body(body.try_clone().ok()?),
-            None if entry.drawing => {
-                Source::Drawing(tree.try_clone().ok()?, entry.node, next.look?.color)
-            }
+            None if entry.drawing => Source::Drawing(
+                tree.try_clone().ok()?,
+                entry.node,
+                DrawingStyle::new(laid, entry.node, next.look?.color).ok()?,
+            ),
             None => {
                 let chosen = self.chosen(next.at)?;
                 Source::Data(tree.try_clone().ok()?, chosen)
@@ -3063,13 +3071,22 @@ pub struct Drawings {
     term: Budget,
 }
 
-/// One drawing of a batch: its answer owed, its node, its box's color
+impl DrawingStyle {
+    fn new(laid: &Laid, node: NodeId, color: [u8; 4]) -> Result<Self, BudgetError> {
+        Ok(Self {
+            color,
+            properties: laid.drawing_properties(node)?,
+        })
+    }
+}
+
+/// One drawing of a batch: its answer owed, its node, its box's style
 /// and the box, in CSS px, it is painted for, if its layout gave one a
 /// size.
 struct Drawn {
     owed: Owed,
     node: NodeId,
-    color: [u8; 4],
+    style: DrawingStyle,
     object: Option<(f64, f64)>,
 }
 
@@ -3099,10 +3116,11 @@ fn laid_boxes(
 }
 
 /// What drawing `node` is painted for in `laid` beside its box: its
-/// box's color, the layout's scale and its box's CSS size; none
+/// box's color and variables, the layout's scale and its box's CSS size, none
 /// with no box.
 fn look_of(laid: &Laid, node: NodeId) -> Option<Look> {
     Some(Look {
+        variables: laid.drawing_revision(node),
         color: laid.color(node)?,
         scale: laid.want.density(),
         viewport: laid.laid_size(node),
@@ -3174,7 +3192,7 @@ fn painted_svg(
     (scale, object): (f64, Option<(f64, f64)>),
     term: &Budget,
     told: &Inbox,
-    drawn: Option<[u8; 4]>,
+    drawn: Option<&DrawingStyle>,
 ) -> Option<(Result<Inline, picture::Error>, Option<(f64, f64)>)> {
     // One td-svg refuses unread costs nothing to read: not charged.
     if !readable(body) || !spend_read(&told.read, body.len()) {
@@ -3376,34 +3394,34 @@ pub(crate) fn decode_drawings(job: Drawings) {
     for Drawn {
         owed,
         node,
-        color,
+        style,
         object,
     } in each
     {
         if owed.gone() {
             continue;
         }
-        let (outcome, read) = drawn(&tree, node, (color, object), scale, &term, &owed.inbox);
+        let (outcome, read) = drawn(&tree, node, (&style, object), scale, &term, &owed.inbox);
         owed.answer_read(outcome, read);
     }
     drop(tree);
 }
 
 /// Drawing `node` of `tree` written out into `term` and painted in
-/// `color` at `scale`, for `object`, its box in CSS px, if any, charged
+/// `style` at `scale`, for `object`, its box in CSS px, if any, charged
 /// as an SVG picture is, and the box it was read for; one written past
 /// what td-svg reads is refused uncharged.
 fn drawn(
     tree: &Tree,
     node: NodeId,
-    (color, object): ([u8; 4], Option<(f64, f64)>),
+    (style, object): (&DrawingStyle, Option<(f64, f64)>),
     scale: f64,
     term: &Budget,
     told: &Inbox,
 ) -> (Outcome, Option<(f64, f64)>) {
     let at = (scale, object);
     match drawing_markup(tree, node, term) {
-        Ok(markup) => match painted_svg(markup.as_bytes(), at, term, told, Some(color)) {
+        Ok(markup) => match painted_svg(markup.as_bytes(), at, term, told, Some(style)) {
             Some((painted, read)) => {
                 drop(markup);
                 (come(painted, 1.0, term), read)
@@ -3421,7 +3439,7 @@ fn drawn(
 enum Source {
     Body(BudgetShared<BudgetVec<u8>>),
     Data(BudgetShared<Tree>, Chosen),
-    Drawing(BudgetShared<Tree>, NodeId, [u8; 4]),
+    Drawing(BudgetShared<Tree>, NodeId, DrawingStyle),
 }
 
 /// A picture to paint again at its laid box, on the render thread.
@@ -3547,7 +3565,7 @@ pub(crate) fn repaint(job: Repaint) {
     let mut work = Spending::of(&inbox.repaint);
     let mut reading = Spending::of(&inbox.svg_rework);
     let drawn = match &source {
-        Source::Drawing(_, _, color) => Some(*color),
+        Source::Drawing(_, _, style) => Some(style),
         Source::Body(_) | Source::Data(..) => None,
     };
     let painted = picture::paint_inline_into(
@@ -4488,7 +4506,7 @@ pub(crate) mod tests {
             let (Outcome::Shown(first), _) = drawn(
                 &made.tree,
                 node,
-                (BLUE, None),
+                (&DrawingStyle::plain(BLUE), None),
                 1.0,
                 &pictures.term,
                 &pictures.inbox,
@@ -4500,6 +4518,7 @@ pub(crate) mod tests {
                 came: 1,
             };
             pictures.entries[0].look = Some(Look {
+                variables: [0; 2],
                 color: BLUE,
                 scale: 1.0,
                 viewport: Some((4.0, 4.0)),
@@ -4545,13 +4564,18 @@ pub(crate) mod tests {
                     came: 1,
                     laid: (4, 4),
                     look: Some(Look {
+                        variables: [0; 2],
                         color,
                         scale: f64::from(scale),
                         viewport,
                     }),
                     armed: true,
                 },
-                source: Source::Drawing(made.tree.try_clone().unwrap(), node, color),
+                source: Source::Drawing(
+                    made.tree.try_clone().unwrap(),
+                    node,
+                    DrawingStyle::plain(color),
+                ),
                 object: (4.0, 4.0),
                 scale: 1.0,
                 pixels: (4, 4),
@@ -4568,6 +4592,7 @@ pub(crate) mod tests {
                 panic!("not shown");
             };
             let blue = Look {
+                variables: [0; 2],
                 color: BLUE,
                 scale: 1.0,
                 viewport: Some((4.0, 4.0)),
@@ -6027,7 +6052,7 @@ pub(crate) mod tests {
                 armed: true,
             },
             node,
-            color,
+            style: DrawingStyle::plain(color),
             object: None,
         })
         .map_err(drop)
@@ -6116,7 +6141,11 @@ pub(crate) mod tests {
         let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
         let markup = drawing_markup(&tree, node, &term).unwrap();
         let job = Repaint {
-            source: Source::Drawing(tree.try_clone().unwrap(), node, [10, 20, 30, 255]),
+            source: Source::Drawing(
+                tree.try_clone().unwrap(),
+                node,
+                DrawingStyle::plain([10, 20, 30, 255]),
+            ),
             ..repaint_job(&inbox, &term, (8, 8))
         };
         repaint(job);
@@ -6145,7 +6174,11 @@ pub(crate) mod tests {
         );
         let inbox = BudgetShared::new(&term, empty_inbox()).unwrap();
         let job = Repaint {
-            source: Source::Drawing(tree.try_clone().unwrap(), node, td_picture::BLACK),
+            source: Source::Drawing(
+                tree.try_clone().unwrap(),
+                node,
+                DrawingStyle::plain(td_picture::BLACK),
+            ),
             ..repaint_job(&inbox, &term, (8, 8))
         };
         repaint(job);

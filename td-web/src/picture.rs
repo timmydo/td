@@ -31,6 +31,21 @@ pub(crate) fn decode_with_budget(
     td_picture::decode_with_budget(format, body, memory, LIMITS)
 }
 
+pub(crate) struct DrawingStyle {
+    pub color: [u8; 4],
+    pub properties: Option<td_css::variables::CustomProperties>,
+}
+
+#[cfg(test)]
+impl DrawingStyle {
+    pub fn plain(color: [u8; 4]) -> Self {
+        Self {
+            color,
+            properties: None,
+        }
+    }
+}
+
 /// An SVG picture painted at `scale`: at its natural size, or for `at`, a
 /// box in CSS px, and its attempts going no lower than `least` of the
 /// scale (`td_picture::Paint`), read within `reading` of td-svg's work.
@@ -46,7 +61,15 @@ pub(crate) fn paint_inline(
     cancel: &std::sync::atomic::AtomicBool,
     drawn: Option<[u8; 4]>,
 ) -> Result<td_picture::Painted, Error> {
-    paint_inline_into(body, term, at, spending, cancel, drawn, (None, None))
+    paint_inline_into(
+        body,
+        term,
+        at,
+        spending,
+        cancel,
+        drawn.map(DrawingStyle::plain).as_ref(),
+        (None, None),
+    )
 }
 
 /// `paint_inline`, reading it again within `bytes` and painting in
@@ -58,14 +81,14 @@ pub(crate) fn paint_inline_into(
     (scale, at, least): (f64, Option<(f64, f64)>, f64),
     (each, total, work, reading): (u64, u64, &mut u64, &mut u64),
     cancel: &std::sync::atomic::AtomicBool,
-    drawn: Option<[u8; 4]>,
+    drawn: Option<&DrawingStyle>,
     (bytes, pixels): (Option<&mut u64>, Option<(usize, usize)>),
 ) -> Result<td_picture::Painted, Error> {
     let paint = td_picture::Paint {
         scale,
         least,
         object: at,
-        color: drawn.unwrap_or(td_picture::BLACK),
+        color: drawn.map_or(td_picture::BLACK, |style| style.color),
         inline: drawn.is_some(),
         each,
         work,
@@ -75,7 +98,13 @@ pub(crate) fn paint_inline_into(
         bytes,
         pixels,
     };
-    td_picture::paint_inline(body, term, LIMITS, paint)
+    td_picture::paint_inline_with_properties(
+        body,
+        term,
+        LIMITS,
+        paint,
+        drawn.and_then(|s| s.properties.as_ref()),
+    )
 }
 
 pub(crate) fn decode_inline(

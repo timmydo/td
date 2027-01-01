@@ -290,6 +290,7 @@ pub(crate) struct Builder<'d, 's> {
     work: &'d Work,
     ids: &'d [(&'d str, NodeId)],
     sheets: &'s Sheets<'s>,
+    properties: Option<&'d crate::CustomProperties>,
     pool: BudgetVec<(Property, Value)>,
     dash_pool: BudgetVec<(f32, bool)>,
     initial: Style,
@@ -398,6 +399,7 @@ impl<'d, 's> Builder<'d, 's> {
         sheets: &'s Sheets<'s>,
         pool: BudgetVec<(Property, Value)>,
         dash_pool: BudgetVec<(f32, bool)>,
+        properties: Option<&'d crate::CustomProperties>,
     ) -> Result<Self, Error> {
         Ok(Self {
             document,
@@ -405,6 +407,7 @@ impl<'d, 's> Builder<'d, 's> {
             work,
             ids,
             sheets,
+            properties,
             pool,
             dash_pool,
             initial: Style::initial(options.color),
@@ -473,6 +476,7 @@ impl<'d, 's> Builder<'d, 's> {
         let work = self.work;
         let declared = {
             let mut reader = Reader {
+                properties: self.properties,
                 memory: self.memory,
                 ids: self.ids,
                 work,

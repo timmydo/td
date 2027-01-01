@@ -45,7 +45,7 @@ pub struct StylePool {
     buckets: Table<BudgetVec<StyleId>>,
     custom: Table<BudgetVec<CustomProperties>>,
     /// Canonical custom maps and their token arrays, by address.
-    maps: Table<()>,
+    maps: Table<[u64; 2]>,
     tokens: Table<()>,
     /// Canonical rare groups by bitwise fingerprint, each with the one
     /// a style's folds.
@@ -265,11 +265,8 @@ impl StylePool {
     }
     fn share_custom(&mut self, custom: &mut CustomProperties) -> Result<(), Error> {
         let identity = core::ptr::from_ref(&*custom.entries).addr() as u64;
-        if self
-            .maps
-            .get(identity, &mut self.work, self.limits.work)?
-            .is_some()
-        {
+        if let Some(&drawing) = self.maps.get(identity, &mut self.work, self.limits.work)? {
+            custom.drawing = Some(drawing);
             return Ok(());
         }
         // Keep the existing conservative admission model alongside exact
@@ -309,13 +306,17 @@ impl StylePool {
             return Err(Error::Limit("MAX_STYLES"));
         }
         self.charge(charge)?;
+        // Token visits above also cover the drawing key. Only a novel
+        // map needs one. Shared maps carry it across descendants.
+        let drawing = drawing_key(custom);
+        custom.drawing = Some(drawing);
         // Retain ownership before publishing pointer identities. A later
         // refusal may leave a valid interning entry, never a dangling key.
         self.custom
             .get_or_insert_with(key, &mut self.work, self.limits.work, BudgetVec::new)?
             .try_push(custom.try_clone()?)?;
         self.maps
-            .get_or_insert_with(identity, &mut self.work, self.limits.work, |_| Ok(()))?;
+            .get_or_insert_with(identity, &mut self.work, self.limits.work, |_| Ok(drawing))?;
         for tokens in custom.entries.values().filter_map(|e| e.value.as_ref()) {
             let identity = tokens.as_ptr() as usize as u64;
             self.tokens
@@ -513,6 +514,22 @@ impl<V> Table<V> {
                 return Ok(());
             }
         }
+    }
+}
+/// Independent of the pool, for reusing pixels across new cascades.
+/// Neither these keys nor their equality participate in interning.
+fn drawing_key(custom: &CustomProperties) -> [u64; 2] {
+    [
+        map_key(0x3c6e_f372_fe94_f82b, custom),
+        map_key(0xa54f_f53a_5f1d_36f1, custom),
+    ]
+}
+impl ComputedStyle {
+    /// A repaint hint, constant time on an interned style.
+    pub fn custom_fingerprint(&self) -> [u64; 2] {
+        self.custom
+            .drawing
+            .unwrap_or_else(|| drawing_key(&self.custom))
     }
 }
 /// A custom map's bucket key, keyed as styles are: maps that collide
@@ -1865,12 +1882,13 @@ mod tests {
         assert_eq!(three, style + group);
         assert_eq!(four, style);
         // The 71-longhand style was charged 13,056: 13 values fewer and
-        // a handle more.
+        // a group handle and a cached drawing key more.
         assert_eq!(
             style,
-            13_056 - 13 * 176 + 2 * size_of::<BudgetShared<Rare>>()
+            13_056 - 13 * 176
+                + 2 * (size_of::<BudgetShared<Rare>>() + size_of::<Option<[u64; 2]>>())
         );
-        assert_eq!(style, 10_784);
+        assert_eq!(style, 10_832);
         // The known group costs nothing; another is hashed (a visit and
         // one a marked slot, not one each of the 49 values) and looked
         // up, then inserted (two operations) or compared once with its
@@ -2158,7 +2176,7 @@ mod tests {
         let group = 128 + 2 * size_of::<Rare>();
         // The first also interns the custom map and the initial group.
         for (charge, owned) in charges.iter().zip(&owned).skip(1) {
-            assert_eq!(*charge, 10_784 + group + owned);
+            assert_eq!(*charge, 10_832 + group + owned);
         }
         let item = size_of::<TrackItem>();
         let text = size_of::<crate::syntax::Text>();

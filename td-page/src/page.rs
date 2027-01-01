@@ -2053,6 +2053,30 @@ impl Laid {
         Some([color.red, color.green, color.blue, color.alpha])
     }
 
+    fn variable_style(&self, node: NodeId) -> Option<&ComputedStyle> {
+        if !self.tree().drawing_uses_variables(node) {
+            return None;
+        }
+        let styled = self.styled();
+        styled.style(styled.node_of(styled.box_of(node)?)?.style)
+    }
+
+    /// Track custom properties across refits and fresh cascades.
+    pub fn drawing_revision(&self, node: NodeId) -> [u64; 2] {
+        self.variable_style(node)
+            .map_or([0; 2], ComputedStyle::custom_fingerprint)
+    }
+
+    /// Share only the drawing root's computed variables with its painter.
+    pub fn drawing_properties(
+        &self,
+        node: NodeId,
+    ) -> Result<Option<td_css::variables::CustomProperties>, BudgetError> {
+        self.variable_style(node)
+            .map(ComputedStyle::custom_properties)
+            .transpose()
+    }
+
     /// The same target in CSS px for an inline drawing's viewport.
     pub fn laid_size(&self, node: NodeId) -> Option<(f32, f32)> {
         self.fit_of(node)
@@ -3214,6 +3238,48 @@ pub(crate) mod tests {
             reuse,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn drawing_revision_tracks_variables_across_refits_and_fresh_cascades() {
+        let render = |series: &str, unrelated: &str| {
+            laid(&format!(
+                "<body style='--series:{series}'>\
+                 <span style='color:{unrelated}'>links</span>\
+                 <svg width=12 height=12><rect fill='var(--series)'/></svg>\
+                 <svg width=12 height=12><rect fill='red'/></svg>"
+            ))
+        };
+        let keys = |laid: &Laid| {
+            let pictures = laid.tree().pictures();
+            (
+                laid.drawing_revision(pictures[0]),
+                laid.drawing_revision(pictures[1]),
+            )
+        };
+        let page = render("blue", "green");
+        let memory = Budget::new(16 << 20).unwrap();
+        let want = Want {
+            width: 415.,
+            ..WANT
+        };
+        let refit = Laid::new(
+            page.styled_ref().try_clone().unwrap(),
+            &mut crate::pipeline::tests::measure(want),
+            want,
+            0,
+            &AtomicBool::new(false),
+            &memory,
+            None,
+            Some(&page),
+        )
+        .unwrap();
+        let original = keys(&page);
+        assert_eq!(keys(&refit), original);
+        assert_eq!(keys(&render("blue", "red")), original);
+        let changed = keys(&render("red", "red"));
+        assert_ne!(changed.0, original.0);
+        assert_eq!(changed.1, original.1);
     }
 
     #[test]

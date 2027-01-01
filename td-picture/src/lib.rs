@@ -891,6 +891,17 @@ pub fn paint_inline(
     limits: Limits,
     paint: Paint<'_>,
 ) -> Result<Painted, Error> {
+    paint_inline_with_properties(body, term, limits, paint, None)
+}
+
+/// Paint with the embedding box's custom properties for inline SVG.
+pub fn paint_inline_with_properties(
+    body: &[u8],
+    term: &td_alloc::Budget,
+    limits: Limits,
+    paint: Paint<'_>,
+    properties: Option<&td_svg::CustomProperties>,
+) -> Result<Painted, Error> {
     if body.len() as u64 > limits.body {
         return Err(Error::Input(Format::Svg));
     }
@@ -949,7 +960,7 @@ pub fn paint_inline(
             max_work: lent,
             ..td_svg::Options::default()
         };
-        let (read, spent) = td_svg::parse_spent(markup, term, options);
+        let (read, spent) = td_svg::parse_spent_with_properties(markup, term, options, properties);
         let spent = spent.min(lent);
         *reading = reading.saturating_sub(spent);
         lend = lend.saturating_sub(spent);

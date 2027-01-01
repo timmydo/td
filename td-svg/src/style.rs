@@ -300,6 +300,7 @@ impl Dense {
 /// What reading a value needs: the ids `url(#id)` names, the dash pool,
 /// and the work counter.
 pub(crate) struct Reader<'a> {
+    pub(crate) properties: Option<&'a crate::CustomProperties>,
     pub(crate) memory: &'a Budget,
     pub(crate) ids: &'a [(&'a str, NodeId)],
     pub(crate) work: &'a Work,
@@ -549,6 +550,30 @@ pub(crate) fn declare(
 ) -> Result<Option<Value>, Error> {
     reader.work.charge(value.len().saturating_add(1))?;
     let value = trimmed(value);
+    if let Some(properties) = reader.properties.filter(|_| {
+        matches!(
+            property,
+            Property::Fill | Property::Stroke | Property::Color | Property::StopColor
+        )
+    }) {
+        if matches!(value,[Component::Function{name,..}] if name.eq_ignore_ascii_case("var")) {
+            let Some(resolved) = properties.resolve_value(value, |n| reader.work.charge(n))? else {
+                return Ok(None);
+            };
+            // The embedding style can supply a color, never a paint server.
+            let paint = matches!(property, Property::Fill | Property::Stroke);
+            if paint && keyword(resolved).is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+                return Ok(Some(Value::Paint(PaintSpec::None)));
+            }
+            return Ok(color(resolved)?.map(|c| {
+                if paint {
+                    Value::Paint(PaintSpec::Color(c))
+                } else {
+                    Value::Color(c)
+                }
+            }));
+        }
+    }
     let word = keyword(value);
     let is = |name: &str| word.is_some_and(|w| w.eq_ignore_ascii_case(name));
     if is("inherit") {

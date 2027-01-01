@@ -387,6 +387,20 @@ include names. These are admission units, not allocator byte estimates.
 Nested copies and fallback recursion also obey MAX_NESTING. Fatal limits
 refuse the whole compute call, distinct from an invalid CSS value.
 
+For reuse of painted pixels across cascades,
+`ComputedStyle::custom_fingerprint` hashes the name-ordered computed
+map with two fixed seeds. The pool caches it when admitting a new
+map within the token visits above. A style outside the pool can
+compute it on demand. A collision could keep old pixels. Interning
+continues to use its own keyed buckets and exact equality.
+
+A caller drawing an embedded document can share the computed map with
+`ComputedStyle::custom_properties`. `resolve_value` borrows a whole
+value, following nested whole-value `var()` fallbacks. The input is
+already parsed and charged by the caller. Fallback scans, lookup steps
+by key length and every use of stored token bytes spend its work
+allowance. The consumer supplies the property grammar.
+
 ### Conditional rules
 
 [Media Queries Level 4, 19 February 2026](https://www.w3.org/TR/2026/CRD-mediaqueries-4-20260219/)
@@ -2056,10 +2070,10 @@ every process and with fixed keys):
 | 5,000 elements reading a 60-deep `var()` chain | 72 to 74 | 6,650,828 |
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
-A style is charged 10,784 bytes with its 58 common longhands and its
-group's handle, and each distinct rare group 2,496 bytes once and its
+A style is charged 10,832 bytes with its 58 common longhands, its
+group's handle and its cached drawing key, and each distinct rare group 2,496 bytes once and its
 grid, `content`, shadow, image and layer list values' storage, so MAX_POOL_BYTES
-admits at most 6,223 distinct styles, or 5,053 with a distinct group
+admits at most 6,195 distinct styles, or 5,035 with a distinct group
 each, before other charges. An individual custom map also counts
 against the pool.
 Real pages hold a few hundred (*Germany* 466, The Guardian

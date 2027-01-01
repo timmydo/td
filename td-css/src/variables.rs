@@ -35,24 +35,74 @@ impl Entry {
         })
     }
 }
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct CustomProperties {
+#[derive(Debug)]
+pub struct CustomProperties {
     pub(crate) entries: BudgetShared<BudgetMap<Text, Entry>>,
     bytes: usize,
+    pub(crate) drawing: Option<[u64; 2]>,
 }
+impl PartialEq for CustomProperties {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes && self.entries == other.entries
+    }
+}
+impl Eq for CustomProperties {}
 impl CustomProperties {
     pub(crate) fn new(memory: &td_alloc::Budget) -> Result<Self, Error> {
         Ok(Self {
             entries: BudgetShared::new(memory, BudgetMap::new(memory)?)?,
+            drawing: None,
             bytes: 0,
         })
     }
-    pub(crate) fn try_clone(&self) -> Result<Self, Error> {
+    pub(crate) fn try_clone(&self) -> Result<Self, td_alloc::BudgetError> {
         Ok(Self {
             entries: self.entries.try_clone()?,
+            drawing: self.drawing,
             bytes: self.bytes,
         })
     }
+    /// Borrow the computed tokens for a whole-value var(), following
+    /// nested whole-value fallbacks. The caller parses its own grammar.
+    /// The caller has charged for parsing the input. Charge again for
+    /// fallback scans, lookups and each use of a stored value.
+    pub fn resolve_value<'a, E>(
+        &'a self,
+        mut value: &'a [Component],
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Option<&'a [Component]>, E> {
+        // Invalid fallbacks invalidate a reference even when unused.
+        if inspect_inner(value, true, &mut charge)?.is_none() {
+            return Ok(None);
+        }
+        loop {
+            charge(value.len())?;
+            let trimmed = syntax::trim(value);
+            let [Component::Function { name, values }] = trimmed else {
+                return Ok(Some(trimmed));
+            };
+            if !name.eq_ignore_ascii_case("var") {
+                return Ok(Some(trimmed));
+            }
+            charge(values.len())?;
+            let Some((key, fallback)) = args(values) else {
+                return Ok(None);
+            };
+            let steps = (usize::BITS - self.entries.len().leading_zeros()) as usize + 1;
+            charge(key.len().saturating_add(1).saturating_mul(steps))?;
+            if let Some(entry) = self.entries.get(key) {
+                if let Some(tokens) = &entry.value {
+                    charge(entry.bytes)?;
+                    return Ok(Some(syntax::trim(tokens)));
+                }
+            }
+            let Some(rest) = fallback else {
+                return Ok(None);
+            };
+            value = rest;
+        }
+    }
+
     pub(crate) fn get(&self, name: &str) -> Option<&[Component]> {
         self.entries
             .get(name)
@@ -122,30 +172,47 @@ fn args(values: &[Component]) -> Option<(&str, Option<&[Component]>)> {
 }
 /// None means syntactically invalid; Some records whether var occurs.
 pub(crate) fn inspect(values: &[Component]) -> Option<bool> {
-    inspect_inner(values, true)
+    inspect_inner(
+        values,
+        true,
+        &mut |_| Ok::<_, core::convert::Infallible>(()),
+    )
+    .ok()
+    .flatten()
 }
-fn inspect_inner(values: &[Component], top: bool) -> Option<bool> {
+fn inspect_inner<E>(
+    values: &[Component],
+    top: bool,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<bool>, E> {
+    charge(values.len())?;
     let mut found = false;
     for c in values {
-        match c {
-            Component::Token(Token::BadString | Token::BadUrl | Token::Close(_)) => return None,
-            Component::Token(Token::Delim('!' | ';')) if top => return None,
-            Component::Function { name, values } => {
-                if name.eq_ignore_ascii_case("var") {
-                    let (_, fallback) = args(values)?;
-                    if let Some(fallback) = fallback {
-                        let _ = inspect_inner(fallback, true)?;
-                    }
-                    found = true;
-                } else {
-                    found |= inspect_inner(values, false)?;
-                }
+        let (inner, top) = match c {
+            Component::Token(Token::BadString | Token::BadUrl | Token::Close(_)) => {
+                return Ok(None)
             }
-            Component::Block { values, .. } => found |= inspect_inner(values, false)?,
-            _ => {}
-        }
+            Component::Token(Token::Delim('!' | ';')) if top => return Ok(None),
+            Component::Function { name, values } if name.eq_ignore_ascii_case("var") => {
+                charge(values.len())?;
+                let Some((_, fallback)) = args(values) else {
+                    return Ok(None);
+                };
+                found = true;
+                let Some(fallback) = fallback else { continue };
+                (fallback, true)
+            }
+            Component::Block { values, .. } | Component::Function { values, .. } => {
+                (values.as_slice(), false)
+            }
+            _ => continue,
+        };
+        let Some(nested) = inspect_inner(inner, top, charge)? else {
+            return Ok(None);
+        };
+        found |= nested;
     }
-    Some(found)
+    Ok(Some(found))
 }
 pub(crate) fn parse(
     declaration: &Declaration,
@@ -378,6 +445,7 @@ pub(crate) fn compute(
     budget.copies = budget.copies.saturating_add(copies);
     Ok(CustomProperties {
         entries: BudgetShared::new(&memory, entries)?,
+        drawing: None,
         bytes,
     })
 }
@@ -683,6 +751,86 @@ mod tests;
 mod entry_tests {
     use crate::test_tree::{tree, Handle};
     use crate::{ComputeStats, Origin, StyleSet};
+    #[test]
+    fn whole_value_lookups_charge_values_and_keep_empty_distinct_from_missing() {
+        use crate::syntax::parse_components;
+        let nodes = tree();
+        let root = Handle {
+            nodes: &nodes,
+            index: 2,
+        };
+        let set = StyleSet::new(&[(
+            Origin::Author,
+            "div{--a:blue;--empty:;--bad:initial;--big:abcdefghijklmnop}",
+        )])
+        .unwrap();
+        let custom = set
+            .compute(&root, None, 16.0, "")
+            .unwrap()
+            .custom_properties()
+            .unwrap();
+
+        for (text, expected) in [
+            ("var(--A, var(--bad, var(--a)))", Some("blue")),
+            ("var(--a,red)", Some("blue")),
+            ("var(--empty, red)", Some("")),
+            ("var(--bad,)", Some("")),
+            ("var(--missing)", None),
+            ("var(bad,red)", None),
+            ("var(--a,var(bad))", None),
+            ("var(--a,!)", None),
+        ] {
+            let input = parse_components(text).unwrap();
+            let got = custom
+                .resolve_value(input.value(), |_| Ok::<_, ()>(()))
+                .unwrap();
+            let expected = expected.map(|s| parse_components(s).unwrap());
+            assert_eq!(
+                got,
+                expected.as_ref().map(|s| s.value().as_slice()),
+                "{text}"
+            );
+        }
+
+        let input = parse_components("var(--big)").unwrap();
+        let mut spent = 0;
+        let used = custom
+            .resolve_value(input.value(), |cost| {
+                spent += cost;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(used.is_some());
+        assert!(spent >= 16);
+        let mut left = spent - 1;
+        assert_eq!(
+            custom.resolve_value(input.value(), |cost| {
+                left = left.checked_sub(cost).ok_or("refused")?;
+                Ok(())
+            }),
+            Err("refused")
+        );
+    }
+
+    #[test]
+    fn charge_nested_and_invalid_fallback_inspection_before_the_scan() {
+        let memory = td_alloc::Budget::new(1 << 20).unwrap();
+        let custom = super::CustomProperties::new(&memory).unwrap();
+        for end in ["!", ""] {
+            let text = format!("var(--a, f([{}]), {end})", "x ".repeat(256));
+            let input = crate::syntax::parse_components(&text).unwrap();
+            let mut left = 64usize;
+            assert_eq!(
+                custom.resolve_value(input.value(), |cost| {
+                    left = left.checked_sub(cost).ok_or("refused")?;
+                    Ok(())
+                }),
+                Err("refused"),
+                "{end}"
+            );
+        }
+    }
+
     #[test]
     fn overrides_keep_entry_bytes_and_changed_maps_count_their_copies() {
         let nodes = tree();

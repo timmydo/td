@@ -1019,6 +1019,13 @@ inside another `svg`, inside a `foreignObject`'s HTML however deep, or
 in a template's contents is not; it is part of the drawing that holds
 it, or of none.
 
+The tree records the ranks of drawings that may reference page
+variables, including sheets and escaped spellings in style or color
+attributes. For these, `Laid::drawing_properties` shares the root's
+computed map. `Laid::drawing_revision` carries that map's two-word
+fingerprint across refits and fresh cascades. Other drawings have a
+constant zero key so a change to page variables leaves them alone.
+
 ```text
 Tree::svg_markup(node, out: &mut BudgetString, most: usize)
     -> Result<(), MarkupRefused>

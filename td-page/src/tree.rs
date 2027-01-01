@@ -88,6 +88,7 @@ struct Tables {
     /// (`Tree::drawing`), in tree order: the first `MAX_PICTURES` of
     /// them, and how many more there are.
     pictures: BudgetVec<NodeId>,
+    variable_drawings: BudgetVec<u32>,
     past: Past,
     base: Option<NodeId>,
     /// The base as the page's session judged it, none without a `base`
@@ -814,6 +815,8 @@ impl Tree {
         let mut sheets = BudgetVec::new(page)?;
         let mut joined = BudgetVec::new(page)?;
         let mut pictures = BudgetVec::new(page)?;
+        let mut variable_drawings = BudgetVec::new(page)?;
+        let mut variable_candidate = None;
         let mut past = Past::default();
         let mut base = document.projected_base().flatten();
         let mut title = None;
@@ -930,10 +933,35 @@ impl Tree {
             } else if let Some(element) = element {
                 if element.namespace == Namespace::Svg && element.name.as_str() == "svg" {
                     listed(&mut pictures, &mut past.drawings, id)?;
+                    variable_candidate = Some(order.saturating_sub(1));
                 }
                 foreign = Some(last_within(&document, id));
             }
+            if let Some(rank) = variable_candidate {
+                if node.and_then(|n| n.element()).is_some_and(|element| {
+                    // A sheet's text can span nodes. Escapes can spell var.
+                    element.name.as_str().eq_ignore_ascii_case("style")
+                        || element.attributes.iter().any(|attribute| {
+                            if !matches!(
+                                attribute.name.as_str(),
+                                "style" | "fill" | "stroke" | "stop-color" | "color"
+                            ) {
+                                return false;
+                            }
+                            let value = attribute.value.as_str();
+                            value.contains('\\')
+                                || value
+                                    .as_bytes()
+                                    .windows(4)
+                                    .any(|s| s.eq_ignore_ascii_case(b"var("))
+                        })
+                }) {
+                    variable_drawings.try_push(rank)?;
+                    variable_candidate = None;
+                }
+            }
             if foreign == Some(id) {
+                variable_candidate = None;
                 foreign = None;
             }
             if datalist == Some(id) {
@@ -971,6 +999,7 @@ impl Tree {
             sheets,
             joined,
             pictures,
+            variable_drawings,
             past,
             base,
             judged,
@@ -1243,6 +1272,14 @@ impl Tree {
     /// drawings (`drawing`), in tree order, at most `MAX_PICTURES`.
     pub fn pictures(&self) -> &[NodeId] {
         self.tables.pictures.as_slice()
+    }
+
+    pub(crate) fn drawing_uses_variables(&self, id: NodeId) -> bool {
+        self.tables
+            .variable_drawings
+            .as_slice()
+            .binary_search(&self.rank(id))
+            .is_ok()
     }
 
     // Compare disjoint drawing subtrees once, iteratively. Node
@@ -2405,6 +2442,23 @@ pub(crate) mod tests {
                 "{item}"
             );
         }
+    }
+
+    #[test]
+    fn only_mark_drawings_that_may_use_page_variables() {
+        let tree = tree(
+            r#"<svg fill='var(--a)'/><img src=x.png>
+            <svg><g><rect stroke='VAR(--s)'/></g></svg>
+            <svg><path d='M0 0' fill='currentColor'/></svg>
+            <svg><style>.a {color:var(--color)}</style></svg>
+            <svg style='fill:v\61 r(--b)'/><svg/>"#,
+        );
+        let flags: Vec<_> = tree
+            .pictures()
+            .iter()
+            .map(|&id| tree.drawing_uses_variables(id))
+            .collect();
+        assert_eq!(flags, [true, false, true, false, true, true, false]);
     }
 
     /// The pictures are the `img`s naming one and the inline drawings,

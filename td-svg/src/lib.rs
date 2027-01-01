@@ -22,6 +22,7 @@ pub use model::{
     Stop, Stroke, Transform, Units, Viewport, DEFAULT_OBJECT_SIZE,
 };
 pub use td_css::conditions::Environment;
+pub use td_css::variables::CustomProperties;
 
 use td_alloc::{Budget, BudgetVec};
 
@@ -262,15 +263,38 @@ pub fn parse_spent(
     memory: &Budget,
     options: Options,
 ) -> (Result<Drawing, Error>, u64) {
+    parse_spent_with_properties(markup, memory, options, None)
+}
+
+/// Read an inline drawing with the custom properties of its containing
+/// box. Standalone images never inherit the embedding page's properties.
+pub fn parse_spent_with_properties(
+    markup: &str,
+    memory: &Budget,
+    options: Options,
+    properties: Option<&CustomProperties>,
+) -> (Result<Drawing, Error>, u64) {
     let work = Work {
         used: core::cell::Cell::new(0),
         limit: options.max_work,
     };
-    let read = read(markup, memory, options, &work);
+    let read = read(
+        markup,
+        memory,
+        options,
+        &work,
+        properties.filter(|_| !options.image),
+    );
     (read, work.used().min(options.max_work))
 }
 
-fn read(markup: &str, memory: &Budget, options: Options, work: &Work) -> Result<Drawing, Error> {
+fn read(
+    markup: &str,
+    memory: &Budget,
+    options: Options,
+    work: &Work,
+    properties: Option<&CustomProperties>,
+) -> Result<Drawing, Error> {
     if markup.len() > MAX_INPUT {
         return Err(Error::Limit(Limit::Input));
     }
@@ -353,14 +377,17 @@ fn read(markup: &str, memory: &Budget, options: Options, work: &Work) -> Result<
     let mut pool = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
     let mut dashes = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
     let mut reader = style::Reader {
+        properties,
         memory,
         ids: &ids,
         work,
         dashes: &mut dashes,
     };
     let read = style::read_sheets(&sheets, &mut reader, &mut pool)?;
-    let drawing = build::Builder::new(&document, memory, options, work, &ids, &read, pool, dashes)?
-        .build(root)?;
+    let drawing = build::Builder::new(
+        &document, memory, options, work, &ids, &read, pool, dashes, properties,
+    )?
+    .build(root)?;
     Ok(Drawing {
         image: options.image,
         of_box: drawing.of_box || media_of_box,

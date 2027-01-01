@@ -5461,8 +5461,10 @@ asked in tree order. With no box, `display: none` as a sprite sheet is,
 or a media rule hiding it, it is refused `Why::Skipped`, spending
 nothing, and the status row counts it as shown; a layout shown that
 gives it a box, as a resize past that rule does, wants it again. Painted
-again (below), a drawing is for its look, its box's color, the
-window's scale and the exact CSS size of its fitted object
+again (below), a drawing's look includes its box's color, the
+computed map fingerprint for drawings that may read page variables
+(`Laid::drawing_revision`), the window's scale and the exact CSS
+size of its fitted object
 (`Laid::laid_size`), its viewport and what its media queries read, as
 well as its device pixels: a fixed-size icon whose inherited color a
 breakpoint changes is painted again in it, and so is one whose box has
@@ -5538,7 +5540,10 @@ markup is painted as an SVG picture is, its reading charged to
 `PAGE_PAINT_WORK`, but inline (`td_picture::Paint::inline`, its
 viewBox fitted to its box by `preserveAspectRatio`, with none at its own
 size in the corner, a user unit to a CSS px) and in that `color`, which
-its `currentColor` is. It keeps no body: painted again at its box, it is
+its `currentColor` is. If the drawing may use variables, both the
+batch and a repaint share its box's computed custom properties for
+td-svg's color references. Only that immutable map is needed from
+the cascade. It keeps no body: painted again at its box, it is
 written out again from the tree (`Source::Drawing`), charged to
 painting again's reading as any SVG's is. A drawing refused, by those
 budgets, td-svg or the term, is blank: no placeholder frame, as a

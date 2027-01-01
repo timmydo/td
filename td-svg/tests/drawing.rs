@@ -776,6 +776,106 @@ fn an_inline_roots_color_is_the_pages() {
     assert_eq!(colors(true), (Some(RED), RED));
 }
 
+fn page_variables(style: &str) -> td_css::variables::CustomProperties {
+    #[derive(Clone, Copy)]
+    struct BoxRoot;
+    impl td_css::selectors::Element for BoxRoot {
+        fn tag_name(&self) -> &str {
+            "svg"
+        }
+        fn attribute(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn parent(&self) -> Option<Self> {
+            None
+        }
+        fn previous_sibling(&self) -> Option<Self> {
+            None
+        }
+        fn next_sibling(&self) -> Option<Self> {
+            None
+        }
+        fn first_child(&self) -> Option<Self> {
+            None
+        }
+        fn has_text(&self) -> bool {
+            false
+        }
+        fn is_link(&self) -> bool {
+            false
+        }
+    }
+    td_css::StyleSet::new(&[])
+        .unwrap()
+        .compute(&BoxRoot, None, 16., style)
+        .unwrap()
+        .custom_properties()
+        .unwrap()
+}
+
+#[test]
+fn defined_tokens_spend_the_inline_readers_work() {
+    let memory = budget();
+    let markup = svg("<rect width='1' height='1' fill='var(--ink)'/>");
+    let cost = |value: &str| {
+        let vars = page_variables(&format!("--ink:{value}"));
+        let (result, work) = parse_spent_with_properties(
+            &markup,
+            &memory,
+            Options {
+                image: false,
+                ..Options::default()
+            },
+            Some(&vars),
+        );
+        result.unwrap();
+        work
+    };
+    assert!(cost(&"x".repeat(1025)) >= cost("x") + 1024);
+}
+
+#[test]
+fn only_inline_colors_can_use_the_pages_variable_context() {
+    let memory = budget();
+    let vars = page_variables("--text:red;--img:url(#g)");
+    let markup = svg("<style>.a { stroke:var(--stroke,blue) }</style>\
+            <linearGradient id='g'><stop stop-color='var(--start,blue)'/>\
+            <stop offset='1' stop-color='red'/></linearGradient>\
+            <g color='var(--text,blue)'>\
+            <rect class='a' width='5' height='5' fill='var(--primary,currentColor)'/>\
+            <rect width='1' height='1' fill='url(#g)'/>\
+            <rect width='2' height='2' fill='red' style='fill:var(--img,blue)'/>\
+            <rect width='1' height='1' fill='var(--gone,none)' stroke='blue'/>\
+            </g>");
+    let parse = |image, max_work| {
+        parse_spent_with_properties(
+            &markup,
+            &memory,
+            Options {
+                image,
+                max_work,
+                ..Options::default()
+            },
+            Some(&vars),
+        )
+    };
+    let (drawing, work) = parse(false, MAX_WORK);
+    let drawing = drawing.unwrap();
+    let rects = shapes(&drawing);
+    assert_eq!(fill_color(&rects[0]), Some(RED));
+    assert_eq!(rects[0].stroke.unwrap().paint, Paint::Color(BLUE));
+    let (_, stops) = gradient_of(&drawing, &rects[1]);
+    assert_eq!(stops[0].color, BLUE);
+    assert_eq!(fill_color(&rects[2]), Some(RED));
+    assert!(rects[3].fill.is_none());
+    assert!(matches!(parse(false, work-1), (Err(Error::Limit(Limit::Work)), n) if n==work-1));
+    let standalone = parse(true, MAX_WORK).0.unwrap();
+    let rects = shapes(&standalone);
+    assert_ne!(fill_color(&rects[0]), Some(RED));
+    assert!(rects[0].stroke.is_none());
+    assert!(rects[3].fill.is_some());
+}
+
 /// Inline into a box, the box is the root's viewport: a `100%` rect is
 /// the box's 20 user units, not the root's own 10, which an image's
 /// keeps, and a root of width 0 still draws.

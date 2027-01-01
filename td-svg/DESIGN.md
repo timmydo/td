@@ -443,6 +443,14 @@ A rule matched by several selectors applies once, at its last place.
 `display: bogus`, is ignored and leaves the property as it was. `color:
 currentColor` is the parent's color.
 
+For an inline drawing, `parse_spent_with_properties` can take the
+computed custom properties of the root's page box. A whole `var()`
+value of `color`, `fill`, `stroke` or `stop-color` may resolve to a
+color, including `currentColor`, or for a paint to `none`. A reference
+cannot supply a paint server. Missing values can fall back through
+another whole `var()`. Local custom declarations and substitution in
+part of a value are outside this subset. An image ignores this map.
+
 **Sheets.** Each text child of each SVG `<style>` is one sheet, parsed
 by td-css's syntax, when two conditions hold:
 - its `type` is absent or `text/css`, read without regard to ASCII case
@@ -574,6 +582,9 @@ the host), is held by the bytes its caller lets it read. A unit is:
 - one attribute passed, and one byte of an attribute's value read;
 - one byte of a sheet;
 - one declaration or component read, and one value applied;
+- a component per variable scan, one byte of the name per lookup step
+  and one unit per stored token byte read from a computed variable
+  (td-css/DESIGN.md, “Custom properties and substitution”);
 - one selector tried, one byte of a `class` searched for one, and one
   byte of a key per step of a binary search (an id or a selector key);
 - one entry per step of a sort, ⌈log2⌉ steps: the ids, the selectors,

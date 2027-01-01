@@ -63,6 +63,43 @@ fn script_builds_an_inline_svg_without_fetching_foreign_content() {
     assert_eq!(table.urls(), [HERE]);
 }
 
+#[test]
+fn inline_chart_variables_follow_the_page_and_repaint_at_the_same_size() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r#"
+        <style>body { margin:0; --series: #006edb; --line:var(--series); }
+        body.changed { --series:#a52a2a; }</style>
+        <body>
+        <svg width=24 height=24>
+            <rect width=24 height=24 fill="var(--preferred,var(--line,red))"/>
+        </svg>
+        <svg width=24 height=24>
+            <rect width=24 height=24 style="fill:VAR(--unknown, var(--series))"/>
+        </svg>
+        <svg width=24 height=24>
+            <rect width=24 height=24 fill="var(--absent, lime)"/>
+        </svg>
+        <script>document.onclick=()=>document.body.className="changed"</script>"#,
+    );
+    for want in [[219, 110, 0, 255], [42, 42, 165, 255]] {
+        if want[0] == 42 {
+            dispatch(&mut app);
+        }
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(nodes.len(), 3);
+        let pixels = window_pixels(&mut app);
+        let at = |i: usize| pixel(&app, &pixels, picture_point(&app, nodes[i]));
+        assert_eq!(at(0), want);
+        assert_eq!(at(1), want);
+        assert_eq!(at(2), [0, 255, 0, 255]);
+    }
+    assert_eq!(table.urls(), [HERE]);
+}
+
 mod compatibility;
 mod computed;
 mod controls;

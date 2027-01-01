@@ -90,7 +90,9 @@ painted.
    `color`, red, green, blue and alpha, is the root's `color`
    (`Options::color`), which `currentColor` is: `BLACK` for a picture,
    with `inline` false, and its box's color for td-web's inline
-   drawings, with `inline` true; a side past
+   drawings, with `inline` true. `paint_inline_with_properties` passes
+   the drawing root's computed custom properties to td-svg on each
+   reading, including a retry. Images ignore them. A side past
    td-svg's bound is held to it, so the box painted is the one read;
    its drawing charged to `term`; within `reading` of td-svg's work,
    at most its `MAX_WORK` (`Options::max_work`), `reading` charged what
