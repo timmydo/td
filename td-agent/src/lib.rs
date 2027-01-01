@@ -96,6 +96,9 @@ pub mod picture;
 #[path = "../../td-fs/tests/support/pipe_parent.rs"]
 mod pipe_parent;
 pub mod post;
+#[cfg(test)]
+#[path = "../tests/support/program.rs"]
+mod program;
 pub mod prompt;
 pub mod promptdialog;
 pub mod prompts;

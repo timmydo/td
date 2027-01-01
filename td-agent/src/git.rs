@@ -2938,7 +2938,6 @@ pub(crate) mod tests {
     #[test]
     fn a_persons_git_asks_through_td_pinentry_and_no_other_does() {
         use std::io::Write as _;
-        use std::os::unix::fs::PermissionsExt;
         let scratch = Scratch::new("askpass");
         let bin = scratch.0.join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -2946,9 +2945,9 @@ pub(crate) mod tests {
         let display = || Some(OsString::from("wayland-1"));
         assert_eq!(Prompt::find(&exe, display()), None);
         let program = bin.join("td-pinentry");
-        std::fs::write(&program, "#!/bin/sh\necho secret\n").unwrap();
+        crate::program::write(&program, "#!/bin/sh\necho secret\n");
         assert_eq!(Prompt::find(&exe, display()), None);
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::program::allow(&program);
         assert_eq!(Prompt::find(&exe, None), None);
         assert_eq!(Prompt::find(&exe, Some(OsString::new())), None);
         let prompt = Prompt::find(&exe, display()).unwrap();
@@ -3177,9 +3176,7 @@ pub(crate) mod tests {
         upstream(&up, &["commit", "--quiet", "-m", "one"]);
         // The remote's own hooks run, and what they say is told.
         let told = up.join(".git/hooks/post-receive");
-        std::fs::write(&told, "#!/bin/sh\necho the remote took it >&2\n").unwrap();
-        std::fs::set_permissions(&told, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        crate::program::program(&told, "#!/bin/sh\necho the remote took it >&2\n");
         let worker = Worker::new(&root.join("worker"), &kept_env()).unwrap();
         let remote = local(&up);
         let stores = root.join("store");
@@ -3232,9 +3229,7 @@ pub(crate) mod tests {
         // The publish repository's own hooks never run.
         let hook = publish.join("hooks/pre-push");
         let ran = root.join("hook-ran");
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
-        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        crate::program::program(&hook, &format!("#!/bin/sh\ntouch {}\n", ran.display()));
         let push = |id: &str, branch: &str, lease: Option<&str>| Push {
             asks: false,
             id: id.to_string(),
@@ -3342,16 +3337,10 @@ pub(crate) mod tests {
         let long: String = (0..20)
             .map(|n| format!("echo line {n} of the refusal >&2\n"))
             .collect();
-        std::fs::write(
+        crate::program::program(
             &refusing,
-            format!("#!/bin/sh\n{long}echo the end >&2\nexit 1\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            &refusing,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+            &format!("#!/bin/sh\n{long}echo the end >&2\nexit 1\n"),
+        );
         let refused = worker
             .push(&publish, &remote, &push(&three, "elsewhere", None))
             .unwrap_err();
@@ -3540,9 +3529,7 @@ pub(crate) mod tests {
         // The store's own hooks never run: a fetch updates references.
         let hook = store.join("hooks/reference-transaction");
         let ran = root.join("hook-ran");
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
-        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        crate::program::program(&hook, &format!("#!/bin/sh\ntouch {}\n", ran.display()));
         worker.fetch(&store, &remote).unwrap();
         assert!(!ran.exists(), "a store hook ran");
         let config = std::fs::read_to_string(store.join("config")).unwrap();
@@ -3725,25 +3712,20 @@ pub(crate) mod tests {
     /// nothing to ask, an asking job's failure says what would have.
     #[test]
     fn only_preparation_and_a_persons_push_ask() {
-        use std::os::unix::fs::PermissionsExt;
         let scratch = Scratch::new("asking-jobs");
         let bin = scratch.0.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let log = scratch.0.join("ssh.log");
         let ssh = bin.join("ssh");
-        std::fs::write(
+        crate::program::program(
             &ssh,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ -n \"$SSH_ASKPASS\" ]; then echo asked >>{log}; else echo batch >>{log}; fi\necho 'git@example.invalid: Permission denied (publickey).' >&2\nexit 255\n",
                 log = log.display()
             ),
-        )
-        .unwrap();
+        );
         let program = bin.join("td-pinentry");
-        std::fs::write(&program, "#!/bin/sh\necho secret\n").unwrap();
-        for file in [&ssh, &program] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::program::program(&program, "#!/bin/sh\necho secret\n");
         let home = scratch.0.join("home");
         std::fs::create_dir(&home).unwrap();
         let mut path = bin.clone().into_os_string();

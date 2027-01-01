@@ -11,6 +11,9 @@
     clippy::indexing_slicing
 )]
 
+#[path = "support/program.rs"]
+mod program;
+
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -1796,16 +1799,13 @@ fn attach_ends_quietly_when_the_far_window_stops_reading() {
 /// A variable left in a shell names no launch but one of this program.
 #[test]
 fn a_launch_of_another_program_is_not_obeyed() {
-    use std::os::unix::fs::PermissionsExt;
     let scratch = Scratch::new("stale");
     let said = scratch.0.join("said");
     let launcher = scratch.0.join("launcher");
-    std::fs::write(
+    program::program(
         &launcher,
-        format!("#!/bin/sh\ntouch {}\nexit 7\n", said.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch {}\nexit 7\n", said.display()),
+    );
     let (ours, theirs) = UnixStream::pair().unwrap();
     let mut child = Command::new(PROGRAM)
         .arg("attach")
@@ -1831,20 +1831,17 @@ fn a_launch_of_another_program_is_not_obeyed() {
 /// and not the one that goes with the window.
 #[test]
 fn a_broker_comes_by_the_launch_that_started_the_window() {
-    use std::os::unix::fs::PermissionsExt;
     let scratch = Scratch::new("launcher");
     let said = scratch.0.join("said");
     std::fs::create_dir(scratch.0.join("lib")).unwrap();
     let launcher = scratch.0.join("lib/launcher");
-    std::fs::write(
+    program::program(
         &launcher,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$0 $* $XDG_RUNTIME_DIR $PWD\" > {}\nexec {PROGRAM} \"$@\"\n",
             said.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     std::os::unix::fs::symlink(PROGRAM, scratch.0.join("lib/td-agent")).unwrap();
     let (ours, theirs) = UnixStream::pair().unwrap();
     let mut child = Command::new(PROGRAM)

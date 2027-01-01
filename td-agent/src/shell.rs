@@ -1168,6 +1168,30 @@ mod tests {
         assert!(Sed::default().argv().unwrap_err().contains("empty"));
     }
 
+    /// The scripts the tests write run at once, whatever other threads are
+    /// starting meanwhile.
+    #[test]
+    fn a_written_script_runs_while_other_threads_start_programs() {
+        let dir = td_fs::TempDir::new("td-agent-script").unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = Command::new("true").status();
+                    }
+                });
+            }
+            let ran = (0..200).find_map(|number| {
+                let script = dir.path().join(number.to_string());
+                crate::program::program(&script, "#!/bin/sh\n");
+                Command::new(&script).status().err()
+            });
+            done.store(true, Ordering::Relaxed);
+            assert!(ran.is_none(), "{ran:?}");
+        });
+    }
+
     /// td-txt is run under the applet's name, with the mapped argv: a
     /// stand-in that prints both shows it.
     #[test]
@@ -1181,29 +1205,7 @@ mod tests {
         let dir = _dir_cleanup.join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let stand_in = dir.join("td-txt");
-        std::fs::write(&stand_in, "#!/bin/sh\necho \"$0\"; printf '<%s>' \"$@\"\n").unwrap();
-        let mut mode = std::fs::metadata(&stand_in).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
-        std::fs::set_permissions(&stand_in, mode).unwrap();
-        // A sibling test forking while the write above was open hands its
-        // child that descriptor until the child execs, and exec refuses a
-        // file open for writing (ETXTBSY). No later fork can copy it, so
-        // once one exec succeeds the stand-in stays runnable.
-        let since = Instant::now();
-        loop {
-            match std::process::Command::new(&stand_in).output() {
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
-                        && since.elapsed() < Duration::from_secs(10) =>
-                {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                other => {
-                    other.unwrap();
-                    break;
-                }
-            }
-        }
+        crate::program::program(&stand_in, "#!/bin/sh\necho \"$0\"; printf '<%s>' \"$@\"\n");
         let never = AtomicBool::new(false);
         let grep = Grep {
             pattern: "x".into(),

@@ -15,6 +15,9 @@
 
 use super::*;
 
+#[path = "program.rs"]
+mod program;
+
 use td_agent::store::{parse_log, Kind};
 use td_test_compositor::{remaining, write_until, Compositor, Controls};
 use td_ui::control::{frame, Decoder};
@@ -270,7 +273,6 @@ fn wait<T>(agent: &AgentProcess, what: &str, mut ready: impl FnMut() -> Option<T
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
 fn a_window_over_ssh_works_on_the_far_side_and_comes_back_when_its_link_fails() {
-    use std::os::unix::fs::PermissionsExt;
     let compositor_directory = Directory::in_memory("td-agent-process");
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
     let client_directory = Directory::in_memory("td-agent-process");
@@ -294,9 +296,9 @@ fn a_window_over_ssh_works_on_the_far_side_and_comes_back_when_its_link_fails() 
         (pid.parse::<u32>().unwrap(), !args.contains("BatchMode=yes"))
     };
     let ssh = bin.join("ssh");
-    std::fs::write(
+    program::program(
         &ssh,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              if [ -e '{down}' ]; then echo 'ssh: no route to host' >&2; exit 255; fi\n\
              echo \"$$ $*\" >> '{tries}'\n\
@@ -308,9 +310,7 @@ fn a_window_over_ssh_works_on_the_far_side_and_comes_back_when_its_link_fails() 
             far = far.display(),
             program = env!("CARGO_BIN_EXE_td-agent"),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut agent = AgentProcess::launch_with(
         &client_directory,
         &compositor.display(),
