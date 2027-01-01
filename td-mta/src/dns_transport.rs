@@ -95,6 +95,16 @@ fn io(error: std::io::Error) -> Error {
         _ => error.into(),
     }
 }
+/// What one call moved, or `None` if a signal or a stop of the process cut it
+/// short before it moved anything. Calls with a timeout are not restarted by
+/// the kernel, so the caller asks again, within its budget.
+fn moved(result: std::io::Result<usize>) -> Result<Option<usize>, Error> {
+    match result {
+        Ok(size) => Ok(Some(size)),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+        Err(e) => Err(io(e)),
+    }
+}
 
 /// The caller admits the configured numeric resolver and supplies a question
 /// with an unpredictable ID. No ambient resolver, cache or TLS identity change.
@@ -179,13 +189,17 @@ pub(crate) fn exchange_with<T>(
         512
     };
     for _ in 0..MAX_DATAGRAMS {
-        socket
-            .set_read_timeout(Some(budget.while_current(current)?))
-            .map_err(io)?;
-        budget.io(udp_bytes + 1)?;
-        let result = socket.recv(packet.get_mut(..udp_bytes + 1).ok_or(Error::Capacity)?);
-        budget.while_current(current)?;
-        let size = result.map_err(io)?;
+        let size = loop {
+            socket
+                .set_read_timeout(Some(budget.while_current(current)?))
+                .map_err(io)?;
+            budget.io(udp_bytes + 1)?;
+            let result = socket.recv(packet.get_mut(..udp_bytes + 1).ok_or(Error::Capacity)?);
+            budget.while_current(current)?;
+            if let Some(size) = moved(result)? {
+                break size;
+            }
+        };
         if size > udp_bytes {
             return Err(Error::Dns);
         }
@@ -238,7 +252,9 @@ fn tcp<T>(
         budget.io(bytes.len())?;
         let result = socket.write(bytes);
         budget.while_current(current)?;
-        let size = result.map_err(io)?;
+        let Some(size) = moved(result)? else {
+            continue;
+        };
         if size == 0 || size > bytes.len() {
             return Err(Error::Dns);
         }
@@ -273,7 +289,9 @@ fn receive(
         budget.io(bytes.len())?;
         let result = socket.read(bytes);
         budget.while_current(current)?;
-        let size = result.map_err(io)?;
+        let Some(size) = moved(result)? else {
+            continue;
+        };
         if size == 0 || size > bytes.len() {
             return Err(Error::Dns);
         }
@@ -518,6 +536,17 @@ mod tests {
                 );
             });
         }
+    }
+    #[test]
+    fn only_an_interrupted_call_is_made_again() {
+        assert_eq!(moved(Ok(0)), Ok(Some(0)));
+        assert_eq!(moved(Ok(7)), Ok(Some(7)));
+        assert_eq!(moved(Err(ErrorKind::Interrupted.into())), Ok(None));
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            assert_eq!(moved(Err(kind.into())), Err(Error::Deadline));
+        }
+        let reset = moved(Err(ErrorKind::ConnectionReset.into()));
+        assert!(matches!(reset, Err(Error::Io { .. })));
     }
     #[test]
     fn tcp_body_read_retains_original_job_and_meter_deadlines() {
