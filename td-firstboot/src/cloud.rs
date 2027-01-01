@@ -576,7 +576,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -606,11 +606,53 @@ mod tests {
         assert_eq!(detect(dir.path()), Some(Cloud::Gce));
     }
 
-    /// A loopback service answering each request by `answer`, which sees
-    /// the request head and body; it hands back what it was asked.
-    fn answering(
+    /// One request's head and body, or nothing where the client hung up.
+    fn heard(stream: &mut TcpStream) -> Option<(String, String)> {
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        let mut more = |request: &mut Vec<u8>| {
+            let read = stream.read(&mut buffer).ok().filter(|read| *read > 0)?;
+            request.extend_from_slice(&buffer[..read]);
+            Some(())
+        };
+        let end = loop {
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            more(&mut request)?;
+        };
+        let head = String::from_utf8(request[..end].to_vec()).unwrap();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .map_or(0, |length| length.trim().parse().unwrap());
+        while request.len() < end + length {
+            more(&mut request)?;
+        }
+        let body = String::from_utf8(request[end..end + length].to_vec()).unwrap();
+        Some((head, body))
+    }
+
+    /// Whether the client took the whole answer: one that hung up before,
+    /// its attempt over on a busy machine, leaves an error on the socket.
+    fn told(stream: &mut TcpStream, status: &str, reply: &str) -> bool {
+        let answer = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{reply}",
+            reply.len()
+        );
+        stream.write_all(answer.as_bytes()).is_ok()
+            && matches!(stream.read(&mut [0]), Ok(0))
+            && matches!(stream.take_error(), Ok(None))
+    }
+
+    /// A loopback service that gives `responses` answers: the statuses in
+    /// `first` one by one, then what `answer` says to the request head and
+    /// body. As a real service, it goes on after a client that hung up, and
+    /// that request is not among those it hands back.
+    fn answering_after(
+        first: &'static [&'static str],
         responses: usize,
-        answer: fn(&str, &str) -> (&'static str, String),
+        answer: impl Fn(&str, &str) -> (&'static str, String) + Send + 'static,
     ) -> (SocketAddrV4, std::thread::JoinHandle<Vec<(String, String)>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
@@ -618,39 +660,50 @@ mod tests {
         };
         let server = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for _ in 0..responses {
+            while seen.len() < responses {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0; 4096];
-                let end = loop {
-                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break end + 4;
-                    }
-                    let read = stream.read(&mut buffer).unwrap();
-                    request.extend_from_slice(&buffer[..read]);
+                let Some((head, body)) = heard(&mut stream) else {
+                    continue;
                 };
-                let head = String::from_utf8(request[..end].to_vec()).unwrap();
-                let length = head
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Content-Length: "))
-                    .map_or(0, |length| length.trim().parse().unwrap());
-                while request.len() < end + length {
-                    let read = stream.read(&mut buffer).unwrap();
-                    request.extend_from_slice(&buffer[..read]);
+                let (status, reply) = match first.get(seen.len()) {
+                    Some(status) => (*status, String::new()),
+                    None => answer(&head, &body),
+                };
+                if told(&mut stream, status, &reply) {
+                    seen.push((head.lines().next().unwrap().to_owned(), body));
                 }
-                let body = String::from_utf8(request[end..end + length].to_vec()).unwrap();
-                let (status, reply) = answer(&head, &body);
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{reply}",
-                    reply.len()
-                )
-                .unwrap();
-                seen.push((head.lines().next().unwrap().to_owned(), body));
             }
             seen
         });
         (address, server)
+    }
+
+    fn answering(
+        responses: usize,
+        answer: impl Fn(&str, &str) -> (&'static str, String) + Send + 'static,
+    ) -> (SocketAddrV4, std::thread::JoinHandle<Vec<(String, String)>>) {
+        answering_after(&[], responses, answer)
+    }
+
+    #[test]
+    fn the_test_service_goes_on_after_a_client_that_hung_up() {
+        let (hung_up, over) = std::sync::mpsc::channel();
+        let (address, server) = answering(1, move |head, _| {
+            if head.contains("/late ") {
+                over.recv().unwrap();
+            }
+            ("200 OK", "here".into())
+        });
+        let ask = |path, millis| {
+            let attempt = Duration::from_millis(millis);
+            http::request(address, "GET", path, &[], b"", attempt)
+        };
+        drop(TcpStream::connect(address).unwrap());
+        assert!(ask("/late", 50).is_err());
+        hung_up.send(()).unwrap();
+        assert_eq!(ask("/next", 60_000).unwrap().body, b"here");
+        let seen = server.join().unwrap();
+        assert_eq!(seen, [("GET /next HTTP/1.1".into(), String::new())]);
     }
 
     fn azure_imds(head: &str, _: &str) -> (&'static str, String) {
@@ -671,20 +724,9 @@ mod tests {
         }
     }
 
-    /// `azure_imds`, but unavailable and then without the computer name
-    /// while it settles.
-    fn settling_imds(head: &str, body: &str) -> (&'static str, String) {
-        static ASKED: AtomicUsize = AtomicUsize::new(0);
-        match ASKED.fetch_add(1, Ordering::SeqCst) {
-            0 => ("410 Gone", String::new()),
-            1 => ("404 Not Found", String::new()),
-            _ => azure_imds(head, body),
-        }
-    }
-
     #[test]
     fn a_settling_azure_imds_is_asked_again_for_the_computer_name() {
-        let (address, server) = answering(6, settling_imds);
+        let (address, server) = answering_after(&["410 Gone", "404 Not Found"], 6, azure_imds);
         let asked = azure(address, soon()).unwrap();
         assert_eq!(asked.hostname.unwrap().name(), "td-vm");
         assert_eq!(asked.keys, [format!("{KEY} azure")]);
@@ -835,21 +877,32 @@ mod tests {
         }
     }
 
+    /// The requests after the hostname are answered past the deadline it met.
     #[test]
     fn a_late_gce_hostname_leaves_time_for_the_keys() {
-        let (address, server) = answering(6, |head, _| {
-            if head.contains("/instance/hostname ") {
-                std::thread::sleep(Duration::from_millis(500));
-            } else if head.contains(OS_LOGIN) {
-                std::thread::sleep(Duration::from_millis(1100));
-            }
-            gce_keys(head, "", "")
-        });
         let admission = allocation::Alloc::UNLIMITED;
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        let asked = gce(&admission, address, deadline, "ada", NOW).unwrap();
-        assert_eq!(asked.keys.len(), 2);
-        assert_eq!(server.join().unwrap().len(), 6);
+        let mut wait = Duration::from_millis(250);
+        loop {
+            let deadline = Instant::now() + wait;
+            let (address, server) = answering(6, move |head, _| {
+                if head.contains(OS_LOGIN) {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+                gce_keys(head, "", "")
+            });
+            match gce(&admission, address, deadline, "ada", NOW) {
+                Ok(asked) => {
+                    assert_eq!(asked.keys.len(), 2);
+                    assert_eq!(server.join().unwrap().len(), 6);
+                    return;
+                }
+                // This machine was too busy for a hostname by then.
+                Err(error) if error.contains("/instance/hostname") => wait *= 2,
+                Err(error) => panic!("{error}"),
+            }
+            // Past it the deadline would be the hostname's own.
+            assert!(wait < AFTER_FIRST, "no hostname");
+        }
     }
 
     #[test]
@@ -1038,71 +1091,42 @@ mod tests {
         Instant::now() + Duration::from_secs(20)
     }
 
-    /// A loopback IMDSv2 that refuses any GET without its token, and is
-    /// unavailable for its first request.
-    fn serve(responses: usize) -> (SocketAddrV4, std::thread::JoinHandle<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
-            panic!("an IPv4 listener has an IPv4 address");
-        };
-        let server = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            for _ in 0..responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let read = stream.read(&mut buffer).unwrap();
-                    request.extend_from_slice(&buffer[..read]);
-                }
-                let request = String::from_utf8(request).unwrap();
-                let line = request.lines().next().unwrap().to_owned();
-                let authorized = request.contains("\r\nX-aws-ec2-metadata-token: t0k\r\n");
-                let (status, body) = match line.as_str() {
-                    _ if seen.is_empty() => ("503 Service Unavailable", String::new()),
-                    "PUT /latest/api/token HTTP/1.1"
-                        if request.contains("X-aws-ec2-metadata-token-ttl-seconds: ") =>
-                    {
-                        ("200 OK", "t0k".to_owned())
-                    }
-                    _ if !authorized => ("401 Unauthorized", String::new()),
-                    "GET /latest/meta-data/local-hostname HTTP/1.1" => {
-                        ("200 OK", "ip-10-0-0-5.ec2.internal".to_owned())
-                    }
-                    "GET /latest/meta-data/public-keys/ HTTP/1.1" => {
-                        ("200 OK", "0=mine\n1=rsa".to_owned())
-                    }
-                    "GET /latest/meta-data/public-keys/0/openssh-key HTTP/1.1" => {
-                        ("200 OK", format!("{KEY} mine\n"))
-                    }
-                    "GET /latest/meta-data/public-keys/1/openssh-key HTTP/1.1" => {
-                        ("200 OK", "ssh-rsa AAAAB3NzaC1yc2E= rsa\n".to_owned())
-                    }
-                    _ => ("404 Not Found", String::new()),
-                };
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-                seen.push(line);
+    /// A loopback IMDSv2 that refuses any GET without its token.
+    fn imdsv2(head: &str, _: &str) -> (&'static str, String) {
+        let authorized = head.contains("\r\nX-aws-ec2-metadata-token: t0k\r\n");
+        match head.lines().next().unwrap() {
+            "PUT /latest/api/token HTTP/1.1"
+                if head.contains("X-aws-ec2-metadata-token-ttl-seconds: ") =>
+            {
+                ("200 OK", "t0k".to_owned())
             }
-            seen
-        });
-        (address, server)
+            _ if !authorized => ("401 Unauthorized", String::new()),
+            "GET /latest/meta-data/local-hostname HTTP/1.1" => {
+                ("200 OK", "ip-10-0-0-5.ec2.internal".to_owned())
+            }
+            "GET /latest/meta-data/public-keys/ HTTP/1.1" => ("200 OK", "0=mine\n1=rsa".to_owned()),
+            "GET /latest/meta-data/public-keys/0/openssh-key HTTP/1.1" => {
+                ("200 OK", format!("{KEY} mine\n"))
+            }
+            "GET /latest/meta-data/public-keys/1/openssh-key HTTP/1.1" => {
+                ("200 OK", "ssh-rsa AAAAB3NzaC1yc2E= rsa\n".to_owned())
+            }
+            _ => ("404 Not Found", String::new()),
+        }
     }
 
     #[test]
     fn imdsv2_gives_the_hostname_and_every_key_pair() {
-        let (address, server) = serve(6);
+        let (address, server) = answering_after(&["503 Service Unavailable"], 6, imdsv2);
         let asked = ec2(address, soon()).unwrap();
         assert_eq!(asked.hostname.unwrap().name(), "ip-10-0-0-5");
         assert_eq!(asked.keys, [format!("{KEY} mine")]);
         assert_eq!(asked.skipped, ["1 key(s) other than plain ssh-ed25519"]);
         let seen = server.join().unwrap();
         // The unavailable first answer was retried.
-        assert_eq!(seen[..2], ["PUT /latest/api/token HTTP/1.1"; 2]);
+        assert!(seen[..2]
+            .iter()
+            .all(|(line, _)| line == "PUT /latest/api/token HTTP/1.1"));
         assert_eq!(seen.len(), 6);
     }
 
