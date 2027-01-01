@@ -1549,7 +1549,8 @@ fn arrive(
                         &sheets.slots,
                         styling,
                         &told.styles,
-                        came + sheets.wait,
+                        came,
+                        sheets.wait,
                         stopped,
                     )?
                 }

@@ -40,7 +40,7 @@ pub const SERVICE_WORKERS: usize = 12;
 const _: () = assert!(crate::app::MAX_WORKERS + MAX_SUBRESOURCES <= SERVICE_WORKERS);
 const _: () =
     assert!(crate::app::MAX_WORKERS + crate::app::MAX_SAVES + SCRIPT_SLOTS <= SERVICE_WORKERS);
-/// How long after its reply a page waits for its sheets.
+/// One wait per page, from the reply or the first scripted snapshot.
 pub const STYLE_WAIT: Duration = Duration::from_secs(3);
 /// How often a waiting page looks at its stop flag and for a free slot.
 pub const TICK: Duration = Duration::from_millis(20);
@@ -544,7 +544,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
         .map_err(drop)
 }
 
-/// The page `styling` once its sheets have settled, or once `deadline`
+/// The page `styling` once its sheets have settled, or once the deadline
 /// passes with those that came by then; none once `stopped`, the page
 /// let go on the render thread. Its sheets are fetched as slots free
 /// until the deadline, each handed to the render thread as it comes so
@@ -562,7 +562,8 @@ pub fn gather(
     slots: &Slots,
     styling: Styling,
     waiting: &std::sync::mpsc::Sender<()>,
-    deadline: Instant,
+    received: Instant,
+    wait: Duration,
     stopped: &AtomicBool,
 ) -> Option<Document> {
     let mut styling = styling;
@@ -570,11 +571,19 @@ pub fn gather(
         scripts::gather(
             blocking, tally, fetcher, cookies, slots, page, queue, encoding, stopped,
         );
-        match renderer.styles(styling, Default::default(), Instant::now() >= deadline)? {
+        match renderer.styles(styling, Default::default(), wait.is_zero())? {
             Made::Document(document) => return Some(document),
             Made::Styles(next) => styling = next,
         }
     }
+    // Inline-only startup ran in the first render job. Both paths
+    // determine the permitted sheet list only at the scripted snapshot.
+    let start = if styling.sheet_policy().is_some() {
+        Instant::now()
+    } else {
+        received
+    };
+    let deadline = start.checked_add(wait).unwrap_or(start);
     if Instant::now() < deadline && styling.wanted().is_some() {
         let _ = waiting.send(());
     }

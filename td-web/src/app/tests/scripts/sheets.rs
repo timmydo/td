@@ -19,6 +19,76 @@ fn styled(site: Table) -> (App, Arc<Table>) {
 }
 
 #[test]
+fn script_startup_cannot_spend_the_wait_for_the_first_stylesheet() {
+    const EXTERNAL:&str="<link rel=stylesheet href='/theme.css'><p>click</p><p class=hidden>extra</p><script src='/main.js'></script>";
+    for (html, script, wait, expected) in [
+        (INLINE, true, subresource::STYLE_WAIT, &[THEME][..]),
+        (EXTERNAL, true, subresource::STYLE_WAIT, &[MAIN, THEME][..]),
+        (INLINE, true, Duration::ZERO, &[][..]),
+        (EXTERNAL, true, Duration::ZERO, &[MAIN][..]),
+        (INLINE, false, subresource::STYLE_WAIT, &[][..]),
+    ] {
+        let site = Arc::new(
+            Table::default()
+                .page(THEME, CSS, HIDDEN)
+                .page(MAIN, JS, "1"),
+        );
+        let mut app = app_over(site.clone());
+        let grant = script.then(|| {
+            app.storage
+                .grant(
+                    app.renderer.budget(),
+                    &mut app.tab,
+                    &app.cookies,
+                    app.clock.epoch,
+                )
+                .unwrap()
+        });
+        let stopped = Arc::new(AtomicBool::new(false));
+        let made = app
+            .renderer
+            .navigated_as(
+                app.renderer.budget(),
+                Url::parse(HERE).unwrap(),
+                200,
+                (Some("text/html"), None, false, grant),
+                html.as_bytes().to_vec(),
+                app.want(),
+                document::Delivery::default(),
+                &stopped,
+            )
+            .unwrap()
+            .ok()
+            .unwrap();
+        let Made::Styles(styling) = made else {
+            panic!("expected sheet collection")
+        };
+        // Model a first snapshot arriving after the reply's original deadline.
+        let came = Instant::now() - subresource::STYLE_WAIT - Duration::from_secs(1);
+        let (waiting, notification) = mpsc::channel();
+        app.current.doc = subresource::gather(
+            &app.blocking,
+            &Tally::new(&app.window_budget).unwrap(),
+            &app.fetcher,
+            &app.cookies,
+            &app.renderer,
+            &app.slots,
+            styling,
+            &waiting,
+            came,
+            wait,
+            &stopped,
+        )
+        .unwrap();
+        assert_eq!(app.current.doc.script.is_some(), script);
+        assert_eq!(site.urls(), expected);
+        let expect = expected.contains(&THEME);
+        assert_eq!(notification.try_recv().is_ok(), expect);
+        assert_eq!(!page_text(&app).contains("extra"), expect);
+    }
+}
+
+#[test]
 fn startup_uses_the_first_snapshot_and_keeps_styles_across_edits() {
     let html = "<link rel=stylesheet id=unused href='/absent.css'>
         <link rel=stylesheet href='/theme.css'><p id=t>pending</p>

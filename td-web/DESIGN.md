@@ -3164,8 +3164,9 @@ elements also require no effective style directive. This includes style
 text set by startup scripts. Skip all data URLs. Every hop is HTTPS
 and uses public reach and stylesheet blocking. Require a 200 response,
 no Content-Range and one explicit text/css type. Use the stylesheet
-count and byte limits below and the original STYLE_WAIT deadline,
-including time already spent on script.
+count and byte limits below. Start the single STYLE_WAIT interval when
+the first scripted snapshot returns its sheet list to the fetch thread.
+Startup may have changed both the base and the requested sheets.
 
 A link with an `integrity` value needs one that
 `subresource::integrity` reads (SHA-256, SHA-384 or SHA-512); without
@@ -4771,7 +4772,7 @@ holds its exchange with the origin to; and before each hop it looks
 whether its page has gone on without it, stopped, styled or past its
 wait, and asks no further hop if so. So the worst a hostile page can do
 is hold all eight slots, and so eight of the service's workers, until
-its own `STYLE_WAIT` has passed, 3 s after its reply, plus whatever a
+its own `STYLE_WAIT` has passed (below, "Waiting"), plus whatever a
 name lookup takes, which no deadline bounds (the service's recorded
 gap), the resolver's own timeouts aside. A sheet's fetch waits that out
 with its slot, as the client's reply wait lets it: given its slot back
@@ -4859,8 +4860,10 @@ jobs and does not drop it: stopped, it hands the page to the render
 thread to drop, as every let-go goes (above, "Handover"), held when the
 lane is full and dropped on the fetch thread only past `PENDING` of
 those. Meanwhile the page shown stays and the status row says `loading
-styles of` the URL. At `STYLE_WAIT` (3 s) after the reply came to the
-fetch thread, or once every sheet has settled, the render thread styles
+styles of` the URL. `STYLE_WAIT` (3 s) starts when the reply reaches
+the fetch thread, or on a scripted page when that thread receives the
+first snapshot's sheet list. All sheets, imports and redirects share
+that deadline. At the deadline or once every sheet has settled, the render thread styles
 the page with the sheets that came, in their order; one later, or never
 asked for want of a slot, is not applied, the status row says `N style
 sheets did not come in time; Ctrl+R asks again`, and a reload, a
