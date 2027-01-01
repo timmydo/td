@@ -192,6 +192,9 @@ pub struct Pipe {
     broken: AtomicBool,
     /// Calls' and cancels' frames waiting for their turn.
     urgent: AtomicUsize,
+    /// Links' frames given so far.
+    #[cfg(test)]
+    links: AtomicUsize,
     deadline: Duration,
 }
 
@@ -205,6 +208,8 @@ impl Pipe {
             writer: Mutex::new(Box::new(writer)),
             broken: AtomicBool::new(false),
             urgent: AtomicUsize::new(0),
+            #[cfg(test)]
+            links: AtomicUsize::new(0),
             deadline,
         })
     }
@@ -226,6 +231,8 @@ impl Pipe {
     pub fn link(&self, bytes: &[u8]) -> io::Result<()> {
         let framed = frame::encode(bytes)?;
         let began = Instant::now();
+        #[cfg(test)]
+        self.links.fetch_add(1, Ordering::AcqRel);
         loop {
             if self.broken.load(Ordering::Acquire) {
                 return Err(stopped());
@@ -1332,20 +1339,24 @@ mod tests {
             let written = pipe.frame(&vec![0u8; frame::MAX_FRAME]);
             let _ = said.send((written.is_err(), began.elapsed()));
         });
-        let (failed, took) = outcome.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (failed, took) = outcome.recv_timeout(Duration::from_secs(60)).unwrap();
         done.store(true, Ordering::Release);
         assert!(failed);
-        assert!(took < Duration::from_secs(2), "{took:?}");
+        // At the reader's pace the frame would take more than an hour.
+        assert!(took < Duration::from_secs(30), "{took:?}");
     }
 
-    /// Writes each frame whole once given a turn, recording them in order.
+    /// Writes each frame whole once given a turn, recording them in order,
+    /// and says when it begins to wait for one.
     struct Gate {
         written: Arc<Mutex<Vec<Vec<u8>>>>,
+        waiting: mpsc::Sender<()>,
         turns: Receiver<()>,
     }
 
     impl Write for Gate {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let _ = self.waiting.send(());
             self.turns
                 .recv()
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
@@ -1364,13 +1375,22 @@ mod tests {
     fn a_calls_frame_goes_before_links_waiting() {
         let written = Arc::new(Mutex::new(Vec::new()));
         let (turn, turns) = mpsc::channel();
+        let (waiting, writing) = mpsc::channel();
         let pipe = Pipe::new(
             Gate {
                 written: Arc::clone(&written),
+                waiting,
                 turns,
             },
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         );
+        let until = |what: &str, holds: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !holds() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::yield_now();
+            }
+        };
         let spawn = |pipe: &Arc<Pipe>, bytes: &'static [u8], call: bool| {
             let pipe = Arc::clone(pipe);
             std::thread::spawn(move || {
@@ -1382,13 +1402,18 @@ mod tests {
             })
         };
         let mut threads = vec![spawn(&pipe, b"first", false)];
-        std::thread::sleep(Duration::from_millis(50));
+        // It holds the writer, so whatever comes now waits.
+        writing.recv_timeout(Duration::from_secs(30)).unwrap();
         for _ in 0..4 {
             threads.push(spawn(&pipe, b"link", false));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        until("the links never came", &|| {
+            pipe.links.load(Ordering::Acquire) == 5
+        });
         threads.push(spawn(&pipe, b"call", true));
-        std::thread::sleep(Duration::from_millis(50));
+        until("the call never came", &|| {
+            pipe.urgent.load(Ordering::Acquire) == 1
+        });
         for _ in 0..6 {
             turn.send(()).unwrap();
         }
@@ -1409,6 +1434,7 @@ mod tests {
         let pipe = Pipe::new(
             Gate {
                 written: Arc::new(Mutex::new(Vec::new())),
+                waiting: mpsc::channel().0,
                 turns,
             },
             Duration::from_millis(200),
