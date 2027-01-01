@@ -811,7 +811,8 @@ build lock, then `lane=`, zero-based, and `at=`, its start in
 milliseconds from that of the lanes. A reused one has only `from=` and the
 start of the commit whose check passed it. A `recipe-check` entry's KEY
 is its memo key and its DETAIL its `setup`, `key`, `lock`, `build` and
-`test` seconds, which td-recipe-eval prints on a `[td-check-forge]` line. A `preflight` entry times one
+`test` seconds, which td-recipe-eval prints on a `[td-check-forge]` line,
+and `jobs=`, the compiler jobs it was granted. A `preflight` entry times one
 preflight step. `phase` entries time `ready` as a whole, the check
 targets (beside the preflights or after them), stage0 and evaluator
 placement, the cold placement, `recipe-rs`, the warm step, the
@@ -839,10 +840,15 @@ and the malformed ones, such as the one a process writes for an answer whose
 fields break these rules; of a run file over 8 MiB, all that follows counts
 as one. A manifest that omits something is no whole account of its run.
 
-A `said` line holds the last 16 KiB of what the failed step of that KIND
-and NAME wrote. A recipe check's is half from each of its two streams where
-the run streams its log, as a worker's does, and else the end of both, with
-standard output last.
+A `said` line holds at most 16 KiB of what the failed step of that KIND
+and NAME wrote: its last, or, where it wrote more and libtest names failed
+tests in it, what each of them printed (from `---- NAME stdout ----` to the
+next) and then the end, with the list of their names and the program that
+failed. The tests share what the end, of at most 4 KiB, leaves, by their
+number but at least 1 KiB each. Of a longer one the middle is left out, and
+of more tests than have room the later ones, and the text says so. A recipe
+check's is half from each of its two streams where the run streams its log,
+as a worker's does, and else the end of both, with standard output last.
 TEXT is escaped as Rust writes a string, so that it is ASCII on one line,
 with `\u{fffd}` for what is not UTF-8. The processes append these lines to
 `.td-build-cache/forge-manifest-said`, a file of their own, and they get
@@ -851,7 +857,8 @@ missing is not counted in OMITTED. A line whose KIND is none of the above,
 whose NAME breaks the rules for a field, whose TEXT is longer than the 128
 KiB that 16 KiB can take escaped, or which has other than these four fields
 is not copied: code under check can write that file too. A failed preflight
-step that is no Cargo command has none.
+step that runs Cargo commands has none once one of them failed, as that one
+has its own; any other, such as `net-test`, has one.
 
 Where the time went shows in three places. The end of `ready`'s output,
 and so of the report's log, carries a `forge timings` summary: each

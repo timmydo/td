@@ -186,7 +186,86 @@ pub(crate) fn record(root: &Path, entry: &Entry<'_>) {
     }
 }
 
-/// Keep the end of what a failed step wrote, for the entry of that kind and
+/// Of what `said` keeps, the most for what follows the failed tests' output:
+/// the list of their names and the program that ended so.
+const CLOSING: usize = LAST_OUTPUT / 4;
+/// The least room for one test's output before others are left out.
+const TEST_OUTPUT: usize = 1024;
+/// Room for a line that says what is left out.
+const LEFT_OUT: usize = 64;
+
+/// The line that libtest writes above what a failed test printed.
+fn names_test(line: &[u8]) -> bool {
+    line.strip_suffix(b"\r")
+        .unwrap_or(line)
+        .strip_prefix(b"---- ")
+        .and_then(|line| line.strip_suffix(b" stdout ----"))
+        .is_some_and(|name| !name.is_empty())
+}
+
+/// Where each line of `text` that `wanted` takes begins.
+fn lines_at(text: &[u8], wanted: fn(&[u8]) -> bool) -> impl Iterator<Item = usize> + '_ {
+    let mut next = 0;
+    text.split(|b| *b == b'\n').filter_map(move |line| {
+        let at = next;
+        next += line.len() + 1;
+        wanted(line).then_some(at)
+    })
+}
+
+/// The part of a failed step's output that the manifest keeps, at most
+/// `LAST_OUTPUT` bytes: its end, or, where there is more and tests failed,
+/// what each of them printed and then the end. Other tests, programs they
+/// started and other steps write between, so the end alone can lack it.
+fn kept(admission: &Alloc, output: &[u8], out: &mut Vec<u8>) -> std::io::Result<()> {
+    let end = |text: &'_ [u8], most: usize| text.len().saturating_sub(most);
+    let mut add = |text: Option<&[u8]>| {
+        allocation::extend_from_slice_in(admission, out, text.unwrap_or_default())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))
+    };
+    let tests = lines_at(output, names_test).count();
+    let last = lines_at(output, names_test).last();
+    let Some(last) = last.filter(|_| output.len() > LAST_OUTPUT) else {
+        return add(output.get(end(output, LAST_OUTPUT)..));
+    };
+    // The list of names follows the last of them.
+    let tail = output.get(last..).unwrap_or_default();
+    let list = lines_at(tail, |line| line.trim_ascii_end() == b"failures:").last();
+    let over = list.map_or(output.len(), |at| last + at);
+    let closing = output.get(over..).unwrap_or_default();
+    let closing = closing.get(end(closing, CLOSING)..).unwrap_or_default();
+    let mut room = LAST_OUTPUT - LEFT_OUT - closing.len();
+    let ends = lines_at(output, names_test).skip(1).chain([over]);
+    for (nth, (from, to)) in lines_at(output, names_test).zip(ends).enumerate() {
+        let text = output.get(from..to).unwrap_or_default();
+        let share = (room / (tests - nth)).max(TEST_OUTPUT);
+        let used = text.len().min(share);
+        if used > room {
+            let mut buf = [0; LEFT_OUT];
+            let more = format_args!("[{} more failed tests' output left out]\n", tests - nth);
+            add(allocation::format_into(&mut buf, more)
+                .ok()
+                .map(str::as_bytes))?;
+            break;
+        }
+        room -= used;
+        if used == text.len() {
+            add(Some(text))?;
+            continue;
+        }
+        let half = (used - LEFT_OUT) / 2;
+        let mut buf = [0; LEFT_OUT];
+        let cut = format_args!("\n[{} bytes left out]\n", text.len() - 2 * half);
+        add(text.get(..half))?;
+        add(allocation::format_into(&mut buf, cut)
+            .ok()
+            .map(str::as_bytes))?;
+        add(text.get(end(text, half)..))?;
+    }
+    add(Some(closing))
+}
+
+/// Keep what `kept` takes of a failed step's output, for the entry of that kind and
 /// name. Best effort, as `record`.
 pub(crate) fn said(root: &Path, kind: Kind, name: &str, output: &[u8]) {
     if active() {
@@ -291,13 +370,12 @@ fn said_line(admission: &Alloc, kind: Kind, name: &str, output: &[u8]) -> std::i
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let oom = |_| std::io::Error::from(std::io::ErrorKind::OutOfMemory);
-    let end = output
-        .get(output.len().saturating_sub(LAST_OUTPUT)..)
-        .unwrap_or_default();
+    let mut text = Vec::new();
+    kept(admission, output, &mut text)?;
     let kind = word(KINDS, kind);
     let mut line =
         allocation::format_in(admission, format_args!("said\t{kind}\t{name}\t")).map_err(oom)?;
-    for part in end.utf8_chunks() {
+    for part in text.utf8_chunks() {
         let text = part.valid().escape_default();
         let lost = match part.invalid() {
             [] => "",
@@ -1124,6 +1202,58 @@ mod tests {
         let line = line.strip_suffix('\n').unwrap();
         assert!(said_ok(line.as_bytes()));
         assert!(!said_ok(format!("{line}x").as_bytes()));
+    }
+
+    /// As libtest writes it, with what other programs write among it.
+    #[test]
+    fn what_failed_tests_printed_is_kept_before_the_end() {
+        let keep = |output: &str| {
+            let mut out = Vec::new();
+            kept(&Alloc::UNLIMITED, output.as_bytes(), &mut out).unwrap();
+            assert!(out.len() <= LAST_OUTPUT, "{}", out.len());
+            String::from_utf8(out).unwrap()
+        };
+        let noise = "error: test failed, to rerun pass `--lib`\n".repeat(1000);
+        let one = "---- a::one stdout ----\n\nthread 'a::one' panicked at a.rs:1:2:\nleft: 1\n\n";
+        let closing =
+            "\nfailures:\n    a::one\n    b\n\ntest result: FAILED. 1 passed; 2 failed\n\n\
+                       error: test failed, to rerun pass `--test x`\n";
+        let whole = |two: &str| format!("{noise}\nfailures:\n\n{one}{two}{closing}");
+        // A short output stays whole.
+        let short = format!("before\nfailures:\n\n{one}{closing}");
+        assert_eq!(keep(&short), short);
+        assert_eq!(
+            keep(&format!("{noise}{one}{closing}")),
+            format!("{one}{closing}")
+        );
+        // What a test printed can look like the list, and can be long.
+        let two = format!(
+            "---- b stdout ----\nfailures:\n{}\nthread 'b' panicked at b.rs:3:4:\nwhy\n",
+            "x".repeat(LAST_OUTPUT)
+        );
+        let text = keep(&whole(&two));
+        assert!(text.starts_with(&format!("{one}---- b stdout ----\nfailures:\nxx")));
+        assert!(text.contains(" bytes left out]\nxx"), "{text}");
+        assert!(text.ends_with(&format!(
+            "\nthread 'b' panicked at b.rs:3:4:\nwhy\n{closing}"
+        )));
+        assert!(text.len() > LAST_OUTPUT - 2 * LEFT_OUT);
+        // So many that some have no room, which it says.
+        let many: String = (0..100)
+            .map(|n| format!("---- t{n} stdout ----\n{}\nend {n}\n", "y".repeat(3000)))
+            .collect();
+        let text = keep(&whole(&many));
+        assert!(text.starts_with(one) && text.ends_with(closing));
+        assert!(text.contains("end 0\n") && !text.contains("end 50\n"));
+        let left = (0..100)
+            .filter(|n| !text.contains(&format!("---- t{n} stdout")))
+            .count();
+        let more = format!("[{left} more failed tests' output left out]\n");
+        assert!(text.contains(&more), "{text}");
+        // Without the list, as of a program that was killed, and without tests.
+        assert_eq!(keep(&format!("{noise}{one}")), one);
+        let text = keep(&noise);
+        assert!(text.len() == LAST_OUTPUT && noise.ends_with(&text));
     }
 
     /// Code under check can write the run file.

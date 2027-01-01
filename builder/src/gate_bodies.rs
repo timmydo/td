@@ -2187,13 +2187,15 @@ fn capture_check_output(
     }
 }
 /// One recipe check's answer for the forge manifest: its outcome as this
-/// gate judged it, and the memo key and phase times its forge line gave.
+/// gate judged it, the memo key and phase times its forge line gave, and the
+/// compiler jobs it was granted.
 fn record_recipe_check(
     root: &Path,
     spec: &str,
     index: usize,
     done: Result<&FinishedCheck, &String>,
     took: std::time::Duration,
+    jobs: usize,
 ) {
     use crate::forge_manifest::Answer;
     let mut name = [0; 256];
@@ -2212,7 +2214,9 @@ fn record_recipe_check(
         .ok()
         .and_then(|d| d.forge.as_ref())
         .map(CapturedLine::text);
-    let (key, detail) = forge_line_fields(line.unwrap_or_default());
+    let (key, times) = forge_line_fields(line.unwrap_or_default());
+    let mut detail = [0; 512];
+    let detail = with_jobs(times, jobs, &mut detail);
     let passed = match answer {
         Answer::Pass => Some(true),
         Answer::Fail => Some(false),
@@ -2239,6 +2243,14 @@ fn record_recipe_check(
         let kind = crate::forge_manifest::Kind::RecipeCheck;
         crate::forge_manifest::said(root, kind, name, output);
     }
+}
+
+/// The phase words and the jobs, or what there is if that is too long.
+fn with_jobs<'a>(times: Option<&'a str>, jobs: usize, buf: &'a mut [u8]) -> Option<&'a str> {
+    let (words, space) = times.map_or(("", ""), |times| (times, " "));
+    td_engine::allocation::format_into(buf, format_args!("{words}{space}jobs={jobs}"))
+        .ok()
+        .or(times)
 }
 
 /// `memo=KEY setup=1.2 ...` as the key and the phase words.
@@ -2574,7 +2586,7 @@ fn run_recipe_checks_concurrently(
             let _held = pen.lock().unwrap_or_else(|e| e.into_inner());
             report_finished_check(spec, *index, done.as_ref(), took);
         }
-        record_recipe_check(root, spec, *index, done.as_ref(), took);
+        record_recipe_check(root, spec, *index, done.as_ref(), took, granted);
         // Only the VERDICT and its wall time are kept. The output has
         // been printed, and 26 checks' captured logs held to the end of
         // the gate is exactly the memory the slot pool's admission is
@@ -4126,6 +4138,14 @@ mod tests {
         assert_eq!(forge_line_fields("memo="), (None, None));
         assert_eq!(forge_line_fields(""), (None, None));
         assert_eq!(forge_line_fields("key=abc"), (None, None));
+        let mut buf = [0; 24];
+        let times = Some("setup=1.0 build=40.1");
+        assert_eq!(with_jobs(None, 4, &mut buf), Some("jobs=4"));
+        assert_eq!(
+            with_jobs(Some("build=2.0"), 12, &mut buf),
+            Some("build=2.0 jobs=12")
+        );
+        assert_eq!(with_jobs(times, 12, &mut buf), times);
     }
 
     #[test]

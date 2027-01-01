@@ -4224,16 +4224,39 @@ fn self_check_command(root: &Path, selection: &Selection, changed: &[String]) ->
     Some(cmd)
 }
 
-fn run_shell(root: &Path, script: &str) -> i32 {
-    Command::new("sh")
+/// Run a preflight that is a shell line. Of one that fails, a forge run keeps
+/// what it wrote.
+fn run_shell(admission: &allocation::Alloc, root: &Path, name: &str, script: &str) -> i32 {
+    let mut shell = Command::new("sh");
+    shell
         .env_remove(crate::check_timing::ID_ENV)
         .arg("-c")
         .arg(script)
-        .current_dir(root)
-        .status()
-        .ok()
-        .and_then(|s| s.code())
-        .unwrap_or(1)
+        .current_dir(root);
+    if !(crate::forge_manifest::active() && crate::host_bin::forge_live_log()) {
+        let status = shell.status().ok();
+        return status.and_then(|s| s.code()).unwrap_or(1);
+    }
+    let mut log = std::io::stdout();
+    match crate::host_bin::live_joined(admission, &mut shell, &mut log, true) {
+        Ok(run) if run.status.success() => 0,
+        Ok(run) => {
+            let kind = crate::forge_manifest::Kind::Preflight;
+            crate::forge_manifest::said(root, kind, name, &run.stdout);
+            run.status.code().unwrap_or(1)
+        }
+        Err(e) => refused(root, name, &e),
+    }
+}
+
+/// Say why the preflight `name` failed before it ran anything.
+fn refused(root: &Path, name: &str, why: &dyn std::fmt::Display) -> i32 {
+    eprintln!("affected-checks: {why}");
+    let admission = &allocation::Alloc::UNLIMITED;
+    let why = allocation::format_in(admission, format_args!("affected-checks: {why}\n"));
+    let kind = crate::forge_manifest::Kind::Preflight;
+    crate::forge_manifest::said(root, kind, name, why.unwrap_or_default().as_bytes());
+    1
 }
 
 /// Run the cargo commands as one group per manifest — the workspace's and
@@ -6098,7 +6121,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "1d29f97c848f1bfd1977736e009c86d3b581f220c5284b49e19c6ba37845dd7d";
+    "a5eeb95f677cbe24c059fcbf360e155ff3aa3127d6d56b480fd1b3d96cd66512";
 
 /// The host digests a preflight verdict is held under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -8076,29 +8099,26 @@ pub(crate) fn run_preflight(
 ) -> i32 {
     if matches!(name, "cargo-test" | "net-test") {
         if let Err(e) = crate::allocation_guard::check(root) {
-            eprintln!("affected-checks: {e}");
-            return 1;
+            return refused(root, name, &e);
         }
     }
 
     match name {
-        "shell-syntax" => run_shell(root, SHELL_SYNTAX),
-        "start-bootstrap" => run_shell(root, "sh tests/start.sh"),
-        "host-run-entry" => run_shell(root, "sh tests/host-run.sh"),
-        "heal-revert" => run_shell(root, "sh tests/heal-revert.sh"),
+        "shell-syntax" => run_shell(admission, root, name, SHELL_SYNTAX),
+        "start-bootstrap" => run_shell(admission, root, name, "sh tests/start.sh"),
+        "host-run-entry" => run_shell(admission, root, name, "sh tests/host-run.sh"),
+        "heal-revert" => run_shell(admission, root, name, "sh tests/heal-revert.sh"),
         "cargo-test" => {
             // Every lock is checked even for a narrowed command list.
             let locks = match dependency_free_locks(root) {
                 Ok(locks) => locks,
                 Err(e) => {
-                    eprintln!("affected-checks: {e}");
-                    return 1;
+                    return refused(root, name, &e);
                 }
             };
             for (lock, members) in locks {
                 if let Err(e) = assert_dependency_free(root, &lock, &members) {
-                    eprintln!("affected-checks: {e}");
-                    return 1;
+                    return refused(root, name, &e);
                 }
             }
             let commands = if changed.is_empty() {
@@ -8109,24 +8129,19 @@ pub(crate) fn run_preflight(
             let cmds = match commands {
                 Ok(cmds) => cmds,
                 Err(e) => {
-                    eprintln!("affected-checks: {}", error_text(&e));
-                    return 1;
+                    return refused(root, name, &error_text(&e));
                 }
             };
             if cmds.iter().any(CargoLeg::crypto) {
                 if let Err(e) = crate::check_loop::host_crypto_crates(root) {
-                    eprintln!("affected-checks: {e}");
-                    return 1;
+                    return refused(root, name, &e);
                 }
             }
             run_cargo_groups(admission, root, &cmds, beside)
         }
         "format" | "net-test" => match gate_command(admission, name == "net-test") {
-            Ok(cmd) => run_shell(root, &cmd),
-            Err(e) => {
-                eprintln!("affected-checks: {e}");
-                1
-            }
+            Ok(cmd) => run_shell(admission, root, name, &cmd),
+            Err(e) => refused(root, name, &e),
         },
         // The dispatcher's own self-test — run IN-PROCESS (the shell oracle is gone,
         // and this binary IS the dispatcher), so no `td-builder` re-resolution.
@@ -8140,6 +8155,12 @@ pub(crate) fn run_preflight(
                 0
             } else {
                 eprintln!("affected-checks self-test: {} failure(s)", failures.len());
+                let mut said = String::new();
+                for f in &failures {
+                    let _ = allocation::write_fmt_in(admission, &mut said, format_args!("{f}\n"));
+                }
+                let kind = crate::forge_manifest::Kind::Preflight;
+                crate::forge_manifest::said(root, kind, name, said.as_bytes());
                 1
             }
         }
@@ -8151,7 +8172,9 @@ pub(crate) fn run_preflight(
         // preflight. It reds naming the stale key/row; regenerate with
         // `td-recipe-eval local-source-roster > seed/local-source-roster.txt`.
         "local-source-roster" => run_shell(
+            admission,
             root,
+            name,
             "cargo run --release --frozen --quiet --manifest-path recipes/Cargo.toml \
              --bin td-recipe-eval -- local-source-roster --check",
         ),
@@ -12161,6 +12184,44 @@ mod tests {
         let mut full = std::fs::OpenOptions::new().write(true).open("/dev/full")?;
         assert!(crate::host_bin::live_cargo(&admission, &mut command, &mut full, false).is_err());
         Ok(())
+    }
+
+    /// The network suite and the other preflights that are no Cargo step.
+    #[test]
+    fn a_failed_preflight_keeps_what_it_wrote() {
+        const CHILD: &str = "TD_TEST_FORGE_PREFLIGHT";
+        if std::env::var_os(CHILD).is_some() {
+            let root = crate::test_temp::TempDir::new("forge-preflight").unwrap();
+            crate::forge_manifest::reset(&root).unwrap();
+            let admission = &allocation::Alloc::UNLIMITED;
+            let run = |script: &str| run_shell(admission, &root, "net-test", script);
+            assert_eq!(run("echo fine"), 0);
+            assert_eq!(run("echo first; echo second >&2; exit 7"), 7);
+            assert_eq!(run("kill -9 $$"), 1);
+            assert_eq!(refused(&root, "cargo-test", &"why"), 1);
+            let said = root.join(".td-build-cache/forge-manifest-said");
+            assert_eq!(
+                std::fs::read_to_string(said).unwrap(),
+                "said\tpreflight\tnet-test\tfirst\\nsecond\\n\n\
+                 said\tpreflight\tnet-test\t\n\
+                 said\tpreflight\tcargo-test\taffected-checks: why\\n\n"
+            );
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "affected::tests::a_failed_preflight_keeps_what_it_wrote",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TD_CHECK_FORGE_LIVE_LOG", "1")
+            .env(td_engine::exit::CHECK_FORGE_ENV, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(log.contains("fine\nfirst\nsecond\n"), "{log}");
     }
 
     #[test]
