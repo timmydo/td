@@ -483,7 +483,7 @@
             throw new BadReceiver("Expected event options");
         const s={
             type,bubbles:!!options.bubbles,cancelable:!!options.cancelable,composed:!!options.composed,
-            ui:null,custom,detail:custom ? options.detail ?? null : null,
+            ui:null,report:null,custom,detail:custom ? options.detail ?? null : null,
             target:null,current:null,phase:0,path:null,trusted:false,
             cancelled:false,passive:false,stop:false,immediate:false
         };
@@ -536,6 +536,46 @@
 
     Object.setPrototypeOf(CustomEvent.prototype,Event.prototype);
     Object.setPrototypeOf(CustomEvent,Event);
+
+    const wellFormed=String.prototype.toWellFormed;
+    function errorFields(event) {
+        const fields=eventState(event).report;
+        if(!fields) throw new BadReceiver("Expected an error event");
+        return fields;
+    }
+    class ErrorEvent {
+        constructor(type) {
+            const options=initEvent(this,arguments,false);
+            const colno=options.colno>>>0, error=options.error, filename=options.filename;
+            const file=filename===undefined?"":apply(wellFormed,string(filename),[]);
+            const lineno=options.lineno>>>0, message=options.message;
+            eventState(this).report={__proto__:null,colno,lineno,filename:file,
+                error:error===undefined?null:error,message:message===undefined?"":string(message)};
+        }
+        get message(){return errorFields(this).message;}
+        get filename(){return errorFields(this).filename;}
+        get lineno(){return errorFields(this).lineno;}
+        get colno(){return errorFields(this).colno;}
+        get error(){return errorFields(this).error;}
+    }
+    setPrototype(ErrorEvent.prototype,Event.prototype);
+    setPrototype(ErrorEvent,Event);
+
+    let reporting=false;
+    window.reportError=({
+        reportError(value) {
+            if((this??window)!==window || !arguments.length) throw new BadReceiver("Expected an error");
+            if(reporting) {native("error");return;}
+            reporting=true;
+            try {
+                let message="Script error.";
+                try {message=stringify(value);} catch {}
+                const event=new ErrorEvent("error",{__proto__:null,message,cancelable:true});
+                errorFields(event).error=value;
+                if(!dispatch(window,event,true)) native("error");
+            } finally {reporting=false;}
+        }
+    }).reportError;
 
     // Like CustomEvent these are base constructors, even when the public
     // prototype chain is changed. Only the browser calls dispatch with trust.
@@ -2995,7 +3035,7 @@
     }
     Object.setPrototypeOf(window,EventTarget.prototype);
     for(const [name,value] of [["Attr",Attr],["NamedNodeMap",NamedNodeMap],
-                               ["MutationObserver",MutationObserver],["MutationRecord",MutationRecord],["EventTarget",EventTarget],["Event",Event],["CustomEvent",CustomEvent]]) {
+                               ["MutationObserver",MutationObserver],["MutationRecord",MutationRecord],["EventTarget",EventTarget],["Event",Event],["CustomEvent",CustomEvent],["ErrorEvent",ErrorEvent]]) {
         define(window,name,{value,writable:true,configurable:true});
     }
     for (const object of [Event,Event.prototype]) {
@@ -3381,7 +3421,13 @@
                 try {
                     const f=p.callback;
                     if(p.handler) {
-                        if(typeof f==="function" && apply(f,current,[event])===false && e.cancelable) e.cancelled=true;
+                        if(typeof f==="function") {
+                            const d=e.report;
+                            if(current===window && e.type==="error" && d) {
+                                if(apply(f,current,[d.message,d.filename,d.lineno,d.colno,d.error])===true && e.cancelable)
+                                    e.cancelled=true;
+                            } else if(apply(f,current,[event])===false && e.cancelable) e.cancelled=true;
+                        }
                     } else if(typeof f==="function") apply(f,current,[event]);
                     else apply(f.handleEvent,f,[event]);
                 } catch(error) {

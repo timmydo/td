@@ -1982,8 +1982,18 @@ keeps that position. Primitives, including strings, deactivate the
 handler. Non-callable objects remain inert. A function returning
 false cancels a cancelable event. These properties do not compile
 attribute text, grant user activation or turn uncaught exceptions
-into error events. The binding supports ordinary Event values only
-for resource errors.
+into error events. Resource errors still use ordinary Event values.
+
+[Window.reportError](https://html.spec.whatwg.org/multipage/webappapis.html#dom-reporterror)
+dispatches a trusted cancelable ErrorEvent at the window synchronously.
+It carries the original value, its string conversion (or "Script error."
+if that throws), an empty filename and zero coordinates. While reporting,
+a nested report counts as a page error without dispatching again.
+Otherwise count the report only if the event was not canceled. For an
+ErrorEvent of type error at the window, the onerror handler receives
+message, filename, line, column and the value. Returning true cancels
+it. Ordinary listeners receive the event. A constructed ErrorEvent can
+supply all five fields and dispatches without trust.
 
 ## Window requests
 

@@ -1,6 +1,88 @@
 use super::*;
 
 #[test]
+fn reported_errors_reach_the_window_and_support_legacy_cancellation() {
+    let mut p = page("<body></body>", false);
+    run(
+        &mut p,
+        r#"
+        let seen,order="";
+        const problem=new TypeError("optional feature");
+        window.addEventListener("error",event=>{
+            seen=event;
+            if(event.error!==problem || event.target!==window || event.currentTarget!==window ||
+               !(event instanceof ErrorEvent) || !(event instanceof Event) ||
+               !event.isTrusted || !event.cancelable ||event.bubbles||event.composed)throw 1;
+            order+="l";
+        },{once:true});
+        document.body.onerror=function(message,file,line,column,value){
+            if(this!==window||arguments.length!==5||message!==seen.message||
+               file!==""||line!==0||column!==0||value!==problem)throw 2;
+            order+="h";
+            return true;
+        };
+        const report=reportError;
+        if(report(problem)!==undefined||!seen.defaultPrevented||seen.currentTarget!==null||
+            !seen.message.includes("optional feature")||order!=="lh")throw 3;
+        window.onerror=null;
+        try{throw problem}catch(e){reportError(e)}
+        for(const f of [()=>report(),()=>report.call(document,problem),()=>new report(problem)]) {
+            try{f();throw 4}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+    "#,
+    );
+    assert_eq!(p.listener_errors(), 1);
+}
+
+#[test]
+fn error_events_keep_the_payload_and_ordinary_resource_errors_use_one_argument() {
+    let mut p = page("<body></body>", false);
+    run(
+        &mut p,
+        r#"
+        const problem={},e=new ErrorEvent("error",{message:7,error:problem,filename:"x\ud800",lineno:-1,colno:4.8,cancelable:true});
+        if(e.isTrusted||e.message!=="7"||e.filename!=="x\ufffd"||e.lineno!==4294967295||
+           e.colno!==4||e.error!==problem||new ErrorEvent("x").error!==null)throw 1;
+        let count=0;
+        window.onerror=function(message,file,line,col,error){
+            if(arguments.length===5&&message==="7"&&error===problem)count++;
+            if(arguments.length===1&&message.type==="error")count++;
+            return false;
+        };
+        if(!window.dispatchEvent(e)||window.dispatchEvent(new Event("error",{cancelable:true}))||count!==2)throw 2;
+        try{Object.getOwnPropertyDescriptor(ErrorEvent.prototype,"error").get.call(new Event("x"));throw 3}
+        catch(error){if(!(error instanceof TypeError))throw error}
+        try{new ErrorEvent();throw 4}catch(error){if(!(error instanceof TypeError))throw error}
+    "#,
+    );
+    assert_eq!(p.listener_errors(), 0);
+}
+
+#[test]
+fn nested_reports_are_counted_without_recursing_or_losing_later_reports() {
+    let mut p = page("", false);
+    run(
+        &mut p,
+        r#"
+        const hostile={toString(){reportError("conversion");throw 1}};
+        let calls=0;
+        window.addEventListener("error",e=>{
+            calls++;
+            if(calls===1) {
+                if(!e.message||e.error!==hostile)throw 2;
+                reportError("listener");
+            } else if(e.error!==undefined)throw 3;
+            e.preventDefault();
+        });
+        reportError(hostile);
+        reportError(undefined);
+        if(calls!==2)throw 4;
+    "#,
+    );
+    assert_eq!(p.listener_errors(), 2);
+}
+
+#[test]
 fn custom_events_keep_the_path_through_listener_edits() {
     let mut p = page("<main><button>publish</button></main>", false);
     run(
