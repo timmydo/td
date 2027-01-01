@@ -1115,8 +1115,10 @@ tail /var/log/svc/forge-worker.log /var/log/svc/forge-reviewer.log
 ```
 
 `skipped` means that nothing runs: it is not set up, or it was stopped.
-A unit whose setup is broken shows its `failures`, says why in its log and
-is tried again within five minutes. A worker with a slot that needs you
+A worker whose setup is broken shows its `failures`, says why in its log and
+is tried again within five minutes. A reviewer whose setup is broken is tried
+again within a minute while its unit runs; `td-forge reviewer status` says when
+it last ended by itself, and the log why. A worker with a slot that needs you
 keeps running: `td-forge worker status` says that a slot is blocked until
 a person acts, and the log says which and why.
 
@@ -1150,8 +1152,8 @@ that opens it, once you allow that on the card that asks. Both use the
 machine's name as `ssh` on your side knows it, so give it that name:
 
 - as the label of its key when you add it, the last word below, which is
-  enough for the units above. With one label for both keys, the worker and
-  the reviewer of a machine share a row;
+  enough for the units above. With one label for all its keys, the worker and
+  the reviewers of a machine share a row;
 - or when you start the program by hand:
   `td-forge worker serve --machine box2`,
   `td-forge reviewer serve ~/.config/td-reviewer --machine box2`, both with
@@ -1665,7 +1667,8 @@ After the CLI failed on two different pushes in a row the reviewer takes no
 more work, and the forge's **Devboxes** page says **Needs you** beside it
 ([why](DESIGN.md#when-the-reviewer-needs-you)). `td-forge reviewer status`
 there shows what the CLI said last. Mostly its login ran out: start the CLI
-yourself, sign in, and run `td-forge reviewer enable`. The service need not
+yourself, sign in, and run `td-forge reviewer enable`, with the name of the
+reviewer if it [has one](#several-reviewers-on-one-machine). The service need not
 be stopped for that. For a reviewer in a td-sandbox, sign in with
 `td-sandbox shell reviewer` and run `enable` outside. Ask again for a review
 that shows as failed.
@@ -1740,6 +1743,89 @@ configuration, disable the reviewer, wait until `status` says `off`, edit
 `~/.config/td-reviewer/reviewer.conf.off` in the sandbox and enable it. To
 give a devbox's reviewer back its setup without a sandbox, delete
 `~/.config/td-reviewer/sandbox.off` of your own home.
+
+### Several reviewers on one machine
+
+One machine can review with more than one agent's CLI, each with its own
+login, key, model and `parallel`. The reviewer that you set up above goes on
+as it is, and has no name. Give each further one a name of your choice for
+this machine, here `codex`. The forge knows it by the NAME of its key, which
+no other reviewer may share:
+
+```sh
+ssh operator add-key reviewer NAME ssh-ed25519 BASE64 box2
+```
+
+With the same label, the last word, both are in one row of the **Devboxes**
+page, each with its own state.
+
+On a devbox, make the key as `~/.ssh/forge-review-codex`, sign the CLI in and
+write its configuration in a directory of its own:
+
+```sh
+mkdir -m 700 ~/.config/td-reviewers
+mkdir -m 700 ~/.config/td-reviewers/codex
+cat > ~/.config/td-reviewers/codex/reviewer.conf <<'END'
+forge td-git@FORGE
+project td.git
+key /HOME/.ssh/forge-review-codex
+builder /HOME/.local/lib/td-reviewer/td-builder
+command codex exec --dangerously-bypass-approvals-and-sandbox --ephemeral --model {model} --config model_reasoning_effort=high {prompt}
+state .codex
+model MODEL
+effort high
+END
+td-forge reviewer check ~/.config/td-reviewers/codex
+td-forge reviewer enable codex
+```
+
+A service that runs already starts a `reviewer.conf` within a second of
+seeing it; to have it wait, write `reviewer.conf.off` and `enable` it.
+
+On a desktop, give it a td-sandbox of its own, made and filled as in
+[Serve reviews from a desktop](#serve-reviews-from-a-desktop) under another
+name, such as `reviewer-codex`, also with the runtime `native-glibc` and the
+network `host`. Inside, the configuration is
+`~/.config/td-reviewer/reviewer.conf` as there, with the `command`, `state`,
+`model` and `effort` from above: a sandbox has one reviewer, without a name.
+Then, outside:
+
+```sh
+td-forge reviewer enable codex --sandbox reviewer-codex
+```
+
+`enable`, `disable` and `status` with a name are for that reviewer alone;
+`enable` and `disable` without one are for the reviewer without a name.
+`td-forge reviewer status` shows all of them. One that fails, needs you or is
+off leaves the others as they are. To give a reviewer up, disable it, wait
+until its `status` says `off`, delete its directory and remove its key from
+the forge.
+
+Each runs its own reviews beside the others', so the memory of all of them
+has to fit ([how much one takes](#serve-reviews-from-a-devbox)).
+
+What of the Codex example is **not tried**: nobody has signed in to Codex for
+a review, so no review by it has run, neither on a devbox nor in a td-sandbox.
+Its options are from OpenAI's documentation of
+[`codex exec`](https://learn.chatgpt.com/docs/non-interactive-mode) and of
+[its flags](https://learn.chatgpt.com/docs/developer-commands?surface=cli),
+and not from a run of it:
+
+- `codex exec PROMPT` writes its progress to standard error and its last
+  message alone to standard output, which is what the reviewer reads.
+- `--dangerously-bypass-approvals-and-sandbox` turns off Codex's own sandbox,
+  which the reviewer's stands in for; whether Codex's would start inside that
+  one is unknown. `--ephemeral` keeps no session files.
+- `model_reasoning_effort` is a key of its configuration. A word of `command`
+  is replaced only if it is `{effort}` as a whole, so the effort stands there
+  once more.
+- It keeps its login and settings in `~/.codex`, or in the system's keyring
+  if its configuration says so, which the reviewer's sandbox does not reach.
+  `codex login --device-auth` signs in without a browser on the machine.
+
+Put the name of a model that your account has for MODEL. `check` says whether
+the program starts in the sandbox as the one file that it sees of it;
+`td-forge reviewer serve DIR once` is the first real try.
 
 ## Approve and land
 

@@ -1912,9 +1912,9 @@ in the primary user's home enables outbound check work
 ([worker lifecycle](../td-forge/DESIGN.md#desktop-worker)).
 Its `forge-reviewer` runs `td-forge reviewer serve` the same way
 ([the reviewer as a service](../td-forge/DESIGN.md#the-reviewer-as-a-service)).
-It also follows workspace-intake, which starts the td-sandbox that the
-reviewer has on a desktop. The edge is ordering only: without an intake
-the reviewer fails and is tried again.
+It also follows workspace-intake, which starts the td-sandboxes that the
+reviewers have on a desktop. The edge is ordering only: without an intake
+such a reviewer fails and is tried again.
 A server's table has the same two units. Both carry the
 devbox marker's `condition-path=`, so any other server skips them. They
 require td-firstboot alone and follow devbox-keys and healthwatch, so

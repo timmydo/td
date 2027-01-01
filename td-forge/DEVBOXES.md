@@ -262,7 +262,7 @@ account, after the network, the other devbox units and boot health:
 | Unit | Command | Setup it looks for |
 | --- | --- | --- |
 | `forge-worker` | `td-forge worker serve` | the enabled profile in `~/.td-forge-worker` ([DESIGN.md](DESIGN.md#desktop-worker)) |
-| `forge-reviewer` | `td-forge reviewer serve` | `~/.config/td-reviewer/reviewer.conf` or `sandbox` ([DESIGN.md](DESIGN.md#the-reviewer-as-a-service)) |
+| `forge-reviewer` | `td-forge reviewer serve` | `reviewer.conf` or `sandbox` in `~/.config/td-reviewer` or a directory of `~/.config/td-reviewers` ([DESIGN.md](DESIGN.md#the-reviewer-as-a-service)) |
 
 A unit that finds none exits with success and stays idle, without a
 process, a retry or an effect on boot health. `td-forge worker enable`
@@ -274,9 +274,12 @@ backoff, from 100 ms up to five minutes. Without the marker td-svc skips
 both units and refuses to activate them.
 
 One process serves from each setup, the reviewer's also several reviews at
-once if its setup says so (`parallel`), without a second key or setup. A
-unit that finds a copy started by hand waits, and takes over when that one
-ends.
+once if its setup says so (`parallel`), without a second key or setup. The
+account can have several reviewers, each with a setup and a key of its own
+([DESIGN.md](DESIGN.md#several-reviewers-on-one-machine)). The reviewer's unit
+keeps a process for each that is on, and starts one that fails again within a
+minute without ending the others. A unit that finds a copy started by hand
+waits, and takes over when that one ends.
 
 A unit's processes have what a login of the account has: its groups, so
 `/dev/kvm` too ("KVM"), its limits and umask. They differ in two things.

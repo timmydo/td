@@ -141,7 +141,7 @@ fn reporter(
         ))?,
     }
     if needs_you {
-        page.text("<p>It takes no reviews: its agent's program failed on two different pushes, one after the other. Most often it has to sign in again. <code>td-forge reviewer status</code> on that machine says what the program said last. Once that is mended, <code>td-forge reviewer enable</code> lets it go on. No review was posted for them; one that shows as failed has to be asked for again.</p>")?;
+        page.text("<p>It takes no reviews: its agent's program failed on two different pushes, one after the other. Most often it has to sign in again. <code>td-forge reviewer status</code> on that machine shows each reviewer there and what its program said last. Once that is mended, <code>td-forge reviewer enable</code>, followed by its name there if it has one, lets it go on. No review was posted for them; one that shows as failed has to be asked for again.</p>")?;
     }
     page.text("<p>")?;
     let s = if key.running == 1 { "" } else { "s" };

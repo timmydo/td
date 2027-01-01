@@ -11,11 +11,11 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;
 mod sandbox;
+mod several;
 mod switch;
 pub(crate) use sandbox::child;
+use several::{Called, Who};
 
-/// Where `serve` alone looks for the account's setup, below its home.
-const OWN: &str = ".config/td-reviewer";
 /// Where user-installed tools put theirs, below the home. A service's
 /// `PATH` has the system's alone.
 const LOCAL_BIN: &str = ".local/bin";
@@ -646,7 +646,7 @@ impl Reviewer<'_> {
                     left = 2;
                     if !std::mem::replace(&mut said, true) {
                         eprintln!(
-                            "td-forge reviewer: {}: the forge has no room or time for the review, \
+                            "{Who}: {}: the forge has no room or time for the review, \
                              it is kept and handed in again",
                             offer.topic.escape_debug()
                         );
@@ -667,15 +667,8 @@ impl Reviewer<'_> {
     /// Keep a line for `reviewer status`, with its time. Without it the work
     /// goes on as ever.
     fn note(&self, name: &str, text: std::fmt::Arguments<'_>) {
-        let now = overrides::Utc(checks::timestamp_ms());
-        let mut line = [0; NOTE - 1];
-        let kept = format_into(&mut line, format_args!("{now} {text}\n"))
-            .map_err(|_| invalid())
-            .and_then(|line| {
-                td_fs::replace_cache(&directory(self.dir)?, name.as_ref(), line.as_bytes())
-            });
-        if let Err(e) = kept {
-            report(None, e.into());
+        if let Err(e) = note(self.dir, name, text) {
+            report(None, e);
         }
     }
 
@@ -694,7 +687,7 @@ impl Reviewer<'_> {
     /// for its end with how long it ran and the memory it took.
     fn review(&self, admission: &impl Reservations, offer: &Offer) -> Result<(), Failure> {
         let (topic, tip) = (offer.topic.escape_debug(), offer.tip);
-        eprintln!("td-forge reviewer: begins {topic} {tip}");
+        eprintln!("{Who}: begins {topic} {tip}");
         let started = Instant::now();
         let mut spent = Spent::default();
         let result = self.attempt(admission, offer, &mut spent);
@@ -705,7 +698,7 @@ impl Reviewer<'_> {
         };
         let (seconds, peak) = (started.elapsed().as_secs(), spent.peak >> 10);
         let took = format_args!("after {seconds} s, {peak} MiB at its peak");
-        eprintln!("td-forge reviewer: {word} {topic} {tip} {took}{why}");
+        eprintln!("{Who}: {word} {topic} {tip} {took}{why}");
         match &result {
             Ok(Some(_)) => self.note(REVIEWED_LAST, format_args!("{word} {topic} {tip} {took}")),
             Ok(None) => {}
@@ -777,7 +770,7 @@ impl Reviewer<'_> {
             let end = reply.get(used.saturating_sub(512)..).unwrap_or(reply);
             spent.failed(end);
             eprintln!(
-                "td-forge reviewer: {}: it ended: {}",
+                "{Who}: {}: it ended: {}",
                 offer.topic.escape_debug(),
                 end.escape_ascii()
             );
@@ -995,7 +988,7 @@ impl Reviewer<'_> {
                 continue;
             }
             if resting.take().is_some() {
-                eprintln!("td-forge reviewer: takes work again");
+                eprintln!("{Who}: takes work again");
             }
             if runs.iter().flatten().count() >= self.config.parallel {
                 std::thread::sleep(Duration::from_secs(1));
@@ -1085,8 +1078,8 @@ struct Resting {
 impl Resting {
     fn begin() -> Self {
         eprintln!(
-            "td-forge reviewer: takes no work and needs you: its CLI gave no verdict on two \
-             different pushes in a row. Mend that, then run `td-forge reviewer enable` or delete \
+            "{Who}: takes no work and needs you: its CLI gave no verdict on two \
+             different pushes in a row. Mend that, then run `td-forge reviewer enable{Called}` or delete \
              the file `{PAUSED}` of its directory"
         );
         Self {
@@ -1130,6 +1123,18 @@ fn later(wait: Duration) -> Duration {
     (wait * 2).clamp(Duration::from_secs(5), Duration::from_secs(60))
 }
 
+/// Keep a line for `reviewer status` in `dir`, with its time.
+fn note(dir: &Path, name: &str, text: std::fmt::Arguments<'_>) -> Result<(), Failure> {
+    let now = overrides::Utc(checks::timestamp_ms());
+    let mut line = [0; NOTE - 1];
+    let line = format_into(&mut line, format_args!("{now} {text}\n")).map_err(|_| invalid())?;
+    Ok(td_fs::replace_cache(
+        &directory(dir)?,
+        name.as_ref(),
+        line.as_bytes(),
+    )?)
+}
+
 fn forget(dir: &Path, name: &str) -> io::Result<()> {
     match fs::remove_file(ready::child_path(dir, name, &mut [0; 4096])?) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -1151,7 +1156,7 @@ fn rest(conf: &Path, time: Duration) {
 
 fn report(topic: Option<&str>, e: Failure) {
     let mut err = io::stderr().lock();
-    let _ = err.write_all(b"td-forge reviewer: ");
+    let _ = write!(err, "{Who}: ");
     if let Some(topic) = topic {
         let _ = write!(err, "{}: ", topic.escape_debug());
     }
@@ -1169,51 +1174,90 @@ const OPTIONS: &[&str] = &[
     "RemoteCommand=none",
 ];
 
-/// The `reviewer` commands. `reviewer serve [DIR [once]] [--machine NAME]`
-/// without DIR is a service: it has nothing to do where nobody turned it on,
-/// and waits while someone serves from the directory by hand.
+/// What `serve` and `check` are given.
+#[derive(Default)]
+struct Words {
+    dir: Option<OsString>,
+    once: Option<OsString>,
+    name: Option<OsString>,
+    known: Option<OsString>,
+    held: bool,
+    machine: Option<String>,
+}
+
+impl Words {
+    fn read(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<Self, Failure> {
+        let mut words = Self::default();
+        while let Some(word) = args.next() {
+            let (slot, value) = match word.to_str().filter(|_| op == "serve") {
+                Some("--machine") if words.machine.is_none() => {
+                    words.machine = Some(machine::named(args.next())?);
+                    continue;
+                }
+                Some("--held") if !words.held => {
+                    words.held = true;
+                    continue;
+                }
+                Some("--name") => (&mut words.name, args.next()),
+                Some("--as") => (&mut words.known, args.next()),
+                _ if words.dir.is_none() => (&mut words.dir, Some(word)),
+                _ => (&mut words.once, Some(word)),
+            };
+            if value.is_none() || std::mem::replace(slot, value).is_some() {
+                return Err(Failure::Usage);
+            }
+        }
+        // One of this account by its name, or any other by its directory.
+        let named = words.name.is_some();
+        if (words.dir.is_some() && named) || (!named && (words.known.is_some() || words.held)) {
+            return Err(Failure::Usage);
+        }
+        Ok(words)
+    }
+}
+
+/// The `reviewer` commands. `reviewer serve` without DIR is a service: it has
+/// nothing to do where nobody turned one on, and waits while someone serves
+/// from the directory by hand. It runs `serve --name NAME` for each reviewer,
+/// which serves that one alone; `--as` is what its log calls it, where that
+/// is another name, and with `--held` it ends once its input does.
 pub(crate) fn run(
     admission: &(impl Reservations + Sync),
     op: &str,
-    mut args: impl Iterator<Item = OsString>,
+    args: impl Iterator<Item = OsString>,
 ) -> Result<(), Failure> {
     if matches!(op, "enable" | "disable" | "status") {
-        let home = home()?.canonicalize()?;
-        let mut buf = [0; 4096];
-        return switch::run(op, &home, ready::child_path(&home, OWN, &mut buf)?, args);
+        return switch::run(admission, op, &home()?.canonicalize()?, args);
     }
-    let (mut dir, mut once, mut machine) = (None, None, None);
-    while let Some(word) = args.next() {
-        let slot = match (&dir, &once, &machine) {
-            (.., None) if op == "serve" && word == "--machine" => {
-                machine = Some(machine::named(args.next())?);
-                continue;
-            }
-            (None, None, None) => &mut dir,
-            (Some(_), None, None) => &mut once,
-            _ => return Err(Failure::Usage),
-        };
-        *slot = Some(word);
-    }
-    let service = dir.is_none();
-    let once = match (op, once.as_deref().map(arg).transpose()?) {
+    let words = Words::read(op, args)?;
+    let service = words.dir.is_none();
+    let once = match (op, words.once.as_deref().map(arg).transpose()?) {
         ("serve", None) => false,
         ("check", None) if !service => false,
         ("serve", Some("once")) => true,
         _ => return Err(Failure::Usage),
     };
+    let machine = words.machine.as_deref();
     let home = home()?.canonicalize()?;
-    let mut buf = [0; 4096];
-    let dir = match &dir {
-        Some(dir) => Path::new(dir),
-        None => ready::child_path(&home, OWN, &mut buf)?,
+    let dir = match (&words.dir, &words.name) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, None) => return several::serve(admission, &home, machine),
+        (None, Some(name)) => {
+            let name = several::name(arg(name)?)?;
+            let known = words.known.as_deref().map(arg).transpose()?;
+            several::speak_as(known.unwrap_or(name.as_str()))?;
+            PathBuf::from(several::place(&home, name.as_str(), &mut [0; 4096])?)
+        }
     };
-    match td_fs::check_private_dir(dir) {
+    match td_fs::check_private_dir(&dir) {
         Err(e) if service && e.kind() == io::ErrorKind::NotFound => return Ok(()),
         found => found?,
     }
     if service {
-        switch::enter(dir, machine.as_deref())?;
+        switch::enter(&dir, machine, words.held)?;
+        if words.held {
+            several::end_with_input()?;
+        }
     }
     let dir = dir.canonicalize()?;
     let lock = directory(&dir)?;
@@ -1221,7 +1265,7 @@ pub(crate) fn run(
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) if service => {
-                eprintln!("td-forge reviewer: waiting for the one that serves by hand");
+                eprintln!("{Who}: waiting for the one that serves by hand");
                 lock.lock()?;
             }
             Err(TryLockError::WouldBlock) => {
@@ -1236,7 +1280,7 @@ pub(crate) fn run(
     }
     with_setup(&home, &dir, CONF, |reviewer| match op {
         "check" => reviewer.check(admission),
-        _ => reviewer.serve(admission, once, machine.as_deref()),
+        _ => reviewer.serve(admission, once, machine),
     })
 }
 

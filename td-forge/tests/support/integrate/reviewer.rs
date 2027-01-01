@@ -863,7 +863,10 @@ fn a_person_turns_it_on_and_off_and_sees_how_it_is() {
         assert_eq!(runs.exists(), boxed);
         if boxed {
             let runs = fs::read_to_string(&runs).unwrap();
-            assert!(runs.contains("reviewer serve --machine box2\n"), "{runs}");
+            assert!(
+                runs.contains("reviewer serve --name default --held --machine box2\n"),
+                "{runs}"
+            );
             // A sandbox that is gone leaves it off all the same.
             fs::remove_file(bin.join("td-sandbox")).unwrap();
             script(&bin.join("td-sandbox"), "exit 1\n");
@@ -924,7 +927,7 @@ impl Boxes {
             &home.join("bin/td-sandbox"),
             &format!(
                 "home={}/$2\n[ -e \"$home\" ] && [ ! -e {}/down-$2 ] || exit 1\n\
-                 if read -r x; then exit 1; fi\n\
+                 case $* in *--held*) ;; *) if read -r x; then exit 1; fi;; esac\n\
                  shift 5\nHOME=$home exec {SERVER} reviewer \"$@\"\n",
                 home.display(),
                 home.display(),
@@ -1102,6 +1105,9 @@ fn it_is_not_turned_on_while_it_ends() {
     assert_eq!(broken, 2, "{text}");
     boxes.good(&["enable"]);
 }
+
+#[path = "reviewers.rs"]
+mod several;
 
 /// A branch of its own on main. Its commit is a second younger than any
 /// other's, so it is known from theirs.

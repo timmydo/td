@@ -279,7 +279,7 @@ impl Reviewer<'_> {
             let note = kept.get(..noted?).ok_or_else(invalid)?;
             spent.failed(note);
             eprintln!(
-                "td-forge reviewer: {}: its errors ended: {}",
+                "{Who}: {}: its errors ended: {}",
                 offer.topic.escape_debug(),
                 note.escape_ascii()
             );
