@@ -519,8 +519,8 @@ vendors [TARGET]` on the host and `td-feed consume vendors [TARGET]` in the
 guest. The default target is `system-x86-64`. Both use the checkout's existing
 `td-recipe-eval vendor-warm-args` roster; an unplannable declared vendor fails
 the roster instead of silently dropping that recipe. The same builder/evaluator
-prerequisite as source-pin resolution applies. The system closure includes
-vendor jobs for ripgrep and fd.
+prerequisite as source-pin resolution applies. Every current job uses a
+local crate and its own lock.
 
 Export publishes the jobs' root source archives as well as their locked
 registry archives. Source archives come from the existing source cache; a

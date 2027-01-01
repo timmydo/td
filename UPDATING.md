@@ -19,9 +19,8 @@ will separate a bump's red from one already there.
 
 | Class | Where it is pinned | How it moves |
 | --- | --- | --- |
-| Source tarballs, data and the pinned Rust crates | `recipes/src/source_pins.rs`, watched from `recipes/src/source_watches.rs` | [Source pins](#source-pins) |
+| Source tarballs and data | `recipes/src/source_pins.rs`, watched from `recipes/src/source_watches.rs` | [Source pins](#source-pins) |
 | The Rust toolchain (rustc, rust-std, Cargo, Clippy, rustfmt) | the five `rust-*-dist` source pins | [Rust toolchain](#rust-toolchain) |
-| Crate closures for fd and ripgrep | `recipes/locks/*/Cargo.lock` | with their crate pin ([Crate pins](#crate-pins)) |
 | The Debian build root: every C build tool, and the glibc and gcc-runtime td imports from it | `recipes/src/debian-root.lock` | [Debian build root](#debian-build-root) |
 | Test peers: Debian's OpenSSL, which td-tls is tested against, and Go, which compiles BoringSSL's test suite | `recipes/src/test-peers.lock` | [Debian build root](#debian-build-root) |
 | BoringSSL's test suite (`boringssl-suite-source`) | `recipes/src/source_pins.rs` | [Debian build root](#debian-build-root), step 4 |
@@ -71,8 +70,9 @@ It prints three sections, all of them by default:
   major. `--transitive` lists them. A candidate must be a semver release
   whose `rust_version` the pinned Rust toolchain meets. Semver-compatible is
   not a promise that `cargo update` takes it: a dependent's own requirement
-  can hold it back. `recipes/locks/*` are pinned crates' own published
-  locks, so they show counts and yanks only: they move with their pin.
+  can hold it back. The current locks contain only local packages. If
+  `recipes/locks/*` holds published locks, the check reports only counts
+  and yanks for them because they move with their pins.
 
 It exits 0 when everything is current, 3 when something is behind, and 1
 when a watch could not be answered (1 wins over 3). What no edit to that
@@ -86,9 +86,8 @@ is ported.
 
 Read a `-> NEW` as "upstream has released NEW", then decide:
 
-- A Git-tag watch (zlib, Nerd Fonts, Noto, the ripgrep
-  seed) can see a tag before its release tarball exists. Fetch the tarball
-  before trusting the tag.
+- A Git-tag watch (zlib, Nerd Fonts, Noto) can see a tag before its
+  release tarball exists. Fetch the tarball before trusting the tag.
 - Noto's watches read the source repository's `NotoSans-v` and
   `NotoSerif-v` tags, but its faces are pinned at the distribution
   repository (`notofonts/notofonts.github.io`) commit that published
@@ -143,7 +142,7 @@ and its licences, Noto's eight faces and their licence), per commit.
    | zlib | zlib.net's release line, and the GitHub release asset's digest |
    | crates.io | the version's `cksum` in the sparse index |
    | Rust | `xz_hash` in that date's `channel-rust-stable.toml` |
-   | GitHub release assets (Nerd Fonts, the ripgrep seed) | the asset's digest |
+   | GitHub release assets (Nerd Fonts) | the asset's digest |
 
    Where upstream publishes only a signature (tzdata), verify
    it with the maintainer's key, then hash the verified bytes. Where it
@@ -243,11 +242,11 @@ that is off, or one this kernel renamed, fails.
 
 ## Crate pins
 
-fd and ripgrep each pin a crates.io `.crate`. Each recipe builds against
-the crate's own published Cargo.lock, committed verbatim at
-`recipes/locks/<name>/Cargo.lock`. Bump the pin as above, then replace that
-lock with the one inside the new `.crate`. Nothing else edits it. Check the
-new release's MSRV against the pinned Rust toolchain.
+There are no crates.io pins. If one is approved, its recipe must build
+against the published `Cargo.lock`, committed verbatim at
+`recipes/locks/<name>/Cargo.lock`. On a bump, replace that lock with the
+one inside the new `.crate`. Check the new release's MSRV against the
+pinned Rust toolchain.
 
 ## Rust toolchain
 
@@ -387,15 +386,15 @@ ships, and is a reviewed decision of its own.
 
 # Rust dependency closures
 
-Every new crate name a lock gains is an external dependency under
+Every new upstream crate a lock gains is an external dependency under
 `AGENTS.md` principle 2: the commit calls it out and carries the owner's
-sign-off. That includes `recipes/locks/*`, verbatim as they are, so compare
-each lock's crate names before and after a bump and ask before pushing. A
-crate that landed without one gets it in a later commit naming the crate and
+sign-off. That includes any future `recipes/locks/*`. Compare each lock's
+crate names before and after a bump and ask before pushing. A crate that
+landed without sign-off gets it in a later commit naming the crate and
 the commit that added it.
 
-Only upstream recipes have external crates. The workspace, td-net and
-all roster crates have local dependencies only.
+All current Cargo targets, including the build tools and td-net, have
+only local dependencies.
 
 # Filter lists
 

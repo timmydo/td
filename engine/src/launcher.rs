@@ -540,7 +540,7 @@ mod tests {
     use super::*;
 
     fn declaration() -> LauncherDeclaration {
-        LauncherDeclaration::new("Ripgrep", &["ripgrep", "rg", "search", "text"]).unwrap()
+        LauncherDeclaration::new("Scan", &["scan", "sc", "search", "text"]).unwrap()
     }
 
     #[test]
@@ -550,15 +550,15 @@ mod tests {
             LauncherDeclaration::from_json(&declaration.to_json()).unwrap(),
             declaration
         );
-        let export = declaration.bind("ripgrep-seed").unwrap();
-        let text = "ripgrep-seed\tRipgrep\tripgrep rg search text\n";
+        let export = declaration.bind("scan-seed").unwrap();
+        let text = "scan-seed\tScan\tscan sc search text\n";
         assert_eq!(export.to_tsv(), text);
         assert_eq!(LauncherExport::parse(text).unwrap(), export);
     }
 
     #[test]
     fn tables_sort_refuse_duplicates_and_round_trip() {
-        let ripgrep = declaration().bind("ripgrep-seed").unwrap();
+        let scan = declaration().bind("scan-seed").unwrap();
         let editor = LauncherDeclaration::new("Editor", &["edit", "text"])
             .unwrap()
             .bind("editor")
@@ -566,16 +566,13 @@ mod tests {
         let row = |export: &LauncherExport, app_id: &str| {
             LauncherRow::new(export.clone(), app_id).unwrap()
         };
-        let table = LauncherTable::new(vec![
-            row(&ripgrep, "org.td.ripgrep"),
-            row(&editor, "td-editor"),
-        ])
-        .unwrap();
+        let table =
+            LauncherTable::new(vec![row(&scan, "org.td.scan"), row(&editor, "td-editor")]).unwrap();
         let text = table.to_tsv();
         assert_eq!(
             text,
             "editor\tEditor\tedit text\ttd-editor\n\
-             ripgrep-seed\tRipgrep\tripgrep rg search text\torg.td.ripgrep\n"
+             scan-seed\tScan\tscan sc search text\torg.td.scan\n"
         );
         assert_eq!(LauncherTable::parse(&text).unwrap(), table);
         let rows: Vec<_> = table
@@ -586,12 +583,11 @@ mod tests {
             rows,
             [
                 ("editor", "td-editor", "Editor"),
-                ("ripgrep-seed", "org.td.ripgrep", "Ripgrep")
+                ("scan-seed", "org.td.scan", "Scan")
             ]
         );
-        assert!(LauncherTable::new(vec![row(&ripgrep, "a"), row(&ripgrep, "b")]).is_err());
-        let error =
-            LauncherTable::new(vec![row(&ripgrep, "same"), row(&editor, "same")]).unwrap_err();
+        assert!(LauncherTable::new(vec![row(&scan, "a"), row(&scan, "b")]).is_err());
+        let error = LauncherTable::new(vec![row(&scan, "same"), row(&editor, "same")]).unwrap_err();
         assert!(error.contains("two applications"), "{error}");
         // A row with no search terms keeps its empty column.
         let bare = LauncherDeclaration::new("Bare", &[])
@@ -604,8 +600,8 @@ mod tests {
 
         let registry = ApplicationRegistry::new(vec![
             (
-                "ripgrep-seed".into(),
-                "/td/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-16.0.0".into(),
+                "scan-seed".into(),
+                "/td/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-scan-seed-1.0.0".into(),
             ),
             (
                 "editor".into(),
@@ -624,27 +620,27 @@ mod tests {
     #[test]
     fn malformed_or_ambiguous_rows_are_refused() {
         for text in [
-            "ripgrep-seed\tRipgrep\n",
-            "ripgrep-seed\tRipgrep\trg\textra\n",
-            "ripgrep-seed\t Ripgrep\trg\n",
-            "ripgrep-seed\tRipgrep\trg  search\n",
-            "ripgrep-seed\tRipgrep\trg\r\n",
+            "scan-seed\tScan\n",
+            "scan-seed\tScan\tsc\textra\n",
+            "scan-seed\t Scan\tsc\n",
+            "scan-seed\tScan\tsc  search\n",
+            "scan-seed\tScan\tsc\r\n",
         ] {
             assert!(LauncherExport::parse(text).is_err(), "accepted {text:?}");
         }
         // The table's fourth column is the window app id, in its own grammar.
         for text in [
-            "ripgrep-seed\tRipgrep\trg\n",
-            "ripgrep-seed\tRipgrep\trg\t\n",
-            "ripgrep-seed\tRipgrep\trg\torg.td.rg\textra\n",
-            "ripgrep-seed\tRipgrep\trg\torg td rg\n",
-            "ripgrep-seed\tRipgrep\trg\torg/td/rg\n",
-            "ripgrep-seed\tRipgrep\trg\tkéy\n",
+            "scan-seed\tScan\tsc\n",
+            "scan-seed\tScan\tsc\t\n",
+            "scan-seed\tScan\tsc\torg.td.sc\textra\n",
+            "scan-seed\tScan\tsc\torg td sc\n",
+            "scan-seed\tScan\tsc\torg/td/sc\n",
+            "scan-seed\tScan\tsc\tkéy\n",
             "b\tB\t\tb\na\tA\t\ta\n",
         ] {
             assert!(LauncherTable::parse(text).is_err(), "accepted {text:?}");
         }
-        let export = declaration().bind("ripgrep-seed").unwrap();
+        let export = declaration().bind("scan-seed").unwrap();
         assert!(LauncherRow::new(export.clone(), &"x".repeat(MAX_APP_ID_BYTES)).is_ok());
         assert!(LauncherRow::new(export, &"x".repeat(MAX_APP_ID_BYTES + 1)).is_err());
         for text in [

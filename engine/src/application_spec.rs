@@ -633,11 +633,11 @@ mod tests {
     use crate::permissions::{BusAccess, FilesystemAccess, PermissionSocket};
 
     fn manifest() -> ApplicationManifest {
-        ApplicationDeclaration::new("empty-runtime", "/app/bin/rg")
+        ApplicationDeclaration::new("empty-runtime", "/app/bin/sc")
             .unwrap()
-            .with_alias("org.td.ripgrep")
+            .with_alias("org.td.scan")
             .unwrap()
-            .manifest("ripgrep-seed", "16.0.0", ApplicationProvenance::Foreign)
+            .manifest("scan-seed", "1.0.0", ApplicationProvenance::Foreign)
             .unwrap()
     }
 
@@ -645,14 +645,14 @@ mod tests {
     fn compiler_binds_the_full_runtime_and_effective_environment() {
         let runtime = "/td/store/0123456789abcdfghijklmnpqrsvwxyz-empty-runtime-1";
         let spec = ApplicationSpec::compile(&manifest(), runtime, PermissionPolicy::new()).unwrap();
-        assert_eq!(spec.name(), "ripgrep-seed");
+        assert_eq!(spec.name(), "scan-seed");
         let dri = PermissionPolicy::parse("format=1\n[Context]\ndevices=dri\n").unwrap();
         assert!(ApplicationSpec::compile(&manifest(), runtime, dri).is_err());
         assert_eq!(spec.runtime(), runtime);
-        assert_eq!(spec.entry(), "/app/bin/rg");
+        assert_eq!(spec.entry(), "/app/bin/sc");
         let environment: BTreeMap<&str, &str> = spec.environment().collect();
         assert_eq!(environment.get("PATH"), Some(&"/app/bin:/usr/bin"));
-        assert_eq!(environment.get("FLATPAK_ID"), Some(&"org.td.ripgrep"));
+        assert_eq!(environment.get("FLATPAK_ID"), Some(&"org.td.scan"));
         assert_eq!(
             environment.get("DBUS_SESSION_BUS_ADDRESS"),
             Some(&format!("unix:path=/run/user/{APPLICATION_UID}/bus").as_str())
@@ -797,12 +797,12 @@ mod tests {
     #[test]
     fn package_loader_controls_are_refused_at_compilation() {
         for name in ["LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "LD_DEBUG"] {
-            let declaration = ApplicationDeclaration::new("empty-runtime", "/app/bin/rg")
+            let declaration = ApplicationDeclaration::new("empty-runtime", "/app/bin/sc")
                 .unwrap()
                 .with_environment(name, "/app/value")
                 .unwrap();
             let manifest = declaration
-                .manifest("ripgrep-seed", "16.0.0", ApplicationProvenance::Foreign)
+                .manifest("scan-seed", "1.0.0", ApplicationProvenance::Foreign)
                 .unwrap();
             let error = ApplicationSpec::compile(
                 &manifest,
@@ -831,12 +831,12 @@ mod tests {
             "WAYLAND_DISPLAY",
             "XDG_RUNTIME_DIR",
         ] {
-            let declaration = ApplicationDeclaration::new("empty-runtime", "/app/bin/rg")
+            let declaration = ApplicationDeclaration::new("empty-runtime", "/app/bin/sc")
                 .unwrap()
                 .with_environment(name, "/app/value")
                 .unwrap();
             let manifest = declaration
-                .manifest("ripgrep-seed", "16.0.0", ApplicationProvenance::Foreign)
+                .manifest("scan-seed", "1.0.0", ApplicationProvenance::Foreign)
                 .unwrap();
             let error = ApplicationSpec::compile(
                 &manifest,
@@ -857,11 +857,11 @@ mod tests {
     #[test]
     fn terminal_environment_is_refused_only_under_the_terminal_grant() {
         for name in ["TERM", "TERMINFO"] {
-            let manifest = ApplicationDeclaration::new("empty-runtime", "/app/bin/rg")
+            let manifest = ApplicationDeclaration::new("empty-runtime", "/app/bin/sc")
                 .unwrap()
                 .with_environment(name, "dumb")
                 .unwrap()
-                .manifest("ripgrep-seed", "16.0.0", ApplicationProvenance::Foreign)
+                .manifest("scan-seed", "1.0.0", ApplicationProvenance::Foreign)
                 .unwrap();
             let runtime = "/td/store/0123456789abcdfghijklmnpqrsvwxyz-empty-runtime-1";
             let error = ApplicationSpec::compile(

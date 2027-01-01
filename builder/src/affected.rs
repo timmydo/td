@@ -9273,7 +9273,7 @@ mod tests {
             "recipes/src/recipes/td-bootx.rs",
             "td-fs/src/real_file.rs",
             "td-fs/Cargo.toml",
-            "recipes/src/recipes/fd.rs",
+            "recipes/src/recipes/td-awk.rs",
             "td-compositor/src/main.rs",
             "builder/src/main.rs",
         ] {
@@ -9288,7 +9288,7 @@ mod tests {
                 "{path}"
             );
         }
-        assert!(path_output(&root, "recipes/src/recipes/fd.rs").contains("deferred to main"));
+        assert!(path_output(&root, "recipes/src/recipes/td-awk.rs").contains("deferred to main"));
         assert!(path_output(&root, "td-init/src/main.rs").contains("deferred to main"));
         assert!(!default_check_covers_target(&root, goal));
     }
@@ -9374,15 +9374,18 @@ mod tests {
         assert_eq!(
             check_scope(
                 &root,
-                &paths(&["recipes/src/recipes/fd.rs", "td-sh/src/lib.rs"]),
+                &paths(&["recipes/src/recipes/td-awk.rs", "td-sh/src/lib.rs"]),
                 &check
             ),
-            Some(paths(&["recipes/src/recipes/fd.rs", "td-sh/src/lib.rs"]))
+            Some(paths(&[
+                "recipes/src/recipes/td-awk.rs",
+                "td-sh/src/lib.rs"
+            ]))
         );
         assert_eq!(
             check_scope(
                 &root,
-                &paths(&["recipes/locks/fd/Cargo.lock", "td-sh/a b.txt"]),
+                &paths(&["recipes/locks/tool/Cargo.lock", "td-sh/a b.txt"]),
                 &check
             ),
             Some(paths(&["recipes", "td-sh"]))
@@ -9390,7 +9393,7 @@ mod tests {
         assert_eq!(
             check_scope(
                 &root,
-                &paths(&["recipes/src/recipes/fd.rs", "DEVELOPMENT.md"]),
+                &paths(&["recipes/src/recipes/td-awk.rs", "DEVELOPMENT.md"]),
                 &check
             ),
             None

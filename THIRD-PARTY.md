@@ -5,8 +5,8 @@ td's own work, or derives from someone else's, and keeps its own terms.
 [LICENSES/](LICENSES) holds the texts those terms ask to travel with the
 material: upstream's own copies, except where a row says otherwise. CC0
 asks for none, and CC-BY-SA is named by its URI, as its terms allow.
-Upstream sources and the crates of upstream utilities fetched at build
-time carry their own licenses outside this tree.
+Upstream sources fetched at build time carry their own licenses outside
+this tree.
 
 ## Code in td's programs
 

@@ -12,7 +12,6 @@
 # re-derives from the pins every run and reds on disagreement.
 boringssl-suite-source fhmk3zmmni9f4kyhwcam1aaj6jdxdb9s-boringssl-suite-source
 ca-certificates-source ll3aqh6crw7dqk9jnh5q304jrh4d9k6a-ca-certificates-source
-fd-source z7h84nl0xn3mmgibcvisby1kwaabnhg5-fd-source
 git-x86-64-source 2qjp9si44rmdvvc22pvwb9bp463bihi3-git-x86-64-source
 intel-microcode-source zx71qpg97hqzbyg2bl26rfbfizbsc50j-intel-microcode-source
 jetbrains-mono-nerd-font-source 632myin1d84lnr23d9ma4f4iwgs13bk2-jetbrains-mono-nerd-font-source
@@ -147,8 +146,6 @@ openssh-x86-64-source dcdcvzqqiabk98y8ffbd35yz9drzj304-openssh-x86-64-source
 ovmf-code-source 4j08jga151d2sl5p23vqrv1gx7nzqk6k-ovmf-code-source
 ovmf-notice-source jvvhf1gkpy8il4bjz67k7y4r959l84fa-ovmf-notice-source
 ovmf-vars-source v1fh4v7w86kw02qib0q81rp6k2p2q7w7-ovmf-vars-source
-ripgrep-seed-source awhlm8mm4f6rxwxm5igpznb73s4k8zb9-ripgrep-seed-source
-ripgrep-source kimp5cvpk4l00jf6bwlk72y0qb9i1dnv-ripgrep-source
 rust-cargo-dist 1kjd97jqzp6pw1a6nz5vxchin8d8w4d8-rust-cargo-dist
 rust-clippy-dist cdkjw29w4flbms2y57vgphah0ixyix4g-rust-clippy-dist
 rust-rustc-dist ga6fmjgjlm6d7cqkqjj4rin5gbqmydyn-rust-rustc-dist

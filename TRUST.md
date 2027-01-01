@@ -106,8 +106,9 @@ td's target graph contains no foreign binary other than the Debian build
 root's tools and reviewed runtime exports, the upstream Rust toolchain,
 the non-executable pinned upstream data below, the device firmware
 and CPU microcode after it, and the Debian test peers, which are inputs of
-their tests alone. A third-party application is a marked foreign prebuilt
-payload in `/td/store`, not a build-tool trust root. The mark is load-bearing:
+their tests alone. No application source pin currently carries a foreign
+prebuilt payload. Such a payload in `/td/store` must carry the foreign mark
+and cannot serve as a build tool. The mark enforces the following rules.
 
 - ordinary input channels refuse it; only `payload_inputs` may carry it as
   read-only data for image composition or runtime association;
@@ -430,9 +431,10 @@ Every other recipe that runs rustc directly builds there too, but
 td-link-test, which builds outside it to prove td-link needs no GCC or
 binutils, and the root's `objcopy` splits its companions.
 
-Cargo dependency sources are fixed-output inputs selected by committed
-`Cargo.lock` checksums. Builds run offline. Git dependencies are unsupported
-without explicit sign-off and a fixed-output representation pinned by commit
+Every current Cargo recipe builds from this checkout and its local path
+dependencies. Builds run offline. Registry sources would require fixed
+outputs selected by committed `Cargo.lock` checksums. Git dependencies
+require explicit sign-off and a fixed-output representation pinned by commit
 and archive hash. Build scripts, proc macros, C, and assembly may use only
 td-built tools, the pinned Rust toolchain and, for C and assembly, the
 Debian build root's compiler and archiver. New td-owned shipped userland
@@ -446,7 +448,9 @@ The gateway target has no mail service or database client input.
 `td-crypto/DESIGN.md` specifies the host and portable checks.
 
 The final image and the post-Rust build tools use td's static `td-util`
-for core commands. GNU coreutils stays in the Debian build root. The
+for core commands. The image uses its `find` and td-txt's `grep` and `sed`
+for searches. The dynamic td-txt build is a test fixture outside the image.
+GNU coreutils stays in the Debian build root. The
 image carries no GNU userland or C compiler. The exceptions to the Rust
 policy remain glibc and libgcc, the kernel, boot and firmware components,
 and explicitly reviewed non-Rust packages.

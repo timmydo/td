@@ -14622,18 +14622,18 @@ kept-input /gnu/store/cccccccccccccccccccccccccccccccc-kept-input-1.0
         let dir = _dir_cleanup.join("fixture");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let lock = dir.join("ripgrep.lock");
+        let lock = dir.join("scan.lock");
         let glibc = "/td/store/dddddddddddddddddddddddddddddddd-glibc-x86-64-2.41";
         std::fs::write(
             &lock,
             format!(
-                "ripgrep-source /gnu/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-14.1.1.tar.gz source\n\
+                "scan-source /gnu/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-scan-1.0.0.tar.gz source\n\
                  glibc-x86-64 {glibc} td-recipe-output\n\
                  /td/store/cccccccccccccccccccccccccccccccc-rust-1.99.1-x86_64-store-native /td/store/cccccccccccccccccccccccccccccccc-rust-1.99.1-x86_64-store-native\n"
             ),
         )
         .unwrap();
-        let recipe = r#"{"name":"ripgrep","version":"14.1.1","buildSystem":"rust","bins":["rg"],"cargoSubdir":"workspace","buildRoot":"debian"}"#;
+        let recipe = r#"{"name":"scan","version":"1.0.0","buildSystem":"rust","bins":["sc"],"cargoSubdir":"workspace","buildRoot":"debian"}"#;
         let lockp = lock.to_str().unwrap();
         let env_of = |drv: &drv::Derivation, k: &str| {
             drv.env
@@ -14668,7 +14668,7 @@ kept-input /gnu/store/cccccccccccccccccccccccccccccccc-kept-input-1.0
         ] {
             assert!(env_of(&drv, gone).is_none(), "{gone}");
         }
-        assert_eq!(env_of(&drv, "TD_RECIPE_NAME").as_deref(), Some("ripgrep"));
+        assert_eq!(env_of(&drv, "TD_RECIPE_NAME").as_deref(), Some("scan"));
         let expected_policy = td_engine::target_profile::DEBUG_COMPANION_POLICY;
         assert_eq!(
             env_of(&drv, "TD_DEBUG_COMPANION_POLICY").as_deref(),
@@ -14696,14 +14696,13 @@ kept-input /gnu/store/cccccccccccccccccccccccccccccccc-kept-input-1.0
         }
 
         // Outside the root, or without td glibc, a Cargo recipe is refused.
-        let unrooted =
-            r#"{"name":"ripgrep","version":"14.1.1","buildSystem":"rust","bins":["rg"]}"#;
+        let unrooted = r#"{"name":"scan","version":"1.0.0","buildSystem":"rust","bins":["sc"]}"#;
         let error = assemble_recipe_drv(unrooted, lockp, &dir, None).unwrap_err();
         assert!(error.contains("declare buildRoot"), "{error}");
         let no_glibc = dir.join("no-glibc.lock");
         std::fs::write(
             &no_glibc,
-            "ripgrep-source /gnu/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-14.1.1.tar.gz source\n",
+            "scan-source /gnu/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-scan-1.0.0.tar.gz source\n",
         )
         .unwrap();
         let error =
@@ -14712,7 +14711,7 @@ kept-input /gnu/store/cccccccccccccccccccccccccccccccc-kept-input-1.0
 
         // A recipe omitting the workspace selector emits no env line, so
         // existing Rust derivations retain their prior environment shape.
-        let plain_recipe = r#"{"name":"ripgrep","version":"14.1.1","buildSystem":"rust","bins":["rg"],"buildRoot":"debian"}"#;
+        let plain_recipe = r#"{"name":"scan","version":"1.0.0","buildSystem":"rust","bins":["sc"],"buildRoot":"debian"}"#;
         let (_p, _f, plain_drv, _s) = assemble_recipe_drv(plain_recipe, lockp, &dir, None).unwrap();
         assert!(env_of(&plain_drv, "TD_CARGO_SUBDIR").is_none());
 
@@ -15183,17 +15182,6 @@ kept-input /gnu/store/cccccccccccccccccccccccccccccccc-kept-input-1.0
             "version = 4\n\n[[package]]\nname = \"bar\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/bar?rev={commit}#{commit}\"\n"
         );
         assert!(build::validate_cargo_lock_sources(&exact).is_err());
-        // The actual committed fd lock (verbatim upstream) must pass the gate.
-        let real = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../recipes/locks/fd/Cargo.lock"
-        );
-        if let Ok(text) = std::fs::read_to_string(real) {
-            assert!(
-                build::validate_cargo_lock_sources(&text).is_ok(),
-                "the committed fd Cargo.lock must be fully checksum-pinned"
-            );
-        }
     }
 
     // #429 code-review fix: a mesboot recipe with NO declared `sourceInput` (make-test —

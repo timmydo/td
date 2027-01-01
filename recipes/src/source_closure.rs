@@ -292,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn static_cargo_recipes_stage_exactly_their_sibling_sources() {
+    fn local_cargo_recipes_stage_exactly_their_sibling_sources() {
         let mut differences = Vec::new();
         let mut checked = 0;
         for (name, recipe) in crate::catalog::all() {
@@ -304,7 +304,12 @@ mod tests {
                 continue;
             }
             checked += 1;
-            assert_eq!(recipe.static_link, Some(true), "{name}");
+            // The glibc test fixture is the only dynamic Cargo target.
+            assert_eq!(
+                recipe.static_link,
+                (name != "td-txt-dynamic").then_some(true),
+                "{name}"
+            );
             assert_eq!(recipe.cargo_subdir.as_deref(), Some(root), "{name}");
             let mut expected = cargo_trees_named(&[root]);
             expected.remove(root);

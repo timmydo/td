@@ -1455,7 +1455,7 @@ mod tests {
                 "net/Cargo.lock",
                 "version = 4\n[[package]]\nname = \"td-net\"\nversion = \"0.1.0\"\n",
             ),
-            ("recipes/locks/fd/Cargo.lock", ""),
+            ("recipes/locks/tool/Cargo.lock", ""),
             ("td-a/Cargo.toml", "[package]\nname = \"td-a\"\n"),
             ("td-a/Cargo.lock", ""),
         ] {
@@ -1513,8 +1513,8 @@ mod tests {
             "net/x/Cargo.toml",
             "builder/Cargo.lock",
             "recipes/locks/Cargo.lock",
-            "recipes/locks/fd/Cargo.toml",
-            "recipes/locks/fd/x/Cargo.lock",
+            "recipes/locks/tool/Cargo.toml",
+            "recipes/locks/tool/x/Cargo.lock",
             // No crate: a lock alone puts nothing on the roster.
             "td-b/Cargo.lock",
         ] {

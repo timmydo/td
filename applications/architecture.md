@@ -525,7 +525,7 @@ spec and refuses it unless that runtime was declared; shared runtime roots are
 deduplicated. Only application package roots feed `compileApplicationTables`.
 
 Launcher names are checked at build against every `/bin` provider, including
-the six closed applet farms and direct links such as `rg` and `td-netd`.
+the six closed applet farms and direct links such as `git` and `td-netd`.
 `applet_farms_are_disjoint_and_boot_names_stay_static` includes the open
 application farm and refuses a second provider of a name, and a foreign
 package must not be able to claim `sh`.

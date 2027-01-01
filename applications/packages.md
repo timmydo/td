@@ -78,7 +78,8 @@ and a runtime is shared by every account instead of copied per home.
   exports/            launcher entry, icons, mime associations
 ```
 
-The first seed is deliberately not shipped or launchable.
+No recipe currently packages a pinned prebuilt application. The static
+package examples below use a test fixture.
 
 **`manifest` and `spec` are two files with two jobs**, and keeping them
 apart matters because they have different readers. The manifest is the
@@ -154,9 +155,9 @@ not an authored compatibility grammar:
 
 ```ini
 format=1
-name=ripgrep-seed
+name=fixture-seed
 runtime=/td/store/<hash>-empty-runtime-1
-entry=/app/bin/rg
+entry=/app/bin/tool
 
 [Environment]
 HOME=/home/td
@@ -390,13 +391,12 @@ fetch, so pinning one would require td to host it, which
    and the entry is either proved fully static or its interpreter and
    needed-library assertions are made against the runtime.
 
-The first seed, `ripgrep-seed`, packages upstream's pinned x86-64
-musl release without executing it and names the td-built `empty-runtime` by
-the payload-only channel. The native validation step resolves that runtime only
-from `TD_PAYLOAD_MAP`, checks that the exact `/app/bin/rg` entry is an x86-64
-world-executable `ET_EXEC` or static PIE whose entry point is in an executable
-load segment,
-proves it has no interpreter, needed library or run path, and rejects special
+For a static prebuilt application the recipe names its runtime through
+the payload-only channel. The native validation step resolves the
+runtime only from `TD_PAYLOAD_MAP`. It checks that the declared entry is
+a world-executable x86-64 `ET_EXEC` or static PIE with an entry point in
+an executable load segment. It proves the program has no interpreter,
+needed library or run path and rejects special
 file types, special mode bits and every symlink. It also requires every
 root-owned package directory to be world-traversable by the uid-1000
 application. Every foreign-source application requires exactly one check
@@ -411,13 +411,10 @@ same dynamic validator over the fetched trees before any launch, and the
 package holds only the metadata the builder writes. The native archive
 reader and copy step do not materialize device entries or xattrs, and
 the copy step refuses a symlink in any source-path component or any
-special-file source rather than dereferencing it; final validation
-rejects setuid, setgid and sticky mode bits. Its empty typed permission
-policy and the `empty-runtime` environment table compile into `spec`;
-its recipe check also runs the registered-store closure proof described
+special-file source. Final validation rejects setuid, setgid and sticky
+mode bits. The static package tests exercise the validator with a fixture,
+and the closure tests bind an application to `empty-runtime` as described
 below.
-
-This is the cheapest complete exercise of the seed/trust path.
 
 ### The Firefox deploy-tree proof
 
@@ -1292,14 +1289,10 @@ alternative:
   `applications/packages.md#the-sandboxed-application-marker` corrects
   elsewhere.
 
-An empty roster is exactly the condition under which every test over it
-passes with the rule inverted. The decision functions therefore take
-their roster as an argument and are driven with fixtures, including
-through the production lookup over a real pin key. The real roster
-contains exactly `ripgrep-seed-source`; tests assert both the count and
-that it is the only marked pin. The wiring that supplies that roster
-remains pinned in source, so replacing `FOREIGN` with an empty slice
-cannot silently return the seed to the ordinary trust class.
+The reviewed `FOREIGN` roster is empty. Tests assert that count and
+check that no catalog pin is marked. To exercise the positive case, tests
+pass a fixture roster through the production lookup over a real pin key.
+A source assertion also checks where the production roster is read.
 
 The planning-time refusal that reads this mark, the containment edge and
 the closure query are described below. One thing none of them closes:
@@ -1762,28 +1755,26 @@ the store DB and never scans a byte. Everything that follows from that:
   present. It also binds every graph-marked recipe and pin to the output or seed
   path the same plan selected, reporting each as `retained` or `build-only`.
 
-For the first seed the result is two retained store members: `ripgrep-seed` and
-`empty-runtime`. The foreign recipe output is retained and the pinned upstream
-archive is correctly `build-only`: the recipe copied its authenticated bytes
-into the package, so the archive remains a provenance input but is not a live
-runtime reference. This distinction is why the query prints both the registered
-store closure and the reviewed graph marks instead of pretending every build
-input is a collector edge. A short runtime name, a mismatched store output, a
+The evaluator's fixture represents a static package with two retained
+store members, `fixture-seed` and `empty-runtime`. It marks an ordinary
+source pin in the test graph only. The package retains its runtime through
+the full store path in the compiled spec. The archive is a build-only
+provenance input. A short runtime name, a mismatched store output, a
 missing DB edge, or a missing reviewed pin mapping is a refusal.
 
-Its output is TAB-separated and exposes both answers explicitly:
+The TAB-separated report for this fixture has the following form.
 
 ```text
 members	2
 unmarked	1
 recipe-members	2
 audited-seeds	1
-application	ripgrep-seed	/td/store/<hash>-ripgrep-seed-16.0.0
+application	fixture-seed	/td/store/<hash>-fixture-seed-1
 runtime	empty-runtime	/td/store/<hash>-empty-runtime-1
+store	/td/store/<hash>-fixture-seed-1
 store	/td/store/<hash>-empty-runtime-1
-store	/td/store/<hash>-ripgrep-seed-16.0.0
-payload	recipe	ripgrep-seed	/td/store/<hash>-ripgrep-seed-16.0.0	retained
-payload	pin	ripgrep-seed-source	/td/store/<hash>-ripgrep-seed-source	build-only
+payload	recipe	fixture-seed	/td/store/<hash>-fixture-seed-1	retained
+payload	pin	zlib-x86-64-source	/td/store/<hash>-zlib-x86-64-source	build-only
 ```
 
 A closure member built in the Debian build root adds the same

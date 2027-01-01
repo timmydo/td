@@ -1,8 +1,8 @@
 //! Headless server metadata and runtime evidence shared by the native boot cases.
 use super::nocloud;
 use super::{
-    CORE_TOOLS_RUNTIME_MARKER, GIT_RUNTIME_MARKER, GREETER_MARKER, RIPGREP_FD_RUNTIME_MARKER,
-    ROOT_SSH_REFUSED_MARKER, SSHD_JAIL_MARKER, SSHD_MARKER, SU_ABSENT_MARKER,
+    CORE_TOOLS_RUNTIME_MARKER, GIT_RUNTIME_MARKER, GREETER_MARKER, ROOT_SSH_REFUSED_MARKER,
+    SEARCH_RUNTIME_MARKER, SSHD_JAIL_MARKER, SSHD_MARKER, SU_ABSENT_MARKER,
     SYSTEM_ETC_MUTABLE_MARKER, SYSTEM_ETC_RO_MARKER, SYSTEM_LOGIN_DIRECTORY_MARKER,
     SYSTEM_ROOT_RO_MARKER, SYSTEM_STATE_OWNER_MARKER, SYSTEM_STATE_WRITABLE_MARKER,
     TD_BUSD_RUNTIME_MARKER, TD_COMPOSITOR_KMS_MARKER, TD_FIREFOX_BOOT_MARKER,
@@ -78,7 +78,7 @@ pub(super) fn missing_runtime_marker(evidence: &super::ConsoleEvidence) -> Optio
         (evidence.state_owner, SYSTEM_STATE_OWNER_MARKER),
         (evidence.login_directory, SYSTEM_LOGIN_DIRECTORY_MARKER),
         (evidence.core_tools_runtime, CORE_TOOLS_RUNTIME_MARKER),
-        (evidence.ripgrep_fd_runtime, RIPGREP_FD_RUNTIME_MARKER),
+        (evidence.search_runtime, SEARCH_RUNTIME_MARKER),
         (evidence.git_runtime, GIT_RUNTIME_MARKER),
         (evidence.sshd, SSHD_MARKER),
         (evidence.root_ssh_refused, ROOT_SSH_REFUSED_MARKER),

@@ -88,24 +88,26 @@ checksum = \"48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf\"\
     }
 
     #[test]
-    fn parse_lock_checksums_covers_the_real_fd_lock() {
-        // A new lock format must not silently leave the vendor cache cold.
-        let lock = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../recipes/locks/fd/Cargo.lock"
-        ))
-        .unwrap();
-        let got = parse_lock_checksums(&lock);
-        let sources = lock
-            .lines()
-            .filter(|line| line.starts_with("source = "))
-            .count();
-        assert!(sources > 0);
-        assert_eq!(got.len(), sources);
-        assert!(
-            got.iter()
-                .all(|(n, v, s)| !n.is_empty() && !v.is_empty() && s.len() == 64),
-            "malformed triplet parsed from the real lock"
+    fn parse_lock_checksums_keeps_both_versions_of_a_dependency() {
+        let package = |version: &str, checksum: char| {
+            format!(
+                "[[package]]\nname = \"tool\"\nversion = \"{version}\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                 checksum = \"{}\"\n",
+                checksum.to_string().repeat(64)
+            )
+        };
+        let lock = format!(
+            "version = 4\n\n{}\n{}",
+            package("1.0.0", 'a'),
+            package("2.0.0", 'b')
+        );
+        assert_eq!(
+            parse_lock_checksums(&lock),
+            [
+                ("tool".into(), "1.0.0".into(), "a".repeat(64)),
+                ("tool".into(), "2.0.0".into(), "b".repeat(64)),
+            ]
         );
     }
 }

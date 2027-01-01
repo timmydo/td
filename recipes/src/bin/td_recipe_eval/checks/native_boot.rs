@@ -84,8 +84,8 @@ const GREETER_MARKER: &str = td_recipe::shared::GREETER_MARKER;
 /// Printed after unprivileged core tool behavior probes pass; shape checks cover only static closure.
 const CORE_TOOLS_RUNTIME_MARKER: &str = td_recipe::shared::CORE_TOOLS_RUNTIME_MARKER;
 
-/// Printed after unprivileged ripgrep and fd searches return exact expected results.
-const RIPGREP_FD_RUNTIME_MARKER: &str = td_recipe::shared::RIPGREP_FD_RUNTIME_MARKER;
+/// Printed after unprivileged grep and find searches return exact expected results.
+const SEARCH_RUNTIME_MARKER: &str = td_recipe::shared::SEARCH_RUNTIME_MARKER;
 
 /// Printed after the installed Git client completes an unprivileged local
 /// clone/commit/push/reclone workflow and reads its pinned CA bundle.
@@ -624,7 +624,7 @@ struct ConsoleEvidence {
     state_writable: bool,
     state_owner: bool,
     core_tools_runtime: bool,
-    ripgrep_fd_runtime: bool,
+    search_runtime: bool,
     git_runtime: bool,
     sshd: bool,
     root_ssh_refused: bool,
@@ -1645,7 +1645,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
          the login directory valid ({SYSTEM_LOGIN_DIRECTORY_MARKER}), mounted \
          target-owned writable @var \
          ({SYSTEM_STATE_WRITABLE_MARKER}, {SYSTEM_STATE_OWNER_MARKER}), ran core tools \
-         ({CORE_TOOLS_RUNTIME_MARKER}), ripgrep+fd ({RIPGREP_FD_RUNTIME_MARKER}), Git plus its \
+         ({CORE_TOOLS_RUNTIME_MARKER}), grep and find ({SEARCH_RUNTIME_MARKER}), Git plus its \
          installed CA bundle ({GIT_RUNTIME_MARKER}), td-ssh through the restricted tester \
          path ({SSHD_MARKER}) while root's field read `!`, the daemon refused the \
          preseeded root key ({ROOT_SSH_REFUSED_MARKER}) and a live pre-auth worker read \
@@ -1929,7 +1929,7 @@ fn validate_failed_target_boot(result: &BootResult, ordinal: &str) -> Result<(),
     if !result.evidence.shutdown
         || result.evidence.greeter
         || result.evidence.core_tools_runtime
-        || result.evidence.ripgrep_fd_runtime
+        || result.evidence.search_runtime
         || result.evidence.git_runtime
         || result.evidence.sshd
         || result.evidence.boot_success
@@ -2447,14 +2447,13 @@ fn validate_system_boot(
             tail(&result.console, 80)
         ));
     }
-    if !result.evidence.ripgrep_fd_runtime {
+    if !result.evidence.search_runtime {
         return Err(format!(
-            "the greeter was reached and core tools ran, but the ripgrep/fd runtime marker \
-             ({RIPGREP_FD_RUNTIME_MARKER:?}) was absent — the unprivileged health leg did not \
-             get the exact configured hostname match from `/bin/rg` and the exact \
-             `/etc/hostname` path from `/bin/fd`. The console names the command and unexpected \
-             result; either its /bin symlink is wrong or its dynamically linked runtime closure \
-             does not resolve on the EROFS root. Last serial output:\n{}",
+            "the greeter was reached and core tools ran, but the search runtime marker \
+             ({SEARCH_RUNTIME_MARKER:?}) was absent — the unprivileged health leg did not \
+             get the exact configured hostname match from `/bin/grep` and the exact \
+             `/etc/hostname` path from `/bin/find`. The console names the command and unexpected \
+             result. Check the td-txt and td-util symlinks on the EROFS root. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
     }
@@ -6792,7 +6791,7 @@ fn evidence_marker_max_len(target: &[u8]) -> usize {
         SYSTEM_STATE_WRITABLE_MARKER.len(),
         SYSTEM_STATE_OWNER_MARKER.len(),
         CORE_TOOLS_RUNTIME_MARKER.len(),
-        RIPGREP_FD_RUNTIME_MARKER.len(),
+        SEARCH_RUNTIME_MARKER.len(),
         GIT_RUNTIME_MARKER.len(),
         SSHD_MARKER.len(),
         ROOT_SSH_REFUSED_MARKER.len(),
@@ -7085,9 +7084,9 @@ fn latch_console_evidence_from(
         CORE_TOOLS_RUNTIME_MARKER.as_bytes(),
     );
     latch_marker(
-        &mut evidence.ripgrep_fd_runtime,
+        &mut evidence.search_runtime,
         buf,
-        RIPGREP_FD_RUNTIME_MARKER.as_bytes(),
+        SEARCH_RUNTIME_MARKER.as_bytes(),
     );
     latch_marker(
         &mut evidence.git_runtime,
@@ -11859,7 +11858,7 @@ mod tests {
             SYSTEM_DEPLOY_ROLLBACK_MARKER,
             SYSTEM_SHUTDOWN_MARKER,
             CORE_TOOLS_RUNTIME_MARKER,
-            RIPGREP_FD_RUNTIME_MARKER,
+            SEARCH_RUNTIME_MARKER,
             GIT_RUNTIME_MARKER,
             SYSTEM_NET_UP_MARKER,
             SYSTEM_NET_RESOLVE_MARKER,
@@ -12264,7 +12263,7 @@ mod tests {
         evidence.host_key = Some("ssh-ed25519 AAAA".to_string());
         evidence.persist_read = true;
         evidence.persist_write = true;
-        evidence.ripgrep_fd_runtime = true;
+        evidence.search_runtime = true;
         evidence.root_read_only = true;
         evidence.selected_current = true;
         evidence.sshd = true;
@@ -14144,7 +14143,7 @@ mod tests {
             SYSTEM_STATE_WRITABLE_MARKER,
             SYSTEM_STATE_OWNER_MARKER,
             CORE_TOOLS_RUNTIME_MARKER,
-            RIPGREP_FD_RUNTIME_MARKER,
+            SEARCH_RUNTIME_MARKER,
             GIT_RUNTIME_MARKER,
             SSHD_MARKER,
             ROOT_SSH_REFUSED_MARKER,
@@ -14216,7 +14215,7 @@ mod tests {
         assert!(evidence.state_writable);
         assert!(evidence.state_owner);
         assert!(evidence.core_tools_runtime);
-        assert!(evidence.ripgrep_fd_runtime);
+        assert!(evidence.search_runtime);
         assert!(evidence.git_runtime);
         assert!(evidence.sshd);
         assert!(evidence.root_ssh_refused);

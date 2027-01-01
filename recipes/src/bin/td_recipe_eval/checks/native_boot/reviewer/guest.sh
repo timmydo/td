@@ -21,7 +21,7 @@ setup() {
   git commit -q -m topic
   git bundle create -q ../bundle main..candidate
   tip=$(git rev-parse candidate)
-  prompt=$(printf 'Saw $0 in topic.txt.\nVERDICT approve')
+  prompt='s/^.*$/Saw & in topic.txt.\nVERDICT approve/p'
   printf 'wanted refs/heads/work/topic %s %s %s %s\n%s' \
     "$tip" "$(git rev-parse main)" "$tip" "${#prompt}" "$prompt" > ../offer
 
@@ -45,7 +45,7 @@ Host stand-in
 END
   box 'mkdir -p "$HOME/.config"; mkdir -m 700 '"$dir"'
     printf "%s\n" "forge stand-in" "project td.git" "key $HOME/.ssh/forge-review" \
-      "builder $HOME/td-builder" "command td-review-probe --no-config --color never --no-filename --no-line-number --replace {prompt} -- .+ topic.txt" "state .agy" \
+      "builder $HOME/td-builder" "command td-review-probe sed -n {prompt} topic.txt" "state .agy" \
       "model stand-in" "effort high" > '"$dir"'/reviewer.conf'
 }
 check() { box "td-forge reviewer check $dir"; }

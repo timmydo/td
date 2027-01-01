@@ -34,14 +34,6 @@ const PINS: &[PinDef] = &[
         version: "2026-12-03",
     },
     PinDef {
-        key: "fd-source",
-        aliases: &[],
-        url: "https://static.crates.io/crates/fd-find/fd-find-10.5.2.crate",
-        sha256: "f7e6acb754467c87dddb589ea068a0b07249da8b99231fec1c329419c9cfc72e",
-        file: "fd-find-10.5.2.crate",
-        version: "10.5.2",
-    },
-    PinDef {
         key: "git-x86-64-source",
         aliases: &[],
         // Git 2.98.0 is the source-built daily-driver client. Its td configuration
@@ -1286,24 +1278,6 @@ const PINS: &[PinDef] = &[
         version: "11.2.0",
     },
     PinDef {
-        key: "ripgrep-seed-source",
-        aliases: &[],
-        // The upstream x86-64 musl release is a static PIE and is admitted only
-        // as the first sandboxed-application seed. It is never a build tool.
-        url: "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
-        sha256: "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
-        file: "ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
-        version: "16.0.0",
-    },
-    PinDef {
-        key: "ripgrep-source",
-        aliases: &[],
-        url: "https://static.crates.io/crates/ripgrep/ripgrep-16.0.0.crate",
-        sha256: "bc0622e53bb9c097500ebbd2db7f00e4ec332cd1a2432cad3f127ee21655f41b",
-        file: "ripgrep-16.0.0.crate",
-        version: "16.0.0",
-    },
-    PinDef {
         key: "rust-rustc-dist",
         aliases: &[],
         // The upstream Rust 1.101.0 release (channel-rust-1.101.0.toml, dated
@@ -1367,17 +1341,13 @@ const PINS: &[PinDef] = &[
 /// The pins applications/packages.md#the-sandboxed-application-marker marks FOREIGN: a prebuilt
 /// payload that is not a bootstrap seed and never becomes one.
 ///
-/// A roster rather than a field on every `PinDef`, for UNSAFE.md's reason — the
-/// COUNT is what a reviewer reads, and `foreign: false` written fifty-odd times
-/// buries the one entry that matters. The hole a name-keyed roster would
-/// otherwise have is the one this workstream has already refused twice, a
-/// declaration that reaches nothing reading as enforcement: `every_foreign_name_
-/// is_a_pin_key` closes it, and requires a KEY rather than an alias, since
-/// marking an alias would leave the canonical key unmarked.
+/// A separate roster makes the number of prebuilt applications visible.
+/// `every_foreign_name_is_a_pin_key` requires each entry to be a canonical
+/// key. Marking an alias would leave the actual pin unmarked.
 ///
 /// Adding an entry is a reviewed pin; adding a CLASS of foreign output is a
 /// TRUST.md amendment.
-const FOREIGN: &[&str] = &["ripgrep-seed-source"];
+const FOREIGN: &[&str] = &[];
 
 /// The pins TRUST.md "CPU microcode" admits: the code a host CPU itself loads,
 /// signed by its vendor. Unmarked, as device firmware is; the closure query names
@@ -1650,7 +1620,7 @@ mod tests {
 
     #[test]
     fn catalog_carries_all_legacy_source_locks() {
-        assert_eq!(all().len(), 154);
+        assert_eq!(all().len(), 151);
     }
 
     /// A roster keyed by NAME can name nothing, and this workstream has twice
@@ -1725,10 +1695,9 @@ mod tests {
         );
         // The count is the reviewable artifact, so it is asserted rather than
         // left to be read. Adding an application changes this number.
-        assert_eq!(
-            FOREIGN.len(),
-            1,
-            "only ripgrep remains a pinned foreign payload"
+        assert!(
+            FOREIGN.is_empty(),
+            "review the pinned foreign payload count"
         );
     }
 
@@ -1755,12 +1724,7 @@ mod tests {
             !materialize_with(&pin, "app", &["app-alias"]).foreign(),
             "an alias in the roster marks nothing — hence the key-only check"
         );
-        let marked: Vec<String> = all()
-            .into_iter()
-            .filter(|pin| pin.foreign())
-            .map(|pin| pin.key)
-            .collect();
-        assert_eq!(marked, vec!["ripgrep-seed-source".to_string()]);
+        assert!(all().iter().all(|pin| !pin.foreign()));
     }
 
     /// The PRODUCTION lookup, over a REAL pin key, which is the route every
@@ -1785,7 +1749,7 @@ mod tests {
     }
 
     /// Pin the one production read of the reviewed roster. Value tests prove
-    /// the current seed is marked; this source assertion also refuses a second
+    /// a named pin is marked; this source assertion also refuses a second
     /// bypassing materializer or an alternate roster read.
     #[test]
     fn the_public_pair_is_the_only_place_the_real_roster_is_read() {
@@ -1802,7 +1766,7 @@ mod tests {
         assert_eq!(
             reads,
             vec![
-                "const FOREIGN: &[&str] = &[\"ripgrep-seed-source\"];",
+                "const FOREIGN: &[&str] = &[];",
                 "all_with(FOREIGN)",
                 "by_key_with(key, FOREIGN)",
                 "foreign_names_with(FOREIGN)",

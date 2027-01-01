@@ -9,8 +9,6 @@ recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-constructor	2
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-conversion	224
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	297
 recipes/src/bin/td_recipe_eval/check_runner.rs	unchecked-growth-or-clone	144
-recipes/src/bin/td_recipe_eval/checks/basic.rs	allocating-conversion	1
-recipes/src/bin/td_recipe_eval/checks/basic.rs	allocation-macro	1
 recipes/src/bin/td_recipe_eval/checks/native_boot.rs	allocating-constructor	3
 recipes/src/bin/td_recipe_eval/checks/native_boot.rs	allocating-conversion	179
 recipes/src/bin/td_recipe_eval/checks/native_boot.rs	allocation-macro	257
@@ -100,9 +98,8 @@ recipes/src/bin/td_recipe_eval/checks/release_source.rs	allocating-conversion	10
 recipes/src/bin/td_recipe_eval/checks/release_source.rs	allocation-macro	16
 recipes/src/bin/td_recipe_eval/checks/release_source.rs	unchecked-growth-or-clone	1
 recipes/src/bin/td_recipe_eval/checks/run.rs	allocation-macro	1
-recipes/src/bin/td_recipe_eval/checks/rust_toolchain.rs	allocating-conversion	8
+recipes/src/bin/td_recipe_eval/checks/rust_toolchain.rs	allocating-conversion	5
 recipes/src/bin/td_recipe_eval/checks/rust_toolchain.rs	allocation-macro	13
-recipes/src/bin/td_recipe_eval/checks/rust_toolchain.rs	unchecked-growth-or-clone	1
 recipes/src/bin/td_recipe_eval/checks/ssh_interop.rs	allocation-macro	5
 recipes/src/bin/td_recipe_eval/checks/tls_suite.rs	allocation-macro	4
 recipes/src/bin/td_recipe_eval/checks/tzdata.rs	allocating-conversion	11
@@ -187,7 +184,6 @@ recipes/src/recipes/openssh-x86-64.rs	allocation-macro	6
 recipes/src/recipes/openssh-x86-64.rs	unchecked-growth-or-clone	12
 recipes/src/recipes/ovmf-test-firmware.rs	allocation-macro	1
 recipes/src/recipes/pdf.rs	allocation-macro	11
-recipes/src/recipes/ripgrep-seed.rs	allocation-macro	7
 recipes/src/recipes/rust-toolchain-test.rs	allocating-conversion	5
 recipes/src/recipes/rust-toolchain-test.rs	allocation-macro	3
 recipes/src/recipes/rust-toolchain-test.rs	unchecked-growth-or-clone	6

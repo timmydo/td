@@ -536,7 +536,7 @@ impl CheckRunner {
             // it just made, then runs it under td-sh with td-util's mkdir
             // and td-txt's grep, none of which the toolchain's closure holds
             // (checks/rust_toolchain.rs).
-            CheckRunner::RustToolchain => &["ripgrep", "fd", "td-sh", "td-util", "td-txt"],
+            CheckRunner::RustToolchain => &["td-txt-dynamic", "td-sh", "td-util", "td-txt"],
             // The shim, apart from the runner, whose build reads nothing of td.
             CheckRunner::TlsSuite => &["td-tls-peers"],
             CheckRunner::BuildOnly | CheckRunner::Tzdata | CheckRunner::SshInterop => &[],
@@ -1123,17 +1123,21 @@ mod tests {
 
     #[test]
     fn the_source_specific_mark_distinguishes_an_own_source_from_another_pin() {
-        let seed = Recipe::mesboot("seed", "1").source_input("ripgrep-seed-source");
+        let foreign = SourcePin::new("fixture-source", "u", "s", "f").mark_foreign();
+        let seed = Recipe::mesboot("seed", "1")
+            .source_input("fixture-source")
+            .source_pin(foreign.clone());
         assert!(seed.is_foreign());
         assert!(seed.is_foreign_source());
         assert_eq!(
             seed.to_json().to_canonical(),
-            r#"{"buildSystem":"mesboot","foreign":true,"foreignSource":true,"name":"seed","sourceInput":"ripgrep-seed-source","version":"1"}"#
+            r#"{"buildSystem":"mesboot","foreign":true,"foreignSource":true,"name":"seed","sourceInput":"fixture-source","version":"1"}"#
         );
 
         let other = Recipe::mesboot("other", "1")
             .source_input("zlib-x86-64-source")
-            .inputs(&["ripgrep-seed-source"]);
+            .inputs(&["fixture-source"])
+            .source_pin(foreign);
         assert!(
             other.is_foreign(),
             "the aggregate mark still sees the other pin"
@@ -1205,11 +1209,6 @@ mod tests {
         // the KEY rather than matched as text: a check-script body containing the
         // word would otherwise false-red it.
         for (stem, recipe) in crate::catalog::all() {
-            if stem == "ripgrep-seed" {
-                assert!(recipe.to_json().get("foreign").is_some());
-                assert!(recipe.to_json().get("foreignSource").is_some());
-                continue;
-            }
             // A Flathub application with no source of its own
             // (applications/updates.md#flathub-applications).
             if stem == "firefox" {

@@ -955,7 +955,7 @@ pub fn native_boot_cli(
                 &[
                     crate::checks::native_boot::server::STEM,
                     "td-ssh",
-                    "ripgrep",
+                    "td-txt-dynamic",
                     "td-btrfs",
                 ],
                 crate::checks::native_boot::native_server::run_devbox,
@@ -1009,7 +1009,7 @@ pub fn native_boot_cli(
                     "system-x86-64",
                     "td-btrfs",
                     "td-jail-seccomp-probe",
-                    "ripgrep",
+                    "td-txt-dynamic",
                 ],
                 crate::checks::native_boot::reviewer::run,
             ),
@@ -5836,7 +5836,7 @@ fn marked_names() -> HashSet<String> {
 }
 
 /// Takes the marked-ness question as an ARGUMENT so the refusal can be driven
-/// over names and channels independently of the one reviewed catalog seed. The
+/// over names and channels independently of the catalog. The
 /// wiring that supplies the real question is pinned in source too.
 fn refuse_foreign_with(
     stem: &str,
@@ -5862,7 +5862,7 @@ fn refuse_foreign_with(
 }
 
 /// Takes the marked-ness question as an ARGUMENT so the LOOP is observable
-/// independently of the one reviewed catalog seed. A source-text pin on the
+/// independently of the catalog. A source-text pin on the
 /// call site cannot tell "runs for every node" from "runs for the first" or
 /// from "returns early".
 fn classify_graph_inputs_with(
@@ -6254,7 +6254,7 @@ fn payload_closure_of(
 ///
 /// Takes the marked-ness question as an ARGUMENT for the same reason as the
 /// refusal: tests must exercise arbitrary graph positions and name collisions,
-/// not only the one reviewed catalog seed.
+/// independently of the current catalog.
 fn contains_payloads(
     nodes: &[RecipeNode],
     seeds: usize,
@@ -7753,36 +7753,34 @@ mod tests {
 
     #[test]
     fn a_foreign_source_is_data_only_without_a_duplicate_declaration() {
-        let pin = "ripgrep-seed-source";
+        let pin = "fixture-source";
+        let seed = || {
+            Recipe::mesboot("seed", "1")
+                .source_input(pin)
+                .source_pin(SourcePin::new(pin, "u", "s", "f").mark_foreign())
+        };
         let local_source = "seed-source";
-        let unpack = Recipe::mesboot("seed", "1")
-            .source_input(pin)
-            .steps(vec![Step::Unpack {
-                input: format!("{{payload:{local_source}}}"),
-                dest: "{src}".into(),
-                keep_top: false,
-            }]);
+        let unpack = seed().steps(vec![Step::Unpack {
+            input: format!("{{payload:{local_source}}}"),
+            dest: "{src}".into(),
+            keep_top: false,
+        }]);
         assert!(unpack.is_foreign_source());
         assert!(refuse_payload_templates("seed", &unpack).is_ok());
 
-        let command = Recipe::mesboot("seed", "1")
-            .source_input(pin)
-            .steps(vec![Step::run(
-                "{root}",
-                &[&format!("{{in:{local_source}}}")],
-            )]);
+        let command = seed().steps(vec![Step::run(
+            "{root}",
+            &[&format!("{{in:{local_source}}}")],
+        )]);
         let error = refuse_payload_templates("seed", &command)
             .expect_err("the marked source must not cross onto the command channel");
         assert!(error.contains("`{in:NAME}' is the tool channel"), "{error}");
 
-        let pin_spelling =
-            Recipe::mesboot("seed", "1")
-                .source_input(pin)
-                .steps(vec![Step::Unpack {
-                    input: format!("{{payload:{pin}}}"),
-                    dest: "{src}".into(),
-                    keep_top: false,
-                }]);
+        let pin_spelling = seed().steps(vec![Step::Unpack {
+            input: format!("{{payload:{pin}}}"),
+            dest: "{src}".into(),
+            keep_top: false,
+        }]);
         let error = refuse_payload_templates("seed", &pin_spelling)
             .expect_err("the pin key is not the local source entry name");
         assert!(
@@ -8256,14 +8254,49 @@ mod tests {
             .is_empty());
     }
 
+    // Mark an ordinary pin in this graph alone, so the planner resolves a
+    // real input without the catalog carrying a prebuilt application.
+    fn foreign_application_fixture() -> (Recipe, PayloadClosure) {
+        const PIN: &str = "zlib-x86-64-source";
+        let declaration =
+            td_recipe::application::ApplicationDeclaration::new("empty-runtime", "/app/bin/tool")
+                .unwrap();
+        let recipe = Recipe::mesboot("fixture-seed", "1")
+            .source_input(PIN)
+            .source_pin(source_pins::by_key(PIN).unwrap().mark_foreign())
+            .payload_inputs(&["empty-runtime"])
+            .steps(vec![
+                Step::Unpack {
+                    input: "{payload:fixture-seed-source}".into(),
+                    dest: "{root}/seed".into(),
+                    keep_top: false,
+                },
+                Step::validate_static_application(&declaration),
+            ])
+            .application(declaration)
+            .application_permissions(td_engine::permissions::PermissionPolicy::new());
+        let nodes = [
+            RecipeNode {
+                stem: "empty-runtime".into(),
+                recipe: catalog::lookup("empty-runtime").unwrap(),
+            },
+            RecipeNode {
+                stem: recipe.name.clone(),
+                recipe: recipe.clone(),
+            },
+        ];
+        let payloads = payload_closure_of(&nodes, |name| name == PIN).unwrap();
+        (recipe, payloads)
+    }
+
     #[test]
     fn application_store_query_binds_spec_runtime_and_payload_dispositions() {
-        let recipe = catalog::lookup("ripgrep-seed").unwrap();
+        let (recipe, payloads) = foreign_application_fixture();
         let declaration = recipe.application.as_ref().unwrap();
-        let package_name = "packaged-ripgrep";
-        let application_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-16.0.0";
+        let package_name = "packaged-tool";
+        let application_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture-seed-1";
         let runtime_base = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-empty-runtime-1";
-        let pin_path = "/td/store/cccccccccccccccccccccccccccccccc-ripgrep-seed-source";
+        let pin_path = "/td/store/cccccccccccccccccccccccccccccccc-zlib-x86-64-source";
         let application_path = format!("{TD_STORE_DIR}/{application_base}");
         let runtime_path = format!("{TD_STORE_DIR}/{runtime_base}");
         let manifest = declaration
@@ -8281,14 +8314,13 @@ mod tests {
         .unwrap();
         let steps = BTreeMap::from([
             ("empty-runtime".to_string(), runtime_base.to_string()),
-            ("ripgrep-seed".to_string(), application_base.to_string()),
+            ("fixture-seed".to_string(), application_base.to_string()),
         ]);
-        let seeds = BTreeMap::from([("ripgrep-seed-source".to_string(), pin_path.to_string())]);
+        let seeds = BTreeMap::from([("zlib-x86-64-source".to_string(), pin_path.to_string())]);
         let store = BTreeSet::from([application_path.clone(), runtime_path.clone()]);
-        let payloads = payload_closure(&["ripgrep-seed"]).unwrap();
 
         let report = application_store_closure_report(
-            "ripgrep-seed",
+            "fixture-seed",
             package_name,
             declaration,
             &spec,
@@ -8303,15 +8335,15 @@ mod tests {
         );
         assert!(report.contains(&format!("runtime\tempty-runtime\t{runtime_path}\n")));
         assert!(report.contains(&format!(
-            "payload\trecipe\tripgrep-seed\t{application_path}\tretained\n"
+            "payload\trecipe\tfixture-seed\t{application_path}\tretained\n"
         )));
         assert!(report.contains(&format!(
-            "payload\tpin\tripgrep-seed-source\t{pin_path}\tbuild-only\n"
+            "payload\tpin\tzlib-x86-64-source\t{pin_path}\tbuild-only\n"
         )));
 
         let missing_runtime = BTreeSet::from([application_path]);
         let error = application_store_closure_report(
-            "ripgrep-seed",
+            "fixture-seed",
             package_name,
             declaration,
             &spec,
@@ -8329,9 +8361,9 @@ mod tests {
 
     #[test]
     fn application_store_query_refuses_a_short_or_mismatched_runtime_edge() {
-        let recipe = catalog::lookup("ripgrep-seed").unwrap();
+        let (recipe, payloads) = foreign_application_fixture();
         let declaration = recipe.application.as_ref().unwrap();
-        let application_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-16.0.0";
+        let application_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture-seed-1";
         let runtime_base = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-empty-runtime-1";
         let application_path = format!("{TD_STORE_DIR}/{application_base}");
         let runtime_path = format!("{TD_STORE_DIR}/{runtime_base}");
@@ -8351,16 +8383,15 @@ mod tests {
         .unwrap();
         let steps = BTreeMap::from([
             ("empty-runtime".to_string(), runtime_base.to_string()),
-            ("ripgrep-seed".to_string(), application_base.to_string()),
+            ("fixture-seed".to_string(), application_base.to_string()),
         ]);
         let seeds = BTreeMap::from([(
-            "ripgrep-seed-source".to_string(),
-            "/td/store/cccccccccccccccccccccccccccccccc-ripgrep-seed-source".to_string(),
+            "zlib-x86-64-source".to_string(),
+            "/td/store/cccccccccccccccccccccccccccccccc-zlib-x86-64-source".to_string(),
         )]);
         let store = BTreeSet::from([application_path, runtime_path]);
-        let payloads = payload_closure(&["ripgrep-seed"]).unwrap();
         let error = application_store_closure_report(
-            "ripgrep-seed",
+            "fixture-seed",
             &recipe.name,
             declaration,
             &spec,
@@ -8391,7 +8422,7 @@ mod tests {
         assert!(error.contains("is not an application"), "{error}");
         let error = application_closure_cli(
             &TEST_ADMISSION,
-            &["ripgrep-seed".to_string(), "empty-runtime".to_string()],
+            &["mail".to_string(), "empty-runtime".to_string()],
         )
         .unwrap_err();
         assert!(
@@ -8487,12 +8518,10 @@ mod tests {
             answer.build_root_members,
             [
                 "cpu-microcode",
-                "fd",
                 "gcc-runtime",
                 "git-x86-64",
                 "glibc-x86-64",
                 "linux-x86-64",
-                "ripgrep",
                 "td-agent",
                 "td-audio",
                 "td-authd",
@@ -10683,8 +10712,7 @@ chmod 755 '{}'
             roots,
             [
                 "rust-toolchain",
-                "ripgrep",
-                "fd",
+                "td-txt-dynamic",
                 "td-sh",
                 "td-util",
                 "td-txt"
@@ -10712,12 +10740,13 @@ chmod 755 '{}'
             ["build-root-hello-test"]
         );
 
-        let lw = env::temp_dir().join(format!("td-allowed-builds-{}", process::id()));
+        let owned = crate::test_temp::TempDir::new("td-allowed-builds").unwrap();
+        let lw = owned.path().join("ladder");
         let free = shared_test_runner(&lw);
         assert!(free.ensure_build_allowed("system-x86-64").is_ok());
         assert_eq!(free.allowed_builds_env(), None);
         let confined = shared_test_runner(&lw).with_allowed_builds(stems);
-        assert!(confined.ensure_build_allowed("ripgrep").is_ok());
+        assert!(confined.ensure_build_allowed("td-txt-dynamic").is_ok());
         let refused = confined.ensure_build_allowed("system-x86-64").unwrap_err();
         assert!(refused.contains("extra_builds"), "{refused}");
         // Each build entry asks first, before any I/O this inert runner
@@ -10744,10 +10773,12 @@ chmod 755 '{}'
         // A runner confined again holds to both.
         let set = |s: &[&str]| s.iter().map(|x| (*x).to_string()).collect::<BTreeSet<_>>();
         let nested = shared_test_runner(&lw)
-            .with_allowed_builds(set(&["fd", "ripgrep"]))
-            .with_allowed_builds(set(&["ripgrep", "hello"]));
-        assert_eq!(nested.allowed_builds_env().as_deref(), Some("ripgrep"));
-        let _ = fs::remove_dir_all(&lw);
+            .with_allowed_builds(set(&["td-util", "td-txt-dynamic"]))
+            .with_allowed_builds(set(&["td-txt-dynamic", "hello"]));
+        assert_eq!(
+            nested.allowed_builds_env().as_deref(),
+            Some("td-txt-dynamic")
+        );
     }
 
     /// A recipe source reaches the checks whose closure, declared builds
@@ -10757,17 +10788,14 @@ chmod 755 '{}'
     /// beside a reached entry too, so the gate runs every check.
     #[test]
     fn a_recipe_source_reaches_the_checks_of_its_readers() {
-        // ripgrep is in rust-toolchain's declared builds and an input of
+        // td-txt-dynamic is in rust-toolchain's declared builds and an input of
         // rust-toolchain-test.
-        for scope in [
-            "recipes/src/recipes/ripgrep.rs",
-            "recipes/locks/ripgrep/Cargo.lock",
-        ] {
+        for scope in ["recipes/src/recipes/td-txt-dynamic.rs", "td-txt/Cargo.lock"] {
             let reach = checks_reaching(&[scope]).expect(scope);
             for check in ["rust-toolchain-test", "rust-toolchain"] {
                 assert!(reach.contains_key(check), "{scope}: {reach:?}");
             }
-            // Below the Rust toolchain, nothing builds ripgrep.
+            // Below the Rust toolchain, nothing builds td-txt-dynamic.
             assert!(
                 !reach.contains_key("build-root-hello-test"),
                 "{scope}: {reach:?}"
@@ -10801,7 +10829,7 @@ chmod 755 '{}'
             "recipes/src/recipes/noto-fonts.rs",
         ] {
             assert!(checks_reaching(&[scope]).is_err(), "{scope}");
-            let beside = ["recipes/src/recipes/ripgrep.rs", scope];
+            let beside = ["recipes/src/recipes/td-txt-dynamic.rs", scope];
             assert!(checks_reaching(&beside).is_err(), "{scope}");
         }
     }
@@ -11308,16 +11336,24 @@ chmod 755 '{}'
                 .map(|(n, d)| ((*n).to_string(), (*d).to_string()))
                 .collect()
         };
-        let was = c(&[("check", "a"), ("recipe ripgrep", "b"), ("lock x", "c")]);
-        let now = c(&[("check", "a"), ("recipe ripgrep", "B"), ("sources fd", "d")]);
+        let was = c(&[
+            ("check", "a"),
+            ("recipe td-txt-dynamic", "b"),
+            ("lock x", "c"),
+        ]);
+        let now = c(&[
+            ("check", "a"),
+            ("recipe td-txt-dynamic", "B"),
+            ("sources td-util", "d"),
+        ]);
         assert_ne!(verdict_key_of(&was), verdict_key_of(&now));
         assert_eq!(
             component_changes(&was, &now, 12),
-            "changed recipe ripgrep, new sources fd, gone lock x"
+            "changed recipe td-txt-dynamic, new sources td-util, gone lock x"
         );
         assert_eq!(
             component_changes(&was, &now, 1),
-            "changed recipe ripgrep, and 2 more"
+            "changed recipe td-txt-dynamic, and 2 more"
         );
         let text = serialize_check_verdict_memo("k1", &was);
         assert!(parse_check_verdict_memo(&text, "k1"));
@@ -11341,7 +11377,7 @@ chmod 755 '{}'
             .unwrap();
         let said = why("k2");
         assert!(said.starts_with("since the last pass here"), "{said}");
-        assert!(said.ends_with("changed recipe ripgrep, new sources fd, gone lock x"));
+        assert!(said.ends_with("changed recipe td-txt-dynamic, new sources td-util, gone lock x"));
         fs::write(
             runner.check_verdict_memo_path("td-sh-test", 1, "k1"),
             serialize_check_verdict_memo("k1", &[]),
@@ -11768,10 +11804,10 @@ chmod 755 '{}'
             "a recipe check runs no boot harness: {names:?}"
         );
         for name in [
-            "recipe ripgrep",
-            "sources ripgrep",
-            "lock recipes/locks/ripgrep/Cargo.lock",
-            "seed ripgrep-source",
+            "recipe td-txt-dynamic",
+            "sources td-txt-dynamic",
+            "lock td-txt/Cargo.lock",
+            "seed td-txt-dynamic-source",
             "check-body",
         ] {
             assert!(names.contains(&name), "{name}: {names:?}");
@@ -12098,19 +12134,19 @@ chmod 755 '{}'
         };
         let was = c(&[
             ("check", "1"),
-            ("recipe ripgrep", "2"),
+            ("recipe td-txt-dynamic", "2"),
             ("builder-engine", "3"),
             ("evaluator", "4"),
         ]);
         let engine = c(&[
             ("check", "1"),
-            ("recipe ripgrep", "2"),
+            ("recipe td-txt-dynamic", "2"),
             ("builder-engine", "x"),
             ("evaluator", "4"),
         ]);
         let both = c(&[
             ("check", "1"),
-            ("recipe ripgrep", "2"),
+            ("recipe td-txt-dynamic", "2"),
             ("builder-engine", "x"),
             ("evaluator", "y"),
         ]);
@@ -12121,14 +12157,14 @@ chmod 755 '{}'
         // Any other component beside them runs the check.
         let recipe = c(&[
             ("check", "1"),
-            ("recipe ripgrep", "z"),
+            ("recipe td-txt-dynamic", "z"),
             ("builder-engine", "x"),
             ("evaluator", "4"),
         ]);
         assert!(!engine_only_change(&was, &recipe));
         let script = c(&[
             ("check", "9"),
-            ("recipe ripgrep", "2"),
+            ("recipe td-txt-dynamic", "2"),
             ("builder-engine", "3"),
             ("evaluator", "4"),
         ]);

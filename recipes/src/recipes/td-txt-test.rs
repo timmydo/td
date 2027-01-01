@@ -102,7 +102,13 @@ pub fn recipe() -> Recipe {
                      got=$('{bin}' sed -n '2{{s/e/E/;p}}' {{root}}/smoke/in.txt) || {{ echo 'td-txt sed failed' >&2; exit 1; }}; \
                      test \"$got\" = bEta || {{ echo \"td-txt sed printed $got, want bEta\" >&2; exit 1; }}; \
                      got=$(printf 'asset\\tAb09\\n' | '{{in:td-awk}}/bin/td-awk' -F '\\t' -v key=asset '$1 == key && $2 !~ /[^0-9a-fA-F]/ {{print tolower($2)}}') || exit 1; \
-                     test \"$got\" = ab09 || {{ echo 'td-awk record selection failed' >&2; exit 1; }}"
+                     test \"$got\" = ab09 || {{ echo 'td-awk record selection failed' >&2; exit 1; }}; \
+                     got=$(printf 'sandbox oracle 12\\nsandbox\\toracle\\t34\\n' | '{bin}' sed -nE 's|^sandbox\\toracle\\t([0-9]+)$|\\1|p') || exit 1; \
+                     test \"$got\" = 34 || {{ echo 'td-txt ledger selection failed' >&2; exit 1; }}; \
+                     printf '/bin/td-mux connect\\n/bin/td-mux\\000connect\\000' > near; \
+                     printf '/bin/td-mux\\000connect\\000--hold\\000' > exact; \
+                     got=$('{bin}' sed -ns '1{{\\|^/bin/td-mux\\x00connect\\x00|F;}}' near exact) || exit 1; \
+                     test \"$got\" = exact || {{ echo 'td-txt cmdline selection failed' >&2; exit 1; }}"
                 ),
             ],
         )

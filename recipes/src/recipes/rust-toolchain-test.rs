@@ -13,12 +13,12 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 // crate, denies `unwrap()` under `--deny clippy::unwrap_used` and passes
 // the repaired one (recipes/src/probes/rust_clippy.rs).
 //
-// The userland: ripgrep and fd each name td glibc's
-// loader, carry a debug companion with the runtime's Build ID, a runtime
+// The userland: the dynamic td-txt probe names td glibc's
+// loader, carries a debug companion with the runtime's Build ID, a runtime
 // with no .symtab and a companion with .symtab and no DWARF, the
 // assembly-exception marker naming glibc, gcc-runtime and the prebuilt std,
 // and no /gnu/store bytes. The rust-toolchain check's userland proof
-// runs them; this recipe holds their ELF.
+// runs it. This recipe checks its ELF.
 //
 // Every step runs the root's bash with PATH the root's /usr/bin alone, and
 // readelf and grep are the root's: no subject is on PATH, and each is
@@ -40,7 +40,7 @@ const RELINKED: &[&str] = &[
 ];
 
 /// The Rust userland and the binary of each the proofs run.
-const PRODUCTS: &[(&str, &str)] = &[("ripgrep", "rg"), ("fd", "fd")];
+const PRODUCTS: &[(&str, &str)] = &[("td-txt-dynamic", "td-txt")];
 
 /// Compiles a lint-free crate and one using `unwrap()` under
 /// `--deny clippy::unwrap_used`, then the repaired one.
@@ -179,7 +179,7 @@ pub fn recipe() -> Recipe {
     }
     steps.push(Step::WriteFile {
         path: "{out}/result".into(),
-        content: "PASS: upstream Rust 1.101.0 runs on td glibc, gcc-runtime and zlib, links through td-link and rust-lld, builds with Cargo offline and lints with Clippy; ripgrep and fd name td glibc's loader and carry Build-ID-matched debug companions\n".into(),
+        content: "PASS: upstream Rust 1.101.0 runs on td glibc, gcc-runtime and zlib, links through td-link and rust-lld, builds with Cargo offline and lints with Clippy; the dynamic td-txt probe names td glibc's loader and carries a Build-ID-matched debug companion\n".into(),
         exec: false,
     });
     steps.push(Step::Require {
@@ -193,7 +193,7 @@ pub fn recipe() -> Recipe {
         .steps(steps)
         .checks(vec![RecipeCheck::new(
             r#"
-echo ">> recipe-check rust-toolchain-test: in the Debian build root, upstream Rust 1.101.0's relinked executables, lib links and gcc-ld are td's, rustc links through td-link and rust-lld, Cargo builds offline, Clippy denies unwrap(), and ripgrep and fd carry td glibc's loader and Build-ID-matched debug companions"
+echo ">> recipe-check rust-toolchain-test: in the Debian build root, upstream Rust 1.101.0's relinked executables, lib links and gcc-ld are td's, rustc links through td-link and rust-lld, Cargo builds offline, Clippy denies unwrap(), and the dynamic td-txt probe carries td glibc's loader and a Build-ID-matched debug companion"
 : "${TD_RECIPE_EVAL:=$PWD/target/release/td-recipe-eval}"
 exec "$TD_RECIPE_EVAL" check-run rust-toolchain-test 1
 "#,
@@ -209,8 +209,7 @@ const INPUTS: &[&str] = &[
     "glibc-x86-64",
     "gcc-runtime",
     "zlib-x86-64",
-    "ripgrep",
-    "fd",
+    "td-txt-dynamic",
 ];
 
 #[cfg(test)]
@@ -224,7 +223,7 @@ mod tests {
         crate::shared::assert_build_root_test(
             &super::recipe(),
             super::INPUTS,
-            &["rust-toolchain", "td-link", "ripgrep", "fd"],
+            &["rust-toolchain", "td-link", "td-txt-dynamic"],
         );
     }
 

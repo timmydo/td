@@ -4950,17 +4950,16 @@ pub(crate) mod tests {
     // and must leave a crate that is already its own root untouched.
     #[test]
     fn an_extracted_crate_is_detached_from_any_ambient_workspace() {
-        let dir = unique_tmp_dir("detach");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_temp::TempDir::new("feed-detach").unwrap();
         let manifest = dir.join("Cargo.toml");
 
         // A plain upstream manifest gains the terminating table.
-        std::fs::write(&manifest, "[package]\nname = \"rg\"\n").unwrap();
+        std::fs::write(&manifest, "[package]\nname = \"tool\"\n").unwrap();
         detach_from_workspace(&manifest).unwrap();
         let once = std::fs::read_to_string(&manifest).unwrap();
         assert!(once.contains("[workspace]"), "{once}");
         assert!(
-            once.contains("name = \"rg\""),
+            once.contains("name = \"tool\""),
             "the package must survive: {once}"
         );
         // Re-running leaves it byte-identical (a warm re-extracts and re-detaches).
@@ -5020,7 +5019,6 @@ pub(crate) mod tests {
             text.lines().any(|l| l == "[workspace]"),
             "the table header must stand alone: {text:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

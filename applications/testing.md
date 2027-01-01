@@ -21,10 +21,9 @@ packaged selftest, boot oracle — with **network never in the gate**.
    pinned archive unpacks to the declared tree shape, that the entry point
    exists and is executable, that the declared runtime resolves, that no
    setuid bit or device node survives, and that the ELF is fully static or
-   names the runtime's interpreter rather than the host's. The first seed
-   takes the static branch; the dynamic interpreter/library branch arrives
-   with the first toolkit seed. These are ordinary recipe checks and run in
-   the ordinary recipe gate.
+   names the runtime's interpreter. There is currently no pinned prebuilt
+   application. The builder tests exercise static validation with fixtures.
+   td-app checks the interpreter and libraries of downloaded Flathub trees.
 3. **Jail**: the three seccomp layers of `applications/jail.md`, source
    invariants pinning the parent-death/containment ordering and a
    behavioral parent-death regression, plus in-guest assertions from
@@ -175,19 +174,16 @@ packaged selftest, boot oracle — with **network never in the gate**.
      the pure argv/template audit, over every field the builder expands
      (including `Run` environment values), since this is the assertion
      whose violation is otherwise silent;
-   - the interpreter assertion: the first seed is proved fully static, which is
-     also a concrete demonstration that an interpreter cannot prevent direct
-     execution outside a jail. The later dynamic payload's `PT_INTERP` must be
-     absent from the built image tree and is asserted against the image, not
-     assumed;
+   - static package fixtures prove the interpreter is absent. A static
+     binary can run directly outside a jail. For a dynamic payload the
+     image checks that its `PT_INTERP` path is absent from the image root.
    - the closure query reports every marked path, and the set matches
      the reviewed pin list exactly — including the application→runtime
      edge, which exists only because the spec carries the runtime's full
-     store path. `ripgrep-seed`'s check binds the recipe-graph and
-     registered-store queries' answers, proves the exact
-     app→`empty-runtime` collector edge, and reports its reviewed archive
-     as a build-only provenance input rather than a retained runtime path;
-   - metadata normalization, checked for the first seed: no
+     store path. A fixture exercises the application and store closure
+     report with a marked pin, an exact `empty-runtime` store edge and a
+     build-only source archive.
+   - static package fixtures check metadata normalization. No
      setuid/setgid bit, file capability, security xattr, device node or escaping
      symlink survives packaging;
    - a package's launcher name collides with no applet farm.

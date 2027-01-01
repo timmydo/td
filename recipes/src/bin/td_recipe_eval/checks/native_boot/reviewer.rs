@@ -2,7 +2,7 @@
 //! own (td-forge/DESIGN.md, "The reviewer as a service"). The review's inner
 //! sandbox runs there, a second one inside td-jail's. The forge is a script
 //! behind the guest's own sshd, and the agent's CLI a foreign-shaped glibc
-//! `rg`. Its reply includes text read from the branch in the inner sandbox.
+//! `td-txt`. Its reply includes text read from the branch in the inner sandbox.
 use super::*;
 use native_server::devbox::foreign_program;
 
@@ -31,8 +31,8 @@ impl Staged {
         fs::copy(runner.control_builder_path(), &builder)
             .and_then(|_| fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)))
             .map_err(|e| format!("copy td-builder: {e}"))?;
-        let ripgrep = native_server::output(runner, "ripgrep")?;
-        foreign_program(runner.admission, &ripgrep.join("bin/rg"), &place("cli"))?;
+        let probe = native_server::output(runner, "td-txt-dynamic")?;
+        foreign_program(runner.admission, &probe.join("bin/td-txt"), &place("cli"))?;
         for (name, text) in [("forge", FORGE), ("guest", GUEST)] {
             let path = place(name);
             fs::write(&path, text)

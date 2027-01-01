@@ -1228,11 +1228,12 @@ pub const GREETER_MARKER: &str = "TD-GREETER-OK";
 /// Shape checks prove only static closure; the greeter can otherwise false-pass (#547).
 pub const CORE_TOOLS_RUNTIME_MARKER: &str = "TD-CORE-TOOLS-RUN-OK";
 
-/// Printed by the root-owned health target only after unprivileged `/bin/rg` finds
-/// the exact hostname line and `/bin/fd` finds the exact hostname path on the EROFS
-/// root. One marker covers the pair because both commands must pass before it is
-/// emitted; either failure withholds boot success and names the failing command.
-pub const RIPGREP_FD_RUNTIME_MARKER: &str = "TD-RG-FD-RUN-OK";
+/// The primary user must get the exact hostname from grep and its exact
+/// path from find before boot can be declared healthy.
+pub const SEARCH_RUNTIME_MARKER: &str = "TD-SEARCH-RUN-OK";
+
+/// The host-tool guard exempts only this complete guest assignment.
+pub const FIND_BOOT_PROBE: &str = "f=$(/bin/find /etc -maxdepth 1 -name hostname)";
 
 /// Printed by the root-owned health target only after the unprivileged user can
 /// initialize a bare repository, clone it, commit and push to it, then clone it
@@ -1277,9 +1278,8 @@ pub const ROOT_SSH_REFUSAL_KEY_FINGERPRINT: &str =
 /// (applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch).
 pub const SU_ABSENT_MARKER: &str = "TD-SU-ABSENT";
 
-/// Printed only after the unprivileged login user's probes pass for every td-util /bin
-/// name, including silent exit 1 from false. Absolute paths cover the shipped symlinks,
-/// argv[0] dispatch and the /proc and /dev/kmsg reads skipped in the sandbox.
+/// The primary user's probe for the td-util farm, including silent exit 1
+/// from false. The separate find link is covered by SEARCH_RUNTIME_MARKER.
 pub const TD_UTIL_RUNTIME_MARKER: &str = "TD-UTIL-RUN-OK";
 
 /// Printed by the root-owned health target only after both `/bin` names the static td-txt
@@ -1290,11 +1290,9 @@ pub const TD_UTIL_RUNTIME_MARKER: &str = "TD-UTIL-RUN-OK";
 /// failure is not a grep that dies, it is a grep that ANSWERS WRONGLY — which would mark a
 /// broken root healthy in silence. So the probe greps the live `/proc/mounts` for the root
 /// line and requires the DISCRIMINATING answer, which also re-proves on the real image that a
-/// zero-`st_size` procfs file is read as a stream. `/bin/sed` has no boot-path duty at all,
-/// so it is proven here or nowhere.
+/// zero-`st_size` procfs file is read as a stream. The sed probe checks both
+/// line selection and substitution on the installed release file.
 pub const TD_TXT_RUNTIME_MARKER: &str = "TD-TXT-RUN-OK";
-
-pub const FIND_BOOT_PROBE: &str = "/bin/find /etc/os-release -maxdepth 0 >/dev/null 2>&1 || u=0; ";
 
 /// Printed by `/etc/bootsuccess` ONLY after every `/bin` name the static td-init multicall
 /// serves has been exercised by its absolute `/bin` path. Unlike the td-util farm, three of
@@ -3854,7 +3852,11 @@ mod tests {
             &crate::types::Recipe::gnu("x", "1").application(application)
         ));
         assert!(payload_is_misplaced(
-            &crate::types::Recipe::gnu("x", "1").source_input("ripgrep-seed-source")
+            &crate::types::Recipe::gnu("x", "1")
+                .source_input("fixture-source")
+                .source_pin(
+                    crate::types::SourcePin::new("fixture-source", "u", "s", "f").mark_foreign()
+                )
         ));
         assert!(!payload_is_misplaced(&crate::types::Recipe::gnu("x", "1")));
         let misplaced: Vec<&str> = catalog::all()

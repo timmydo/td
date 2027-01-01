@@ -852,11 +852,11 @@ mod tests {
     #[test]
     fn a_yanked_or_preview_crate_version_is_no_release() {
         let index = concat!(
-            r#"{"name":"fd-find","vers":"10.4.0","yanked":false}"#,
+            r#"{"name":"tool","vers":"10.4.0","yanked":false}"#,
             "\n",
-            r#"{"name":"fd-find","vers":"10.5.0","yanked":true}"#,
+            r#"{"name":"tool","vers":"10.5.0","yanked":true}"#,
             "\n",
-            r#"{"name":"fd-find","vers":"11.0.0-beta.1","yanked":false}"#,
+            r#"{"name":"tool","vers":"11.0.0-beta.1","yanked":false}"#,
             "\n",
             r#"{"name":"wasi","vers":"0.11.1+wasi-snapshot-preview1","yanked":false}"#,
             "\n"

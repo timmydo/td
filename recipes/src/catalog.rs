@@ -239,52 +239,10 @@ mod tests {
     }
 
     #[test]
-    fn first_seed_binds_one_foreign_pin_to_one_payload_runtime() {
-        let seed = lookup("ripgrep-seed").expect("ripgrep seed recipe");
-        assert!(
-            seed.is_foreign(),
-            "the prebuilt source pin must mark its recipe"
-        );
-        assert!(seed.is_foreign_source());
-        assert_eq!(seed.name, "ripgrep-seed");
-        assert_eq!(seed.version, "16.0.0");
-        assert_eq!(seed.source_input.as_deref(), Some("ripgrep-seed-source"));
-        assert_eq!(seed.payload_inputs, Some(vec!["empty-runtime".to_string()]));
-        let declaration = seed.application.as_ref().expect("application declaration");
-        assert_eq!(declaration.runtime(), "empty-runtime");
-        assert_eq!(declaration.entry(), "/app/bin/rg");
-        let launcher = seed
-            .application_launcher
-            .as_ref()
-            .expect("application launcher declaration");
-        assert_eq!(launcher.display_name(), "Ripgrep");
-        assert_eq!(
-            launcher.search_terms().collect::<Vec<_>>(),
-            vec!["ripgrep", "rg", "search", "text", "files"]
-        );
-        assert_eq!(
-            seed.application_permissions
-                .as_ref()
-                .map(td_engine::permissions::PermissionPolicy::to_keyfile)
-                .as_deref(),
-            Some("format=1\n")
-        );
-        assert!(seed.steps.as_ref().is_some_and(|steps| {
-            steps.last().is_some_and(|step| {
-                matches!(
-                    step,
-                    crate::types::Step::ValidateStaticApplication { entry, runtime }
-                        if entry == declaration.entry() && runtime == declaration.runtime()
-                )
-            }) && steps.iter().any(|step| {
-                matches!(
-                    step,
-                    crate::types::Step::Unpack { input, .. }
-                        if input == "{payload:ripgrep-seed-source}"
-                )
-            })
-        }));
-
+    fn no_recipe_derives_from_a_prebuilt_application_pin() {
+        for (stem, recipe) in all() {
+            assert!(!recipe.is_foreign_source(), "{stem}: foreign source");
+        }
         let runtime = lookup("empty-runtime").expect("empty runtime recipe");
         assert!(!runtime.is_foreign());
         assert!(runtime.application.is_none());
@@ -535,6 +493,20 @@ mod tests {
                 continue;
             }
             cargo.push(stem);
+            let root = recipe
+                .local_source
+                .as_deref()
+                .expect("in-tree Cargo target");
+            assert_eq!(
+                recipe.cargo_lock,
+                Some(format!("{root}/Cargo.lock")),
+                "{stem}"
+            );
+            assert_eq!(recipe.source_input, Some(format!("{stem}-source")));
+            assert!(
+                recipe.source_pins.as_deref().unwrap_or_default().is_empty(),
+                "{stem}: external Cargo target"
+            );
             assert!(
                 recipe.build_root,
                 "{stem}: Cargo target must declare the build root"
@@ -553,8 +525,6 @@ mod tests {
         assert_eq!(
             cargo,
             [
-                "fd",
-                "ripgrep",
                 "td-agent",
                 "td-awk",
                 "td-db-server",
@@ -587,6 +557,7 @@ mod tests {
                 "td-term",
                 "td-time",
                 "td-tls-peers",
+                "td-txt-dynamic",
                 "td-web",
                 "td-x509-limbo",
             ]
@@ -836,6 +807,8 @@ mod tests {
                 "td-toml",
                 "td-tpm",
                 "td-transport",
+                "td-txt",
+                "td-txt-model",
                 "td-ui",
                 "td-unicode",
                 "td-url",
@@ -1323,13 +1296,13 @@ mod named_dirs_tests {
         }
         for per_recipe in [
             "recipes/src/recipes/zlib-x86-64.rs",
-            "recipes/src/recipes/ripgrep.rs",
+            "recipes/src/recipes/td-awk.rs",
         ] {
             assert!(!files.contains(&per_recipe), "{per_recipe} fingerprinted");
         }
         let digest = |s| recipe_source_digest(s).expect(s);
-        assert_ne!(digest("ripgrep"), digest("fd"));
-        assert_eq!(digest("ripgrep").len(), 64);
+        assert_ne!(digest("td-awk"), digest("td-txt-dynamic"));
+        assert_eq!(digest("td-awk").len(), 64);
         // Every recipe has one, and none is the empty set's: each reads at
         // least its own file.
         const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

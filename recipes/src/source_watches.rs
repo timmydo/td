@@ -40,8 +40,6 @@ const GIT_NERD_FONTS: &str =
     "https://github.com/ryanoasis/nerd-fonts.git/info/refs?service=git-upload-pack";
 const GIT_NOTO_LATIN_GREEK_CYRILLIC: &str =
     "https://github.com/notofonts/latin-greek-cyrillic.git/info/refs?service=git-upload-pack";
-const GIT_RIPGREP: &str =
-    "https://github.com/BurntSushi/ripgrep.git/info/refs?service=git-upload-pack";
 const GIT_ZLIB: &str = "https://github.com/madler/zlib.git/info/refs?service=git-upload-pack";
 const GIT_INTEL_MICROCODE: &str =
     "https://github.com/intel/Intel-Linux-Processor-Microcode-Data-Files.git/info/refs?service=git-upload-pack";
@@ -110,13 +108,6 @@ const WATCHES: &[(&str, Watch)] = &[
         Watch::Index {
             index: "https://curl.se/docs/caextract.html",
             pattern: "cacert-{}.pem",
-        },
-    ),
-    (
-        "fd-source",
-        Watch::Index {
-            index: "https://index.crates.io/fd/-f/fd-find",
-            pattern: "\"vers\":\"{}\"",
         },
     ),
     (
@@ -377,20 +368,6 @@ const WATCHES: &[(&str, Watch)] = &[
         Watch::Index {
             index: "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/",
             pattern: "openssh-{}.tar.gz",
-        },
-    ),
-    (
-        "ripgrep-seed-source",
-        Watch::Index {
-            index: GIT_RIPGREP,
-            pattern: "refs/tags/{}",
-        },
-    ),
-    (
-        "ripgrep-source",
-        Watch::Index {
-            index: "https://index.crates.io/ri/pg/ripgrep",
-            pattern: "\"vers\":\"{}\"",
         },
     ),
     (

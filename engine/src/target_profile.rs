@@ -93,8 +93,6 @@ pub const ASSEMBLY_EXCEPTIONS: &[(&str, &str)] = &[
 /// this roster adds Rust/LLVM and is pinned against both Cargo and direct-rustc
 /// recipes by the catalog tests.
 pub const RUST_PROFILED_RECIPES: &[&str] = &[
-    "fd",
-    "ripgrep",
     "td-agent",
     "td-audio",
     "td-authd",
@@ -156,6 +154,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-time",
     "td-tls-peers",
     "td-txt",
+    "td-txt-dynamic",
     "td-update",
     "td-util",
     "td-vm-guest",

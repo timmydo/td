@@ -1914,7 +1914,7 @@ oracle prints. Without the marker a bus which never came up would leave
 the boot GREEN, and a deployment marked successful is the thing that is
 hard to walk back.
 
-The farm probes the bus alongside ripgrep, fd, sshd, td-util, td-txt,
+The farm probes the bus alongside sshd, td-util, td-txt,
 td-init and td-login. The bus probe reports without voting. It
 prints the marker when the probe answers and never sets `healthy=0` when
 it does not.

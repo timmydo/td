@@ -2,8 +2,8 @@ use crate::shared::{BUILD_ROOT_GLIBC, BUILD_ROOT_PATH as PATH, BUILD_ROOT_SH as 
 use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 
 // rust-userland-auto-test: the runtime contract of the Rust userland the
-// auto graph builds. ripgrep and fd hold td glibc's exact dynamic closure,
-// td-news, td-mail and td-web are td-owned static PIEs, and all five run.
+// auto graph builds. The test-only td-txt uses td glibc's exact dynamic
+// closure. td-news, td-mail and td-web are td-owned static PIEs.
 //
 // Every step runs in the Debian build root under its bash with PATH the
 // root's /usr/bin alone, and grades with the root's readelf, grep and sed:
@@ -11,8 +11,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 
 /// The subjects, and td glibc for its loader's path.
 const INPUTS: &[&str] = &[
-    "ripgrep",
-    "fd",
+    "td-txt-dynamic",
     "td-news",
     "td-mail",
     "td-web",
@@ -109,15 +108,13 @@ fn static_contract(label: &str, binary: &str) -> Step {
 }
 
 pub fn recipe() -> Recipe {
-    let rg = "{in:ripgrep}/bin/rg";
-    let fd = "{in:fd}/bin/fd";
+    let txt = "{in:td-txt-dynamic}/bin/td-txt";
     let news = "{in:td-news}/bin/td-news";
     let mail = "{in:td-mail}/bin/td-mail";
     let web = "{in:td-web}/bin/td-web";
     let fixture = "{root}/fixtures/known-needle.txt";
     let mut steps = vec![
-        dynamic_contract("ripgrep", rg, "ld-linux-x86-64.so.2\nlibc.so.6"),
-        dynamic_contract("fd", fd, "libc.so.6"),
+        dynamic_contract("td-txt-dynamic", txt, "ld-linux-x86-64.so.2\nlibc.so.6"),
         // The three applications are td's own root crates built static
         // from the checkout by the Cargo runner over td-ui
         // (applications/updates.md#td-mail-and-td-news, td-web/DESIGN.md §3):
@@ -142,10 +139,8 @@ pub fn recipe() -> Recipe {
                 SH,
                 "-c",
                 &format!(
-                    "actual=$('{rg}' --color never --no-filename '^needle$' '{fixture}') || {{ echo 'ripgrep search failed' >&2; exit 1; }}; \
-                     [ \"$actual\" = 'needle' ] || {{ echo \"ripgrep returned unexpected output: $actual\" >&2; exit 1; }}; \
-                     actual=$('{fd}' --color never --absolute-path '^known-needle[.]txt$' '{{root}}/fixtures') || {{ echo 'fd search failed' >&2; exit 1; }}; \
-                     [ \"$actual\" = '{fixture}' ] || {{ echo \"fd returned unexpected output: $actual\" >&2; exit 1; }}; \
+                    "actual=$('{txt}' grep -Fx needle '{fixture}') || {{ echo 'td-txt search failed' >&2; exit 1; }}; \
+                     [ \"$actual\" = 'needle' ] || {{ echo \"td-txt returned unexpected output: $actual\" >&2; exit 1; }}; \
                      usage=$('{news}' --help 2>&1) || {{ echo 'td-news --help failed' >&2; exit 1; }}; \
                      case \"$usage\" in *'Usage: td-news'*) :;; *) echo \"td-news --help returned unexpected output: $usage\" >&2; exit 1;; esac; \
                      usage=$('{mail}' --help 2>&1) || {{ echo 'td-mail --help failed' >&2; exit 1; }}; \
@@ -162,7 +157,7 @@ pub fn recipe() -> Recipe {
     });
     steps.push(Step::WriteFile {
         path: "{out}/result".into(),
-        content: "PASS: ripgrep and fd are target-built auto graph nodes with the declared td glibc runtime closure, td-news, td-mail and td-web are fully static PIEs over td-ui\n".into(),
+        content: "PASS: the dynamic td-txt probe is a target-built auto graph node with the declared td glibc runtime closure, td-news, td-mail and td-web are fully static PIEs over td-ui\n".into(),
         exec: false,
     });
     steps.push(Step::Require {
@@ -177,7 +172,7 @@ pub fn recipe() -> Recipe {
         .checks(vec![
             RecipeCheck::new(
                 r#"
-echo ">> recipe-check rust-userland-auto-test: build-plan --auto builds ripgrep, fd, td-news, td-mail and td-web with upstream Rust through td-link, verifies the exact dynamic runtime closure of the first two, the td-owned static PIE shape of the last three, and runs real searches and usage output, graded in the Debian build root"
+echo ">> recipe-check rust-userland-auto-test: build-plan --auto builds dynamic td-txt, td-news, td-mail and td-web with upstream Rust through td-link, verifies the exact dynamic runtime closure of the first, the td-owned static PIE shape of the last three, and runs real searches and usage output, graded in the Debian build root"
 : "${TD_RECIPE_EVAL:=$PWD/target/release/td-recipe-eval}"
 exec "$TD_RECIPE_EVAL" check-run rust-userland-auto-test 1
 "#,
@@ -188,13 +183,13 @@ exec "$TD_RECIPE_EVAL" check-run rust-userland-auto-test 1
 
 #[cfg(test)]
 mod tests {
-    /// The five programs are graded only by the root's bash and tools.
+    /// The four programs are graded only by the root's bash and tools.
     #[test]
     fn the_userland_is_graded_only_by_the_roots_bash_and_tools() {
         crate::shared::assert_build_root_test(
             &super::recipe(),
             super::INPUTS,
-            &["ripgrep", "fd", "td-news", "td-mail", "td-web"],
+            &["td-txt-dynamic", "td-news", "td-mail", "td-web"],
         );
     }
 }

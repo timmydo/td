@@ -548,14 +548,15 @@ mod tests {
 
     #[test]
     fn unchecked_recipes_have_zero_check_bodies() {
-        let fd = catalog::lookup("fd").unwrap();
-        assert!(recipe_checks(&fd).is_empty());
+        let awk = catalog::lookup("td-awk").unwrap();
+        assert!(recipe_checks(&awk).is_empty());
     }
 
     #[test]
-    fn retired_coreutils_has_no_recipe_or_lock() {
-        for name in ["uutils", "coreutils"] {
-            assert!(catalog::lookup(name).is_none());
+    fn retired_utilities_have_no_recipe_pin_or_lock() {
+        for name in ["uutils", "coreutils", "fd", "ripgrep", "ripgrep-seed"] {
+            assert!(catalog::lookup(name).is_none(), "retired recipe {name}");
+            assert!(td_recipe::source_pins::by_key(&format!("{name}-source")).is_none());
             let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("locks")
                 .join(name)
@@ -597,7 +598,7 @@ mod tests {
         let pins = td_recipe::source_pins::all();
         // source_pins::tests::catalog_carries_all_legacy_source_locks names
         // each of them.
-        assert_eq!(pins.len(), 154);
+        assert_eq!(pins.len(), 151);
         assert!(pins.iter().all(|pin| pin.key != "stage0-source"));
         // The build root lists through `build-root-pins` alone.
         assert!(pins.iter().all(|pin| !pin.key.starts_with("debian-root-")));
@@ -621,9 +622,7 @@ mod tests {
         assert!(!pins.iter().any(|pin| pin.key == "uutils-source"
             || pin.url.contains("/crates/coreutils/")
             || pin.url.contains("/uutils/coreutils/")));
-        assert!(pins
-            .iter()
-            .any(|pin| pin.key == "ripgrep-seed-source" && pin.foreign()));
+        assert!(pins.iter().all(|pin| !pin.foreign()));
         assert!(pins
             .iter()
             .all(|pin| pin.key != "btrfs-progs-x86-64-source"));
@@ -638,43 +637,6 @@ mod tests {
         ] {
             assert!(pins.iter().all(|pin| pin.key != key), "retired pin {key}");
         }
-    }
-
-    #[test]
-    fn rust_userland_recipes_own_their_fixed_output_source_pins() {
-        let platform: Vec<String> = ["rust-toolchain", "td-link", "glibc-x86-64"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let ripgrep = catalog::lookup("ripgrep").unwrap();
-        assert_eq!(ripgrep.source_input.as_deref(), Some("ripgrep-source"));
-        assert_eq!(ripgrep.native_inputs.as_deref(), Some(platform.as_slice()));
-        assert_eq!(
-            ripgrep.cargo_lock.as_deref(),
-            Some("recipes/locks/ripgrep/Cargo.lock")
-        );
-        let pins = ripgrep.source_pins.unwrap();
-        assert_eq!(pins.len(), 1);
-        assert_eq!(pins[0].key, "ripgrep-source");
-        assert_eq!(
-            pins[0].sha256,
-            "bc0622e53bb9c097500ebbd2db7f00e4ec332cd1a2432cad3f127ee21655f41b"
-        );
-
-        let fd = catalog::lookup("fd").unwrap();
-        assert_eq!(fd.source_input.as_deref(), Some("fd-source"));
-        assert_eq!(fd.native_inputs.as_deref(), Some(platform.as_slice()));
-        assert_eq!(
-            fd.cargo_lock.as_deref(),
-            Some("recipes/locks/fd/Cargo.lock")
-        );
-        let pins = fd.source_pins.unwrap();
-        assert_eq!(pins.len(), 1);
-        assert_eq!(pins[0].key, "fd-source");
-        assert_eq!(
-            pins[0].sha256,
-            "f7e6acb754467c87dddb589ea068a0b07249da8b99231fec1c329419c9cfc72e"
-        );
     }
 
     #[test]

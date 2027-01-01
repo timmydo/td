@@ -1179,11 +1179,11 @@ mod tests {
 
         // The `warm crate` form, whose dest is not the last field of the line
         // either. Short and malformed lines must not panic.
-        let crate_line: Vec<String> = ["warm", "crate", "fd-find", "10.2.0", "fd", "L"]
+        let crate_line: Vec<String> = ["warm", "crate", "tool-cli", "10.2.0", "tool", "L"]
             .iter()
             .map(|f| f.to_string())
             .collect();
-        assert_eq!(super::vendor_dest(&crate_line), "fd");
+        assert_eq!(super::vendor_dest(&crate_line), "tool");
         assert_eq!(super::vendor_dest(&[]), "?");
         assert_eq!(super::vendor_lock(&[]), None);
         assert!(super::vendor_argv(&[]).is_empty());

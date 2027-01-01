@@ -10,20 +10,14 @@ use crate::check_runner::{is_executable, RecipeCheckRunner, TD_STORE_DIR};
 // version; the two must move together on a libc bump (re #547).
 pub(super) const GLIBC_STAGE: &str = "stage/td/store/glibc-2.41-x86_64";
 
-/// The userland the proof runs, each with its binary, in the order
-/// `CheckRunner::RustToolchain` declares them.
-const PROVED_USERLAND: &[(&str, &str)] = &[("ripgrep", "rg"), ("fd", "fd")];
-
-/// The proof script's own tools, declared after `PROVED_USERLAND`: td-sh
-/// runs it, td-util serves `mkdir` and `uname` and td-txt `grep`, each a static
-/// multicall at `bin/<stem>`. None of them is a program the proof grades.
+/// A dynamically linked Cargo product, followed by the static multicalls
+/// the proof uses to run and check it.
+const PRODUCT: &str = "td-txt-dynamic";
 const SCRIPT_USERLAND: &[&str] = &["td-sh", "td-util", "td-txt"];
 
-// The toolchain's ELF shape, its rustc/Cargo/Clippy smokes and the shipped
-// userland's ELF and debug companions are rust-toolchain-test's, graded in
-// the Debian build root. This check keeps what needs the control plane: the
-// toolchain, and the userland it built, run in a host-free /td/store
-// namespace.
+// rust-toolchain-test grades the toolchain and the dynamic probe's ELF and
+// debug companion in the Debian build root. Here both run in a host-free
+// /td/store namespace.
 pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
     ensure_declared(CheckRunner::RustToolchain.extra_builds())?;
     runner.prepare_recipe_target("rust-toolchain")?;
@@ -45,17 +39,14 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         }
     }
 
-    let packages = PROVED_USERLAND
-        .iter()
-        .map(|(stem, binary)| built(runner, stem, binary))
-        .collect::<Result<Vec<_>, _>>()?;
+    let package = built(runner, PRODUCT, "td-txt")?;
     let tools = SCRIPT_USERLAND
         .iter()
         .map(|stem| Ok(format!("{}/bin/{stem}", built(runner, stem, stem)?)))
         .collect::<Result<Vec<_>, String>>()?;
-    prove_userland(runner, &packages, &tools)?;
+    prove_userland(runner, &package, &tools)?;
     println!(
-        "PASS: rust-toolchain: upstream Rust 1.101.0 rustc and Cargo, and the ripgrep and fd it built, run on td glibc under own-root /td/store with /gnu/store absent"
+        "PASS: rust-toolchain: upstream Rust 1.101.0 rustc and Cargo, and the dynamic td-txt it built, run on td glibc under own-root /td/store with /gnu/store absent"
     );
     Ok(())
 }
@@ -76,48 +67,35 @@ fn built(runner: &RecipeCheckRunner, stem: &str, binary: &str) -> Result<String,
     Ok(format!("{TD_STORE_DIR}/{}", path_basename(&tree)?))
 }
 
-/// The runner's declared builds must be `PROVED_USERLAND` then
+/// The runner's declared builds must be `PRODUCT` then
 /// `SCRIPT_USERLAND`, so the key and reach that read them name exactly what
 /// is built here.
 fn ensure_declared(declared: &[&str]) -> Result<(), String> {
-    let proved = PROVED_USERLAND.iter().map(|(stem, _)| stem);
-    if proved.clone().chain(SCRIPT_USERLAND).eq(declared) {
+    if declared.split_first() == Some((&PRODUCT, SCRIPT_USERLAND)) {
         return Ok(());
     }
     Err(format!(
         "rust-toolchain declares the builds [{}] but its product proof exercises \
          [{}] under [{}]; change both together",
         declared.join(" "),
-        proved.copied().collect::<Vec<_>>().join(" "),
+        PRODUCT,
         SCRIPT_USERLAND.join(" ")
     ))
 }
 
 fn prove_userland(
     runner: &RecipeCheckRunner,
-    packages: &[String],
+    package: &str,
     tools: &[String],
 ) -> Result<(), String> {
-    let ([rg, fd], [sh, util, txt]) = (packages, tools) else {
-        return Err(format!(
-            "the product proof got {} packages and {} tools",
-            packages.len(),
-            tools.len()
-        ));
+    let [sh, util, txt] = tools else {
+        return Err(format!("the product proof got {} tools", tools.len()));
     };
-    // Their versions come from the recipes, so a bump needs no edit to
-    // this proof.
-    let version = |stem: &str| {
-        catalog::lookup(stem)
-            .map(|r| r.version)
-            .ok_or_else(|| format!("no recipe `{stem}' for the product proof"))
-    };
-    let (rg_version, fd_version) = (version("ripgrep")?, version("fd")?);
-    // td-sh runs it with no PATH to search: every program is named by its
-    // store path, the multicalls by their applet argument. One build of
-    // each product may be visible, the plan's, so its companion and
-    // assembly-exception marker and its freedom from /gnu/store are checked
-    // on the very files that run; rust-toolchain-test grades their ELF.
+    let version = catalog::lookup(PRODUCT)
+        .map(|r| r.version)
+        .ok_or_else(|| format!("no recipe `{PRODUCT}' for the product proof"))?;
+    // With PATH disabled, use only the selected store paths. Check that
+    // the plan's probe is the only visible build of this version.
     let script = format!(
         "set -eu\n\
          test ! -e /gnu/store\n\
@@ -125,24 +103,20 @@ fn prove_userland(
          export PATH\n\
          util='{util}'\n\
          txt='{txt}'\n\
-         rg='{rg}/bin/rg'\n\
-         fd='{fd}/bin/fd'\n\
-         for p in {TD_STORE_DIR}/*-ripgrep-{rg_version}; do test \"$p\" = '{rg}' || exit 89; done\n\
-         for p in {TD_STORE_DIR}/*-fd-{fd_version}; do test \"$p\" = '{fd}' || exit 89; done\n\
-         for b in \"$rg\" \"$fd\"; do\n\
-           package=${{b%/bin/*}}\n\
-           test -f \"$package/lib/debug/bin/${{b##*/}}.debug\" || exit 93\n\
-           for line in exception.0.source=glibc-x86-64 exception.1.source=gcc-runtime exception.2.source=rust-toolchain; do\n\
-             \"$txt\" grep -F -x \"$line\" \"$package/lib/debug/.td-assembly-exception\" >/dev/null || exit 94\n\
-           done\n\
-           rc=0; \"$txt\" grep -a -F -q /gnu/store \"$b\" || rc=$?; [ \"$rc\" = 1 ] || exit 90\n\
+         package='{package}'\n\
+         probe=\"$package/bin/td-txt\"\n\
+         for p in {TD_STORE_DIR}/*-{PRODUCT}-{version}; do test \"$p\" = \"$package\" || exit 89; done\n\
+         test -f \"$package/lib/debug/bin/td-txt.debug\" || exit 93\n\
+         for line in exception.0.source=glibc-x86-64 exception.1.source=gcc-runtime exception.2.source=rust-toolchain; do\n\
+           \"$txt\" grep -F -x \"$line\" \"$package/lib/debug/.td-assembly-exception\" >/dev/null || exit 94\n\
          done\n\
+         rc=0; \"$txt\" grep -a -F -q /gnu/store \"$probe\" || rc=$?; [ \"$rc\" = 1 ] || exit 90\n\
          \"$util\" mkdir -p /tmp/td-userland/sub\n\
          printf '%s\\n' TD-414-NEEDLE >/tmp/td-userland/sub/known-needle.txt\n\
-         rg_out=$(\"$rg\" --fixed-strings TD-414-NEEDLE /tmp/td-userland)\n\
-         case \"$rg_out\" in *TD-414-NEEDLE*) ;; *) exit 91 ;; esac\n\
-         fd_out=$(\"$fd\" '^known-needle[.]txt$' /tmp/td-userland)\n\
-         case \"$fd_out\" in */known-needle.txt) ;; *) exit 92 ;; esac\n\
+         matched=$(\"$probe\" grep -rFh TD-414-NEEDLE /tmp/td-userland)\n\
+         test \"$matched\" = TD-414-NEEDLE || exit 91\n\
+         found=$(\"$util\" find /tmp/td-userland -name known-needle.txt)\n\
+         test \"$found\" = /tmp/td-userland/sub/known-needle.txt || exit 92\n\
          td_out=$(\"$util\" printf '%s:%s\\n' TD UTIL)\n\
          test \"$td_out\" = TD:UTIL || exit 95\n\
          test \"$(\"$util\" cat /tmp/td-userland/sub/known-needle.txt)\" = TD-414-NEEDLE || exit 96\n\
@@ -157,15 +131,15 @@ fn prove_userland(
     );
     let out = runner
         .store_ns_output(&[sh, "-c", &script], None)
-        .map_err(|e| format!("ripgrep/fd product proof: {e}"))?;
+        .map_err(|e| format!("td-txt product proof: {e}"))?;
     if !out.lines().any(|line| line == "TD-USERLAND-OK") {
         return Err(format!(
-            "ripgrep/fd product proof emitted no success marker: {}",
+            "td-txt product proof emitted no success marker: {}",
             out.trim()
         ));
     }
     println!(
-        "   [product] ripgrep {rg_version} and fd {fd_version}, built with upstream Rust, ran under own-root /td/store"
+        "   [product] {PRODUCT} {version}, built with upstream Rust, ran under own-root /td/store"
     );
     Ok(())
 }
@@ -187,9 +161,9 @@ mod tests {
         super::ensure_declared(declared).unwrap();
         // A drift either way is refused, not built.
         for drifted in [
-            &["ripgrep", "fd"][..],
-            &["ripgrep", "fd", "td-sh", "td-txt", "td-util"],
-            &["ripgrep", "fd", "td-sh", "td-util", "td-txt", "gawk"],
+            &["td-txt-dynamic"][..],
+            &["td-txt-dynamic", "td-sh", "td-txt", "td-util"],
+            &["td-txt-dynamic", "td-sh", "td-util", "td-txt", "gawk"],
         ] {
             let refused = super::ensure_declared(drifted).unwrap_err();
             assert!(refused.contains("change both together"), "{refused}");

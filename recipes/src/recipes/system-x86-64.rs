@@ -18,7 +18,7 @@ use crate::shared::{
     GIT_HTTPS_TEST_URL, GIT_RUNTIME_MARKER, GREETER_MARKER, KERNEL_AUDIT_CMDLINE_TOKEN,
     NETTEST_CMDLINE_TOKEN, NETTEST_DEFAULT_HOST, NETTEST_DEFAULT_PORT, PDF_OPEN_CMDLINE_TOKEN,
     PERSIST_READ_CMDLINE_TOKEN, PERSIST_WRITE_CMDLINE_TOKEN, POST_RUST_SH,
-    RIPGREP_FD_RUNTIME_MARKER, ROOT_SSH_REFUSAL_KEY_FINGERPRINT, ROOT_SSH_REFUSED_MARKER,
+    ROOT_SSH_REFUSAL_KEY_FINGERPRINT, ROOT_SSH_REFUSED_MARKER, SEARCH_RUNTIME_MARKER,
     SERVER_HEALTH_REBOOT_MARKER, SERVER_HEALTH_STEADY_MARKER, SETUP_INPUT_CMDLINE_TOKEN,
     SSHD_JAIL_MARKER, SSHD_MARKER, SU_ABSENT_MARKER, SYSTEM_BOOT_SUCCESS_MARKER,
     SYSTEM_DEPLOY_INSTALL_MARKER, SYSTEM_DEPLOY_ROLLBACK_MARKER, SYSTEM_ETC_MUTABLE_MARKER,
@@ -121,7 +121,7 @@ const BOOT_FAIL_PARKED: &str = "td-boot-parked-v1";
 // reviewed symlink per mutable file out to writable state (the `MUTABLE_ETC` table
 // below) rather than an overlay — so the read-only-`/etc` assertion survives while
 // per-machine identity still persists; `/home` and `/root` are root-image symlinks
-// into `/var`. The real root is store-native: td-util, ripgrep, fd and Git at
+// into `/var`. The real root is store-native: td-util, td-txt and Git at
 // their /td/store paths, a /bin symlink farm, and generated /etc. The
 // typed PackErofs step invokes
 // the dependency-free control-plane image writer directly; no recipe process can
@@ -1244,7 +1244,7 @@ const TD_INIT_FARM: &[(&str, Probe)] = &[
 /// The desktop's swap, as `/proc/swaps` lists it once zram-swap ran: the device, a
 /// partition, and priority 100 last on its line. Pasted into the health target's
 /// single-quoted `sh -c`, so it holds no `'`.
-const ZRAM_SWAP_PROBE: &str = "/bin/rg -q \"^/dev/zram0\\s+partition\\s.*\\s100$\" /proc/swaps || \
+const ZRAM_SWAP_PROBE: &str = "/bin/grep -Eq \"^/dev/zram0[[:space:]]+partition[[:space:]].*[[:space:]]100$\" /proc/swaps || \
      { echo \"td-init: /proc/swaps lists no /dev/zram0 at priority 100\"; i=0; }; ";
 
 /// How the greeter proves one td-init farm name on the booted image. Three of these applets
@@ -2789,10 +2789,10 @@ fn build_desktop_td_svc_conf() -> String {
          [sandbox-evidence]\n\
          type=oneshot\n\
          unless-exists={applications_on_demand}\n\
-         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; home=$(/bin/td-login exec-primary -- /bin/printenv HOME) || exit 1; old=$(/bin/td-login exec-primary -- /bin/td-sandbox delete oracle 2>&1); /bin/td-login exec-primary -- /bin/mkdir -p -m 0700 \"$home/sandbox-oracle\" || exit 1; /bin/td-login exec-primary -- /bin/touch \"$home/sandbox-oracle-public\" || exit 1; /bin/td-login exec-primary -- /bin/chmod 0644 \"$home/sandbox-oracle-public\" || exit 1; real=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home/sandbox-oracle\") || exit 1; public=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home/sandbox-oracle-public\") || exit 1; canon=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home\") || exit 1; seeded=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home/sandbox\") || exit 1; /bin/td-login exec-primary -- /bin/rm -f \"$real/probe\" \"$seeded/sandbox-oracle-probe\" || exit 1; said=$(/bin/td-login exec-primary -- /bin/td-sandbox create oracle 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the create failed: %s\\n\" \"$said\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox share oracle \"$real\" --write 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the share failed: %s\\n\" \"$said\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox network oracle off 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the network off failed: %s\\n\" \"$said\"; exit 1; }}; ran=$(/bin/td-login exec-primary -- /bin/td-sandbox run oracle -- /bin/sh -c \"u=; while read -r k a b; do case \\\"\\$k\\\" in Uid:) u=\\$a;; esac; done </proc/self/status; [ \\\"\\$u\\\" -ge {workload_first} ] && [ \\\"\\$u\\\" -le {workload_last} ] || {{ echo \\\"the run is no sandbox account: uid \\$u\\\"; exit 1; }}; /bin/td-util printf \\\"#!/bin/sh\\\\necho sandbox-ran\\\\n\\\" > \\\"$real/probe\\\" && /bin/chmod 0755 \\\"$real/probe\\\" && r=\\$(\\\"$real/probe\\\") && [ \\\"\\$r\\\" = sandbox-ran ] || {{ echo \\\"the granted directory is not writable and executable\\\"; exit 1; }}; if /bin/cat \\\"$public\\\"; then echo \\\"the run read a world-readable file of the home it was not granted\\\"; exit 1; fi; l=\\$(/bin/ls -A \\\"$canon\\\") && [ \\\"\\$l\\\" = sandbox-oracle ] || {{ echo \\\"the home lists more than the grant, or nothing: \\$l\\\"; exit 1; }}; [ -x \\\"\\$HOME/sandbox-oracle/probe\\\" ] || exit 1; [ \\\"\\$TMPDIR\\\" = /tmp ] && /bin/td-util printf first > /tmp/td-scratch-probe && /bin/td-util printf second > /var/tmp/td-scratch-probe || exit 1; /bin/td-agent workspace-probe offline-network || exit 1; /bin/mkdir -p \\\"\\$HOME/a/b\\\" && /bin/td-util printf x > \\\"\\$HOME/a/b/f\\\" && /bin/chmod 000 \\\"\\$HOME/a\\\" || {{ echo \\\"the run cannot fill its own home\\\"; exit 1; }}; echo sandbox-inside-ok\" 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the run failed: %s\\n\" \"$ran\"; exit 1; }}; case \"$ran\" in *sandbox-inside-ok*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the run proved nothing: %s\\n\" \"$ran\"; exit 1; }};; esac; owner=$(/bin/ls -ln \"$real/probe\" 2>&1); case \"$owner\" in *\" 1000 1000 \"*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the probe the sandbox wrote is not owned by the human on disk: %s\\n\" \"$owner\"; exit 1; }};; esac; uid=$(/bin/rg -o -r \"\\$1\" \"^sandbox\\toracle\\t([0-9]+)$\" /var/lib/td/accounts.tsv) || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the ledger holds no row of the oracle\"; exit 1; }}; /bin/td-login exec-primary -- /bin/rm -rf \"$home/.local/share/td-sandbox/.profiles/oracle\" || exit 1; if said=$(/bin/td-login exec-primary -- /bin/td-sandbox create oracle 2>&1); then {{ /bin/td-util printf \"sandbox-evidence: a create went over the held sandbox: %s\\n\" \"$said\"; exit 1; }}; fi; case \"$said\" in *\"td-sandbox adopt oracle\"*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the create over the held sandbox said: %s\\n\" \"$said\"; exit 1; }};; esac; [ -e \"/var/lib/td/workloads/$uid/a\" ] || {{ /bin/td-util printf \"sandbox-evidence: the refused create lost the home: %s\\n\" \"$uid\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox adopt oracle 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the adopt failed: %s\\n\" \"$said\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox network oracle host 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the network host failed: %s\\n\" \"$said\"; exit 1; }}; /bin/td-login exec-primary -- /bin/td-sandbox share oracle \"$real\" --write --at /work/td || exit 1; /bin/td-login exec-primary -- /bin/td-sandbox home oracle \"$canon\" || exit 1; \
-         ran=$(/bin/td-login exec-primary -- /bin/td-sandbox run oracle -- /bin/sh -c \"[ \\\"\\$HOME\\\" = \\\"$canon\\\" ] && [ \\\"\\$(pwd)\\\" = \\\"\\$HOME\\\" ] && /bin/rg -Fxq \\\"td:x:$uid:$uid:td:\\$HOME:/bin/sh\\\" /etc/passwd && [ -d \\\"\\$HOME/a\\\" ] && [ ! -e \\\"\\$HOME/sandbox-oracle-public\\\" ] && [ ! -e \\\"\\$HOME/sandbox-oracle/probe\\\" ] && [ \\\"\\$(/work/td/probe)\\\" = sandbox-ran ] && /bin/td-util printf private > \\\"\\$HOME/.td-sandbox-oracle-private\\\" || {{ echo \\\"sandbox home or grant verification failed\\\"; exit 1; }}; \
+         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; home=$(/bin/td-login exec-primary -- /bin/printenv HOME) || exit 1; old=$(/bin/td-login exec-primary -- /bin/td-sandbox delete oracle 2>&1); /bin/td-login exec-primary -- /bin/mkdir -p -m 0700 \"$home/sandbox-oracle\" || exit 1; /bin/td-login exec-primary -- /bin/touch \"$home/sandbox-oracle-public\" || exit 1; /bin/td-login exec-primary -- /bin/chmod 0644 \"$home/sandbox-oracle-public\" || exit 1; real=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home/sandbox-oracle\") || exit 1; public=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home/sandbox-oracle-public\") || exit 1; canon=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home\") || exit 1; seeded=$(/bin/td-login exec-primary -- /bin/readlink -f \"$home/sandbox\") || exit 1; /bin/td-login exec-primary -- /bin/rm -f \"$real/probe\" \"$seeded/sandbox-oracle-probe\" || exit 1; said=$(/bin/td-login exec-primary -- /bin/td-sandbox create oracle 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the create failed: %s\\n\" \"$said\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox share oracle \"$real\" --write 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the share failed: %s\\n\" \"$said\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox network oracle off 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the network off failed: %s\\n\" \"$said\"; exit 1; }}; ran=$(/bin/td-login exec-primary -- /bin/td-sandbox run oracle -- /bin/sh -c \"u=; while read -r k a b; do case \\\"\\$k\\\" in Uid:) u=\\$a;; esac; done </proc/self/status; [ \\\"\\$u\\\" -ge {workload_first} ] && [ \\\"\\$u\\\" -le {workload_last} ] || {{ echo \\\"the run is no sandbox account: uid \\$u\\\"; exit 1; }}; /bin/td-util printf \\\"#!/bin/sh\\\\necho sandbox-ran\\\\n\\\" > \\\"$real/probe\\\" && /bin/chmod 0755 \\\"$real/probe\\\" && r=\\$(\\\"$real/probe\\\") && [ \\\"\\$r\\\" = sandbox-ran ] || {{ echo \\\"the granted directory is not writable and executable\\\"; exit 1; }}; if /bin/cat \\\"$public\\\"; then echo \\\"the run read a world-readable file of the home it was not granted\\\"; exit 1; fi; l=\\$(/bin/ls -A \\\"$canon\\\") && [ \\\"\\$l\\\" = sandbox-oracle ] || {{ echo \\\"the home lists more than the grant, or nothing: \\$l\\\"; exit 1; }}; [ -x \\\"\\$HOME/sandbox-oracle/probe\\\" ] || exit 1; [ \\\"\\$TMPDIR\\\" = /tmp ] && /bin/td-util printf first > /tmp/td-scratch-probe && /bin/td-util printf second > /var/tmp/td-scratch-probe || exit 1; /bin/td-agent workspace-probe offline-network || exit 1; /bin/mkdir -p \\\"\\$HOME/a/b\\\" && /bin/td-util printf x > \\\"\\$HOME/a/b/f\\\" && /bin/chmod 000 \\\"\\$HOME/a\\\" || {{ echo \\\"the run cannot fill its own home\\\"; exit 1; }}; echo sandbox-inside-ok\" 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the run failed: %s\\n\" \"$ran\"; exit 1; }}; case \"$ran\" in *sandbox-inside-ok*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the run proved nothing: %s\\n\" \"$ran\"; exit 1; }};; esac; owner=$(/bin/ls -ln \"$real/probe\" 2>&1); case \"$owner\" in *\" 1000 1000 \"*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the probe the sandbox wrote is not owned by the human on disk: %s\\n\" \"$owner\"; exit 1; }};; esac; uid=$(/bin/sed -nE \"s|^sandbox\\toracle\\t([0-9]+)$|\\1|p\" /var/lib/td/accounts.tsv) && [ -n \"$uid\" ] || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the ledger holds no row of the oracle\"; exit 1; }}; /bin/td-login exec-primary -- /bin/rm -rf \"$home/.local/share/td-sandbox/.profiles/oracle\" || exit 1; if said=$(/bin/td-login exec-primary -- /bin/td-sandbox create oracle 2>&1); then {{ /bin/td-util printf \"sandbox-evidence: a create went over the held sandbox: %s\\n\" \"$said\"; exit 1; }}; fi; case \"$said\" in *\"td-sandbox adopt oracle\"*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the create over the held sandbox said: %s\\n\" \"$said\"; exit 1; }};; esac; [ -e \"/var/lib/td/workloads/$uid/a\" ] || {{ /bin/td-util printf \"sandbox-evidence: the refused create lost the home: %s\\n\" \"$uid\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox adopt oracle 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the adopt failed: %s\\n\" \"$said\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox network oracle host 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the network host failed: %s\\n\" \"$said\"; exit 1; }}; /bin/td-login exec-primary -- /bin/td-sandbox share oracle \"$real\" --write --at /work/td || exit 1; /bin/td-login exec-primary -- /bin/td-sandbox home oracle \"$canon\" || exit 1; \
+         ran=$(/bin/td-login exec-primary -- /bin/td-sandbox run oracle -- /bin/sh -c \"[ \\\"\\$HOME\\\" = \\\"$canon\\\" ] && [ \\\"\\$(pwd)\\\" = \\\"\\$HOME\\\" ] && /bin/grep -Fxq \\\"td:x:$uid:$uid:td:\\$HOME:/bin/sh\\\" /etc/passwd && [ -d \\\"\\$HOME/a\\\" ] && [ ! -e \\\"\\$HOME/sandbox-oracle-public\\\" ] && [ ! -e \\\"\\$HOME/sandbox-oracle/probe\\\" ] && [ \\\"\\$(/work/td/probe)\\\" = sandbox-ran ] && /bin/td-util printf private > \\\"\\$HOME/.td-sandbox-oracle-private\\\" || {{ echo \\\"sandbox home or grant verification failed\\\"; exit 1; }}; \
          [ \\\"\\$(/bin/cat /tmp/td-scratch-probe)\\\" = first ] && [ \\\"\\$(/bin/cat /var/tmp/td-scratch-probe)\\\" = second ] || exit 1; /bin/td-agent workspace-probe host-network || exit 1; echo sandbox-host-ok\" 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the host run failed: %s\\n\" \"$ran\"; exit 1; }}; case \"$ran\" in *sandbox-host-ok*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the host run proved nothing: %s\\n\" \"$ran\"; exit 1; }};; esac; [ ! -e \"$canon/.td-sandbox-oracle-private\" ] && /bin/td-login exec-primary -- /bin/td-sandbox home oracle private || exit 1; kept=$(/bin/td-login exec-primary -- /bin/td-sandbox run oracle -- /bin/cat \"/var/lib/td/workloads/$uid/.td-sandbox-oracle-private\") && [ \"$kept\" = private ] || {{ echo \"private home contents did not persist\"; exit 1; }}; \
-         /bin/rg -q \"^sandbox\\toracle\\tdirectory\\trw\\tsandbox-oracle$\" /var/lib/td/grants.tsv && /bin/rg -q \"^sandbox\\toracle\\tnetwork\\thost$\" /var/lib/td/grants.tsv || {{ /bin/td-util printf \"sandbox-evidence: the grant table lacks the rows of the oracle: %s\\n\" \"$(/bin/rg \"^sandbox\\toracle\\t\" /var/lib/td/grants.tsv 2>&1)\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox delete oracle 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the delete failed: %s\\n\" \"$said\"; exit 1; }}; /bin/rg -q \"^td-grants-v1$\" /var/lib/td/grants.tsv || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the grant table is unreadable\"; exit 1; }}; if left=$(/bin/rg \"^sandbox\\toracle\\t\" /var/lib/td/grants.tsv 2>&1); then {{ /bin/td-util printf \"sandbox-evidence: rows remain after the delete: %s\\n\" \"$left\"; exit 1; }}; fi; /bin/rg -q \"^sandbox\\toracle\\t$uid$\" /var/lib/td/accounts.tsv || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the ledger lost the row of the oracle\"; exit 1; }}; left=$(/bin/ls -A \"/var/lib/td/workloads/$uid\" 2>&1); [ \"$left\" = .td-deleted ] || {{ /bin/td-util printf \"sandbox-evidence: the deleted home holds more than the deletion mark: %s\\n\" \"$left\"; exit 1; }}; ran=$(/bin/td-login exec-primary -- /bin/td-sandbox run default -- /bin/sh -c \"/bin/td-util printf \\\"#!/bin/sh\\\\necho default-ran\\\\n\\\" > \\\"$seeded/sandbox-oracle-probe\\\" && /bin/chmod 0755 \\\"$seeded/sandbox-oracle-probe\\\" && r=\\$(\\\"$seeded/sandbox-oracle-probe\\\") && [ \\\"\\$r\\\" = default-ran ] || {{ echo \\\"the default sandbox cannot write and run in ~/sandbox\\\"; exit 1; }}; echo sandbox-default-ok\" 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the default run failed: %s\\n\" \"$ran\"; exit 1; }}; case \"$ran\" in *sandbox-default-ok*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the default run proved nothing: %s\\n\" \"$ran\"; exit 1; }};; esac; /bin/td-login exec-primary -- /bin/rm -f \"$seeded/sandbox-oracle-probe\" || exit 1; /bin/echo {sandbox_marker} && /bin/touch {SANDBOX_COMPLETION_PATH}'\n\
+         /bin/grep -q \"^sandbox\toracle\tdirectory\trw\tsandbox-oracle$\" /var/lib/td/grants.tsv && /bin/grep -q \"^sandbox\toracle\tnetwork\thost$\" /var/lib/td/grants.tsv || {{ /bin/td-util printf \"sandbox-evidence: the grant table lacks the rows of the oracle: %s\\n\" \"$(/bin/grep \"^sandbox\toracle\t\" /var/lib/td/grants.tsv 2>&1)\"; exit 1; }}; said=$(/bin/td-login exec-primary -- /bin/td-sandbox delete oracle 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the delete failed: %s\\n\" \"$said\"; exit 1; }}; /bin/grep -q \"^td-grants-v1$\" /var/lib/td/grants.tsv || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the grant table is unreadable\"; exit 1; }}; if left=$(/bin/grep \"^sandbox\toracle\t\" /var/lib/td/grants.tsv 2>&1); then {{ /bin/td-util printf \"sandbox-evidence: rows remain after the delete: %s\\n\" \"$left\"; exit 1; }}; fi; /bin/grep -q \"^sandbox\toracle\t$uid$\" /var/lib/td/accounts.tsv || {{ /bin/td-util printf \"sandbox-evidence: %s\\n\" \"the ledger lost the row of the oracle\"; exit 1; }}; left=$(/bin/ls -A \"/var/lib/td/workloads/$uid\" 2>&1); [ \"$left\" = .td-deleted ] || {{ /bin/td-util printf \"sandbox-evidence: the deleted home holds more than the deletion mark: %s\\n\" \"$left\"; exit 1; }}; ran=$(/bin/td-login exec-primary -- /bin/td-sandbox run default -- /bin/sh -c \"/bin/td-util printf \\\"#!/bin/sh\\\\necho default-ran\\\\n\\\" > \\\"$seeded/sandbox-oracle-probe\\\" && /bin/chmod 0755 \\\"$seeded/sandbox-oracle-probe\\\" && r=\\$(\\\"$seeded/sandbox-oracle-probe\\\") && [ \\\"\\$r\\\" = default-ran ] || {{ echo \\\"the default sandbox cannot write and run in ~/sandbox\\\"; exit 1; }}; echo sandbox-default-ok\" 2>&1) || {{ /bin/td-util printf \"sandbox-evidence: the default run failed: %s\\n\" \"$ran\"; exit 1; }}; case \"$ran\" in *sandbox-default-ok*) :;; *) {{ /bin/td-util printf \"sandbox-evidence: the default run proved nothing: %s\\n\" \"$ran\"; exit 1; }};; esac; /bin/td-login exec-primary -- /bin/rm -f \"$seeded/sandbox-oracle-probe\" || exit 1; /bin/echo {sandbox_marker} && /bin/touch {SANDBOX_COMPLETION_PATH}'\n\
          after=agent-workspace-evidence\n\
          timeout={sandbox_evidence}\n\
          \n\
@@ -3291,7 +3291,7 @@ fn build_desktop_td_svc_conf() -> String {
          [web-link-evidence]\n\
          type=oneshot\n\
          unless-exists={applications_on_demand}\n\
-         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; package=$(/bin/rg -o -r \"\\$1\" \"^{news_name}\\t(.+)$\" /etc/td-applications.tsv) || {{ /bin/td-util printf \"\\nweb-link-evidence: no {news_name} package\\n\"; exit 1; }}; n=0; while :; do if said=$(/bin/td-login exec-primary -- /bin/env DBUS_SESSION_BUS_ADDRESS=unix:path={bus_socket} \"$package/files/bin/td-open\" --with web {web_link} 2>&1); then break; fi; n=$((n+1)); [ \"$n\" -lt {web_link_open_attempts} ] || {{ /bin/td-util printf \"\\nweb-link-evidence: the portal did not hand td-web the link: %s\\n\" \"$(set -f; /bin/echo $said)\"; exit 1; }}; /bin/td-util sleep 1; done; n=0; while :; do layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{web_program} title={web_link} - td-web\" && break; n=$((n+1)); [ \"$n\" -lt {web_link_attempts} ] || {{ /bin/td-util printf \"\\nweb-link-evidence: td-web did not show the link: %s\\n\" \"$(set -f; /bin/echo $layout)\"; exit 1; }}; /bin/td-util sleep 1; done; n=0; while :; do /bin/rg -qF \"TD-PORTAL-OPEN-URI app=- scheme=https handler=web response=0 outcome=opened\" {portal_service_log} && break; n=$((n+1)); [ \"$n\" -lt {web_link_attempts} ] || {{ /bin/td-util printf \"\\nweb-link-evidence: the portal did not record the opening\\n\"; exit 1; }}; /bin/td-util sleep 1; done; /bin/td-util printf \"\\n%s\\n\" {web_link_marker}'\n\
+         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; package=$(/bin/sed -nE \"s|^{news_name}\\t(.+)$|\\1|p\" /etc/td-applications.tsv) && [ -n \"$package\" ] || {{ /bin/td-util printf \"\\nweb-link-evidence: no {news_name} package\\n\"; exit 1; }}; n=0; while :; do if said=$(/bin/td-login exec-primary -- /bin/env DBUS_SESSION_BUS_ADDRESS=unix:path={bus_socket} \"$package/files/bin/td-open\" --with web {web_link} 2>&1); then break; fi; n=$((n+1)); [ \"$n\" -lt {web_link_open_attempts} ] || {{ /bin/td-util printf \"\\nweb-link-evidence: the portal did not hand td-web the link: %s\\n\" \"$(set -f; /bin/echo $said)\"; exit 1; }}; /bin/td-util sleep 1; done; n=0; while :; do layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{web_program} title={web_link} - td-web\" && break; n=$((n+1)); [ \"$n\" -lt {web_link_attempts} ] || {{ /bin/td-util printf \"\\nweb-link-evidence: td-web did not show the link: %s\\n\" \"$(set -f; /bin/echo $layout)\"; exit 1; }}; /bin/td-util sleep 1; done; n=0; while :; do /bin/grep -qF \"TD-PORTAL-OPEN-URI app=- scheme=https handler=web response=0 outcome=opened\" {portal_service_log} && break; n=$((n+1)); [ \"$n\" -lt {web_link_attempts} ] || {{ /bin/td-util printf \"\\nweb-link-evidence: the portal did not record the opening\\n\"; exit 1; }}; /bin/td-util sleep 1; done; /bin/td-util printf \"\\n%s\\n\" {web_link_marker}'\n\
          after=web-evidence,portal,firefox-tls-setup\n\
          requires=web,portal\n\
          timeout={web_link_evidence}\n\
@@ -3339,7 +3339,7 @@ fn build_desktop_td_svc_conf() -> String {
          [pdf-open-evidence]\n\
          type=oneshot\n\
          unless-exists={applications_on_demand}\n\
-         exec=/bin/sh -c 'line=\" $(/bin/cat /proc/cmdline) \"; case \"$line\" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; case \"$line\" in *\" {pdf_open_token} \"*) :;; *) exit 0;; esac; package=$(/bin/rg -o -r \"\\$1\" \"^{news_name}\\t(.+)$\" /etc/td-applications.tsv) || {{ /bin/td-util printf \"pdf-open-evidence: no {news_name} package\\n\"; exit 1; }}; /bin/td-util printf \"%s\\n\" {pdf_open_document}> {pdf_open_file} || exit 1; /bin/td-util chmod 0644 {pdf_open_file} || exit 1; /bin/td-login exec-primary -- /bin/env DBUS_SESSION_BUS_ADDRESS=unix:path={bus_socket} \"$package/files/bin/td-open\" {pdf_open_file} > /run/td-pdf-open-evidence.log 2>&1 & opener=$!; n=0; while :; do layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1) && /bin/echo \"$layout\" | /bin/grep -qx \"open-with shown=yes rows=pdf[a-z,]* settled=yes\" && break; n=$((n+1)); [ \"$n\" -lt {pdf_card_attempts} ] || {{ /bin/td-util printf \"pdf-open-evidence: no settled card offered td-pdf-view first: %s; td-open said: %s\\n\" \"$layout\" \"$(/bin/cat /run/td-pdf-open-evidence.log)\"; exit 1; }}; /bin/td-util sleep 1; done; /bin/echo {pdf_card_marker}; n=0; while :; do layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{pdf_program} title=td-pdf-open-evidence.pdf \" && break; n=$((n+1)); [ \"$n\" -lt {pdf_open_attempts} ] || {{ /bin/td-util printf \"pdf-open-evidence: td-pdf-view did not show the document: %s; td-open said: %s\\n\" \"$layout\" \"$(/bin/cat /run/td-pdf-open-evidence.log)\"; exit 1; }}; /bin/td-util sleep 1; done; wait \"$opener\" || {{ /bin/td-util printf \"pdf-open-evidence: td-open was not answered 0: %s\\n\" \"$(/bin/cat /run/td-pdf-open-evidence.log)\"; exit 1; }}; n=0; while :; do /bin/rg -qF \"TD-PORTAL-OPEN-URI app=- scheme=file handler=pdf response=0 outcome=opened\" {portal_service_log} && break; n=$((n+1)); [ \"$n\" -lt {pdf_open_attempts} ] || {{ /bin/td-util printf \"pdf-open-evidence: the portal did not record the opening\\n\"; exit 1; }}; /bin/td-util sleep 1; done; /bin/echo {pdf_opened_marker}'\n\
+         exec=/bin/sh -c 'line=\" $(/bin/cat /proc/cmdline) \"; case \"$line\" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; case \"$line\" in *\" {pdf_open_token} \"*) :;; *) exit 0;; esac; package=$(/bin/sed -nE \"s|^{news_name}\\t(.+)$|\\1|p\" /etc/td-applications.tsv) && [ -n \"$package\" ] || {{ /bin/td-util printf \"pdf-open-evidence: no {news_name} package\\n\"; exit 1; }}; /bin/td-util printf \"%s\\n\" {pdf_open_document}> {pdf_open_file} || exit 1; /bin/td-util chmod 0644 {pdf_open_file} || exit 1; /bin/td-login exec-primary -- /bin/env DBUS_SESSION_BUS_ADDRESS=unix:path={bus_socket} \"$package/files/bin/td-open\" {pdf_open_file} > /run/td-pdf-open-evidence.log 2>&1 & opener=$!; n=0; while :; do layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1) && /bin/echo \"$layout\" | /bin/grep -qx \"open-with shown=yes rows=pdf[a-z,]* settled=yes\" && break; n=$((n+1)); [ \"$n\" -lt {pdf_card_attempts} ] || {{ /bin/td-util printf \"pdf-open-evidence: no settled card offered td-pdf-view first: %s; td-open said: %s\\n\" \"$layout\" \"$(/bin/cat /run/td-pdf-open-evidence.log)\"; exit 1; }}; /bin/td-util sleep 1; done; /bin/echo {pdf_card_marker}; n=0; while :; do layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{pdf_program} title=td-pdf-open-evidence.pdf \" && break; n=$((n+1)); [ \"$n\" -lt {pdf_open_attempts} ] || {{ /bin/td-util printf \"pdf-open-evidence: td-pdf-view did not show the document: %s; td-open said: %s\\n\" \"$layout\" \"$(/bin/cat /run/td-pdf-open-evidence.log)\"; exit 1; }}; /bin/td-util sleep 1; done; wait \"$opener\" || {{ /bin/td-util printf \"pdf-open-evidence: td-open was not answered 0: %s\\n\" \"$(/bin/cat /run/td-pdf-open-evidence.log)\"; exit 1; }}; n=0; while :; do /bin/grep -qF \"TD-PORTAL-OPEN-URI app=- scheme=file handler=pdf response=0 outcome=opened\" {portal_service_log} && break; n=$((n+1)); [ \"$n\" -lt {pdf_open_attempts} ] || {{ /bin/td-util printf \"pdf-open-evidence: the portal did not record the opening\\n\"; exit 1; }}; /bin/td-util sleep 1; done; /bin/echo {pdf_opened_marker}'\n\
          after=pdf-evidence,portal,firefox-tls-setup\n\
          requires=pdf,portal\n\
          timeout={pdf_open_evidence}\n\
@@ -3538,7 +3538,7 @@ fn build_desktop_td_svc_conf() -> String {
          [grant-evidence]\n\
          type=oneshot\n\
          unless-exists={applications_on_demand}\n\
-         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; view=$(/bin/rg -o -r \"\\$1\" \"^([0-9]+)\\tro\\t{grant_directory}$\" {firefox_grant_views}/manifest) || {{ /bin/td-util printf \"grant-evidence: the manifest lists no read-only view: %s\\n\" \"$(/bin/td-util cat {firefox_grant_views}/manifest 2>&1)\"; exit 1; }}; /bin/rg -q \"^[0-9]+ [0-9]+ [0-9]+:[0-9]+ [^ ]+ {firefox_grant_views}/$view ro,[^ ]*idmapped\" /proc/self/mountinfo || {{ /bin/td-util printf \"grant-evidence: view %s is not mounted read-only and idmapped\\n\" \"$view\"; exit 1; }}; revoked=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} revoke application {firefox_name} {grant_directory} 2>&1); [ \"$revoked\" = revoked ] || {{ /bin/td-util printf \"grant-evidence: the revoke was not made: %s\\n\" \"$revoked\"; exit 1; }}; listed=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} grants application {firefox_name} 2>&1); case \"$listed\" in *\"{grant_directory}\"*) :;; *\"rw\"?\"Downloads\"*) /bin/echo {grant_marker}; exit 0;; esac; /bin/td-util printf \"grant-evidence: the listing after the revoke: %s\\n\" \"$listed\"; exit 1'\n\
+         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; view=$(/bin/sed -nE \"s|^([0-9]+)\\tro\\t{grant_directory}$|\\1|p\" {firefox_grant_views}/manifest) && [ -n \"$view\" ] || {{ /bin/td-util printf \"grant-evidence: the manifest lists no read-only view: %s\\n\" \"$(/bin/td-util cat {firefox_grant_views}/manifest 2>&1)\"; exit 1; }}; /bin/grep -Eq \"^[0-9]+ [0-9]+ [0-9]+:[0-9]+ [^ ]+ {firefox_grant_views}/$view ro,[^ ]*idmapped\" /proc/self/mountinfo || {{ /bin/td-util printf \"grant-evidence: view %s is not mounted read-only and idmapped\\n\" \"$view\"; exit 1; }}; revoked=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} revoke application {firefox_name} {grant_directory} 2>&1); [ \"$revoked\" = revoked ] || {{ /bin/td-util printf \"grant-evidence: the revoke was not made: %s\\n\" \"$revoked\"; exit 1; }}; listed=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} grants application {firefox_name} 2>&1); case \"$listed\" in *\"{grant_directory}\"*) :;; *\"rw\"?\"Downloads\"*) /bin/echo {grant_marker}; exit 0;; esac; /bin/td-util printf \"grant-evidence: the listing after the revoke: %s\\n\" \"$listed\"; exit 1'\n\
          after=firefox\n\
          timeout={grant_evidence}\n\
          \n\
@@ -3587,7 +3587,7 @@ fn build_desktop_td_svc_conf() -> String {
          \n\
          [firefox-input]\n\
          type=daemon\n\
-         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {firefox_input_cmdline_token} \"*) :;; *) exit 0;; esac; primary_home=$(/bin/td-login exec-primary -- /bin/printenv HOME) || {firefox_input_give_up}; /bin/td-login exec-primary -- /bin/rm -f \"$primary_home/Downloads/{firefox_download_name}\" \"$primary_home/Downloads/{firefox_download_name}.part\" || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_evidence_wait} ]; do evidence=$(/bin/td-util cat {firefox_completion_path} 2>/dev/null); [ \"$evidence\" = {firefox_completion} ] && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_evidence_wait} ] || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_wait} ]; do /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input arm && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_wait} ] || {firefox_input_give_up}; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input focus || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_wait} ]; do /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input menu && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_wait} ] || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_wait} ]; do /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input final && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_wait} ] || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_wait} ]; do /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input clipboard-refocus-arm && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_wait} ] || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_wait} ]; do /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input clipboard-refocus && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_wait} ] || {firefox_input_give_up}; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input clipboard || {firefox_input_give_up}; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input download || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_download_observe_wait} ]; do if download=$(/bin/td-login exec-primary -- /bin/td-jail --probe-firefox-download); then /bin/td-util printf \"%s\\n\" \"$download\" && break; fi; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_download_observe_wait} ] || {firefox_input_give_up}; portal_done=$(/bin/rg -c \"^{portal_file_chooser_completed} .* response=0$\" {portal_service_log} 2>/dev/null || :); [ -n \"$portal_done\" ] || portal_done=0; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input file-chooser || {firefox_input_give_up}; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input file-chooser-focus || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_file_chooser_wait} ]; do portal_now=$(/bin/rg -c \"^{portal_file_chooser_completed} .* response=0$\" {portal_service_log} 2>/dev/null || :); [ -n \"$portal_now\" ] || portal_now=0; [ \"$portal_now\" -gt \"$portal_done\" ] && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_file_chooser_wait} ] || {firefox_input_give_up}; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input file-chooser-result || {firefox_input_give_up}; /bin/rm -f {firefox_input_completion_tmp_path} && /bin/td-util printf \"%s\\n\" {firefox_input_completion} > {firefox_input_completion_tmp_path} && /bin/td-util chmod 0644 {firefox_input_completion_tmp_path} && /bin/mv {firefox_input_completion_tmp_path} {firefox_input_completion_path} && exit 0; {firefox_input_give_up}'\n\
+         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {firefox_input_cmdline_token} \"*) :;; *) exit 0;; esac; primary_home=$(/bin/td-login exec-primary -- /bin/printenv HOME) || {firefox_input_give_up}; /bin/td-login exec-primary -- /bin/rm -f \"$primary_home/Downloads/{firefox_download_name}\" \"$primary_home/Downloads/{firefox_download_name}.part\" || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_evidence_wait} ]; do evidence=$(/bin/td-util cat {firefox_completion_path} 2>/dev/null); [ \"$evidence\" = {firefox_completion} ] && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_evidence_wait} ] || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_wait} ]; do /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input arm && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_wait} ] || {firefox_input_give_up}; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input focus || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_wait} ]; do /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input menu && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_wait} ] || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_wait} ]; do /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input final && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_wait} ] || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_wait} ]; do /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input clipboard-refocus-arm && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_wait} ] || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_input_wait} ]; do /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input clipboard-refocus && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_input_wait} ] || {firefox_input_give_up}; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input clipboard || {firefox_input_give_up}; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input download || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_download_observe_wait} ]; do if download=$(/bin/td-login exec-primary -- /bin/td-jail --probe-firefox-download); then /bin/td-util printf \"%s\\n\" \"$download\" && break; fi; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_download_observe_wait} ] || {firefox_input_give_up}; portal_done=$(/bin/grep -c \"^{portal_file_chooser_completed} .* response=0$\" {portal_service_log} 2>/dev/null || :); [ -n \"$portal_done\" ] || portal_done=0; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input file-chooser || {firefox_input_give_up}; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input file-chooser-focus || {firefox_input_give_up}; n=0; while [ \"$n\" -lt {firefox_file_chooser_wait} ]; do portal_now=$(/bin/grep -c \"^{portal_file_chooser_completed} .* response=0$\" {portal_service_log} 2>/dev/null || :); [ -n \"$portal_now\" ] || portal_now=0; [ \"$portal_now\" -gt \"$portal_done\" ] && break; n=$((n+1)); /bin/td-util sleep 1; done; [ \"$n\" -lt {firefox_file_chooser_wait} ] || {firefox_input_give_up}; /bin/td-login exec-service-as tda65536 -- /bin/td-jail --probe-firefox-input file-chooser-result || {firefox_input_give_up}; /bin/rm -f {firefox_input_completion_tmp_path} && /bin/td-util printf \"%s\\n\" {firefox_input_completion} > {firefox_input_completion_tmp_path} && /bin/td-util chmod 0644 {firefox_input_completion_tmp_path} && /bin/mv {firefox_input_completion_tmp_path} {firefox_input_completion_path} && exit 0; {firefox_input_give_up}'\n\
          after=terminal-authority-evidence\n\
          requires=terminal-authority-evidence\n\
          restart=never\n\
@@ -3608,7 +3608,7 @@ fn build_desktop_td_svc_conf() -> String {
          [session-link-evidence]\n\
          type=daemon\n\
          unless-exists={applications_on_demand}\n\
-         exec=/bin/sh -c 'line=\" $(/bin/cat /proc/cmdline) \"; case \"$line\" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; case \"$line\" in *\" {pdf_open_token} \"*) :;; *) exit 0;; esac; layout() {{ /bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1; }}; terminals() {{ layout | /bin/grep -c \"{window_record}td-term \"; }}; fail() {{ /bin/td-util printf \"session-link-evidence: %s: %s\\n\" \"$1\" \"$2\"; /bin/echo failed > {session_link_done}; exit 1; }}; n=0; while [ \"$(/bin/td-util cat {firefox_completion_path} 2>/dev/null)\" != {firefox_completion} ]; do n=$((n+1)); [ \"$n\" -lt {firefox_input_evidence_wait} ] || fail \"Firefox was not ready\" \"$(layout)\"; /bin/td-util sleep 1; done; before=$(terminals); home=$(/bin/td-login exec-primary -- /bin/printenv HOME) && /bin/td-login exec-primary -- /bin/sh -c \"umask 077; /bin/mkdir -p $home/.ssh; echo Host localhost > $home/.ssh/config\" || fail \"no ssh configuration\" \"$home\"; package=$(/bin/rg -o -r \"\\$1\" \"^{news_name}\\t(.+)$\" /etc/td-applications.tsv) || fail \"no package\" {news_name}; /bin/td-login exec-primary -- /bin/env DBUS_SESSION_BUS_ADDRESS=unix:path={bus_socket} \"$package/files/bin/td-open\" td-mux://localhost/boot > {session_open_log} 2>&1 & opener=$!; n=0; until layout | /bin/grep -qx \"open-with shown=yes rows=session settled=yes\"; do n=$((n+1)); [ \"$n\" -lt {session_card_attempts} ] || fail \"no settled question\" \"$(layout; /bin/cat {session_open_log}; /bin/rg -F TD-PORTAL-OPEN-URI {portal_service_log})\"; /bin/td-util sleep 1; done; /bin/echo {session_card_marker}; n=0; until connect=$(/bin/rg -la \"^/bin/td-mux\\x00connect\\x00--hold\\x00td-mux://localhost/boot\\x00\" /proc/[0-9]*/cmdline 2>/dev/null); asks=$(/bin/rg -la \"^ssh\\x00-t\\x00-o\\x00RemoteCommand=td-mux open boot\\x00--\\x00localhost\\x00\" /proc/[0-9]*/cmdline 2>/dev/null); /bin/rg -q \"^Uid:\\t{session_uid}\\t{session_uid}\\t{session_uid}\\t{session_uid}$\" \"${{connect%/cmdline}}/status\" 2>/dev/null && /bin/ls -l \"${{asks%/cmdline}}/fd\" 2>/dev/null | /bin/grep -q \" /dev/tty$\" && [ \"$(terminals)\" -gt \"$before\" ] && /bin/rg -qF \"TD-PORTAL-OPEN-URI app=- scheme=td-mux handler=- response=0 outcome=opened\" {portal_service_log}; do n=$((n+1)); [ \"$n\" -lt {session_open_attempts} ] || fail \"no terminal of the session\" \"$(layout; /bin/rg -F TD-PORTAL-OPEN-URI {portal_service_log})\"; /bin/td-util sleep 1; done; wait \"$opener\" || fail \"td-open was refused\" \"$(/bin/cat {session_open_log})\"; /bin/echo {session_opened_marker}; /bin/echo opened > {session_link_done}'\n\
+         exec=/bin/sh -c 'line=\" $(/bin/cat /proc/cmdline) \"; case \"$line\" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; case \"$line\" in *\" {pdf_open_token} \"*) :;; *) exit 0;; esac; layout() {{ /bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1; }}; terminals() {{ layout | /bin/grep -c \"{window_record}td-term \"; }}; fail() {{ /bin/td-util printf \"session-link-evidence: %s: %s\\n\" \"$1\" \"$2\"; /bin/echo failed > {session_link_done}; exit 1; }}; n=0; while [ \"$(/bin/td-util cat {firefox_completion_path} 2>/dev/null)\" != {firefox_completion} ]; do n=$((n+1)); [ \"$n\" -lt {firefox_input_evidence_wait} ] || fail \"Firefox was not ready\" \"$(layout)\"; /bin/td-util sleep 1; done; before=$(terminals); home=$(/bin/td-login exec-primary -- /bin/printenv HOME) && /bin/td-login exec-primary -- /bin/sh -c \"umask 077; /bin/mkdir -p $home/.ssh; echo Host localhost > $home/.ssh/config\" || fail \"no ssh configuration\" \"$home\"; package=$(/bin/sed -nE \"s|^{news_name}\\t(.+)$|\\1|p\" /etc/td-applications.tsv) && [ -n \"$package\" ] || fail \"no package\" {news_name}; /bin/td-login exec-primary -- /bin/env DBUS_SESSION_BUS_ADDRESS=unix:path={bus_socket} \"$package/files/bin/td-open\" td-mux://localhost/boot > {session_open_log} 2>&1 & opener=$!; n=0; until layout | /bin/grep -qx \"open-with shown=yes rows=session settled=yes\"; do n=$((n+1)); [ \"$n\" -lt {session_card_attempts} ] || fail \"no settled question\" \"$(layout; /bin/cat {session_open_log}; /bin/grep -F TD-PORTAL-OPEN-URI {portal_service_log})\"; /bin/td-util sleep 1; done; /bin/echo {session_card_marker}; n=0; until connect=$(/bin/sed -ns \"1{{\\|^/bin/td-mux\\x00connect\\x00--hold\\x00td-mux://localhost/boot\\x00|F;}}\" /proc/[0-9]*/cmdline 2>/dev/null); asks=$(/bin/sed -ns \"1{{\\|^ssh\\x00-t\\x00-o\\x00RemoteCommand=td-mux open boot\\x00--\\x00localhost\\x00|F;}}\" /proc/[0-9]*/cmdline 2>/dev/null); /bin/grep -q \"^Uid:\t{session_uid}\t{session_uid}\t{session_uid}\t{session_uid}$\" \"${{connect%/cmdline}}/status\" 2>/dev/null && /bin/ls -l \"${{asks%/cmdline}}/fd\" 2>/dev/null | /bin/grep -q \" /dev/tty$\" && [ \"$(terminals)\" -gt \"$before\" ] && /bin/grep -qF \"TD-PORTAL-OPEN-URI app=- scheme=td-mux handler=- response=0 outcome=opened\" {portal_service_log}; do n=$((n+1)); [ \"$n\" -lt {session_open_attempts} ] || fail \"no terminal of the session\" \"$(layout; /bin/grep -F TD-PORTAL-OPEN-URI {portal_service_log})\"; /bin/td-util sleep 1; done; wait \"$opener\" || fail \"td-open was refused\" \"$(/bin/cat {session_open_log})\"; /bin/echo {session_opened_marker}; /bin/echo opened > {session_link_done}'\n\
          after=pdf-open-evidence,firefox-evidence,terminal-authority-evidence,sshd\n\
          requires=pdf-open-evidence\n\
          restart=never\n\
@@ -5218,7 +5218,7 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
          n=0\n\
          bg={BUS_MARKER_GRACE_SWEEPS}\n\
          [ \"$bg\" -ge \"$wait\" ] && bg=$((wait-1))\n\
-         mu=0; mrf=0; mg=0; ms=0; mtu=0; mti=0; mtl=0; mtt=0; mtb=0; btb=0\n\
+         mu=0; msearch=0; mg=0; ms=0; mtu=0; mti=0; mtl=0; mtt=0; mtb=0; btb=0\n\
          msk=0; mtj=0; mtk=0; mts=1\n\
          if {PRIMARY_PROBE_LAUNCHER} /bin/sh -c \
          '{sandbox_kernel_probes}[ \"$k\" = 1 ]'; then \
@@ -5313,15 +5313,14 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
          [ \"$mu\" = 1 ] || {{ echo {CORE_TOOLS_RUNTIME_MARKER}; mu=1; }}; else healthy=0; fi; \
          if {PRIMARY_PROBE_LAUNCHER} /bin/sh -c \
          'n=$(/bin/hostname) && [ -n \"$n\" ] || exit 1; \
-         r=$(/bin/rg --color never --no-filename --fixed-strings --line-regexp -- \
-         \"$n\" /etc/hostname) || \
-         {{ echo \"ripgrep: /bin/rg failed\"; exit 1; }}; \
+         r=$(/bin/grep -Fx -- \"$n\" /etc/hostname) || \
+         {{ echo \"td-txt: hostname search failed\"; exit 1; }}; \
          [ \"$r\" = \"$n\" ] || \
-         {{ echo \"ripgrep: unexpected hostname result: $r\"; exit 1; }}; \
-         f=$(/bin/fd --color never --absolute-path --max-depth 1 ^hostname$ /etc) || \
-         {{ echo \"fd: /bin/fd failed\"; exit 1; }}; \
-         [ \"$f\" = /etc/hostname ] || {{ echo \"fd: unexpected hostname path: $f\"; exit 1; }}'; then \
-         [ \"$mrf\" = 1 ] || {{ echo {RIPGREP_FD_RUNTIME_MARKER}; mrf=1; }}; else healthy=0; fi; \
+         {{ echo \"td-txt: unexpected hostname result: $r\"; exit 1; }}; \
+         {find_probe} || \
+         {{ echo \"td-util: hostname lookup failed\"; exit 1; }}; \
+         [ \"$f\" = /etc/hostname ] || {{ echo \"td-util: unexpected hostname path: $f\"; exit 1; }}'; then \
+         [ \"$msearch\" = 1 ] || {{ echo {SEARCH_RUNTIME_MARKER}; msearch=1; }}; else healthy=0; fi; \
          if {PRIMARY_PROBE_LAUNCHER} /bin/sh -c \
          'HOME=/tmp/td-git-probe/home; export HOME; \
          XDG_CONFIG_HOME=/tmp/td-git-probe/xdg; export XDG_CONFIG_HOME; \
@@ -5390,7 +5389,7 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
          if {PRIMARY_PROBE_LAUNCHER} /bin/sh -c \
          'u=1; /bin/td-util --list >/dev/null 2>&1 || \
          {{ echo \"td-util: --list failed\"; u=0; }}; \
-         {find_probe}{td_util_probes}[ \"$u\" = 1 ]'; then \
+         {td_util_probes}[ \"$u\" = 1 ]'; then \
          [ \"$mtu\" = 1 ] || {{ echo {TD_UTIL_RUNTIME_MARKER}; mtu=1; }}; else healthy=0; fi; \
          if {PRIMARY_PROBE_LAUNCHER} /bin/sh -c \
          'i=1; e=; /bin/td-init --list >/dev/null 2>&1 || \
@@ -7167,12 +7166,10 @@ fn collect_root_steps(
         link: format!("{{root}}/real-root/bin/{}", td_boot_protocol::TD_LUKS),
     })?;
     // Stage the dynamically linked userland and every transitively referenced store item
-    // at its canonical absolute path. ripgrep, fd and Git pull their
-    // td glibc closures. The engine admits only direct recipe inputs, so a Rust bootstrap
+    // at its canonical absolute path. Git pulls in its td glibc closure.
+    // The engine admits only direct recipe inputs, so a Rust bootstrap
     // or other build-only reference fails closed rather than entering the EROFS image.
     let mut runtime_roots = vec![
-        "{in:ripgrep}".into(),
-        "{in:fd}".into(),
         "{in:git-x86-64}".into(),
         "{in:gcc-runtime}".into(),
         "{in:zlib-x86-64}".into(),
@@ -7211,8 +7208,6 @@ fn collect_root_steps(
     }
     for (name, target) in [
         ("awk", "{in:td-awk}/bin/td-awk"),
-        ("rg", "{in:ripgrep}/bin/rg"),
-        ("fd", "{in:fd}/bin/fd"),
         ("git", "{in:git-x86-64}/bin/git"),
         // Git's HTTP(S) transport, which it finds on PATH as a helper.
         ("git-remote-http", "{in:td-net}/bin/td-net"),
@@ -7839,12 +7834,6 @@ fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
      [ \"$folded\" = \"$(printf 'ab\\ncd')\" ] || exit 1; \
      identity=$(\"$tdu\" stat -c '%d %i %.9Z' \"$root/bin/sh\") || exit 1; \
      printf '%s\\n' \"$identity\" | grep -Eq '^[0-9]+ [0-9]+ [0-9]+\\.[0-9]{9}$' || exit 1; \
-     rg=\"{root}/real-root{in:ripgrep}/bin/rg\"; rgtgt=\"{in:ripgrep}/bin/rg\"; \
-     { [ -f \"$rg\" ] && [ -x \"$rg\" ]; } || { echo 'root tree: ripgrep is not packed/executable at real-root{in:ripgrep}/bin/rg - /bin/rg would dangle and StageRuntimeClosure did not stage it' >&2; exit 1; }; \
-     [ \"$(readlink \"$root/bin/rg\" 2>/dev/null)\" = \"$rgtgt\" ] || { echo 'root tree: /bin/rg is not a symlink to staged ripgrep' >&2; exit 1; }; \
-     fd=\"{root}/real-root{in:fd}/bin/fd\"; fdtgt=\"{in:fd}/bin/fd\"; \
-     { [ -f \"$fd\" ] && [ -x \"$fd\" ]; } || { echo 'root tree: fd is not packed/executable at real-root{in:fd}/bin/fd - /bin/fd would dangle and StageRuntimeClosure did not stage it' >&2; exit 1; }; \
-     [ \"$(readlink \"$root/bin/fd\" 2>/dev/null)\" = \"$fdtgt\" ] || { echo 'root tree: /bin/fd is not a symlink to staged fd' >&2; exit 1; }; \
      git=\"{root}/real-root{in:git-x86-64}/bin/git\"; gittgt=\"{in:git-x86-64}/bin/git\"; \
      { [ -f \"$git\" ] && [ -x \"$git\" ]; } || { echo 'root tree: Git is not packed/executable at real-root{in:git-x86-64}/bin/git - /bin/git would dangle and StageRuntimeClosure did not stage it' >&2; exit 1; }; \
      [ \"$(readlink \"$root/bin/git\" 2>/dev/null)\" = \"$gittgt\" ] || { echo 'root tree: /bin/git is not a symlink to staged Git' >&2; exit 1; }; \
@@ -8461,7 +8450,6 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
         //   ladder output is an input; `image_excludes_retired_multicalls` holds the image
         //   free of BusyBox.
         // linux-x86-64: the bzImage both boot phases run.
-        // ripgrep/fd: dynamically linked Rust search tools exposed as /bin/rg and /bin/fd.
         // Git: the source-built client plus its executable helpers; its HTTP(S) helpers
         //   are td-net's.
         // ca-certificates: immutable Mozilla trust data at the conventional path.
@@ -8474,7 +8462,7 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
         //   their notices and licences, in a desktop's store and initramfs.
         // td-ssh: the static client, key tool and daemon (empty runtime closure,
         //   CopyTree'd), behind SSH_BIN_LINKS.
-        // glibc-x86-64: the dynamic Rust userland's declared runtime input.
+        // glibc-x86-64: the runtime for Git and the native glibc layout.
         //   StageRuntimeClosure reaches it from embedded store references and copies the whole
         //   content-addressed item.
         // td-netd: the static network bring-up daemon (empty runtime closure, CopyTree'd).
@@ -8518,8 +8506,6 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
                 "td-btrfs",
                 "td-luks",
                 "td-awk",
-                "ripgrep",
-                "fd",
                 "git-x86-64",
                 "ca-certificates",
                 "tzdata",
@@ -8916,7 +8902,7 @@ mod tests {
             )
             .replace("/bin/td-util", "td_util")
             .replace("/bin/td-login", "td_login")
-            .replace("/bin/rg", "rg")
+            .replace("/bin/sed", "sed")
             .replace("/bin/grep", "grep")
             .replace("/bin/echo", "echo");
         let console = r#"
@@ -9017,7 +9003,7 @@ td_login() {
     #[test]
     fn web_link_evidence_says_what_failed_in_one_line() {
         let programs = r#"
-rg() { echo /package; }
+sed() { echo /package; }
 td_login() {
     case "$*" in
         *td-open*) printf "td-open\nsaid *\n"; [ "$answers" != no-open ];;
@@ -10231,7 +10217,7 @@ td_login() {
             "while [ \"$n\" -lt {FIREFOX_DOWNLOAD_OBSERVE_ATTEMPTS} ]; do if download="
         )));
         assert!(input.contains(&format!(
-            "while [ \"$n\" -lt {FIREFOX_FILE_CHOOSER_TIMEOUT_SECS} ]; do portal_now=$(/bin/rg -c \
+            "while [ \"$n\" -lt {FIREFOX_FILE_CHOOSER_TIMEOUT_SECS} ]; do portal_now=$(/bin/grep -c \
              \"^{PORTAL_FILE_CHOOSER_COMPLETED} .* response=0$\" {PORTAL_SERVICE_LOG}"
         )));
         assert!(input.contains("[ \"$portal_now\" -gt \"$portal_done\" ] && break"));
@@ -11921,7 +11907,7 @@ td_login() {
         assert!(exec.contains(r#"case "$ran" in *sandbox-inside-ok*) :;;"#));
         assert!(exec.contains(r#"case "$owner" in *" 1000 1000 "*) :;;"#));
         assert!(exec.contains(
-            r#"/bin/rg -q "^sandbox\toracle\tdirectory\trw\tsandbox-oracle$" /var/lib/td/grants.tsv && /bin/rg -q "^sandbox\toracle\tnetwork\thost$" /var/lib/td/grants.tsv ||"#
+            "/bin/grep -q \"^sandbox\toracle\tdirectory\trw\tsandbox-oracle$\" /var/lib/td/grants.tsv && /bin/grep -q \"^sandbox\toracle\tnetwork\thost$\" /var/lib/td/grants.tsv ||"
         ));
         // After the last delete: no row of the sandbox, its ledger row kept.
         let deleted = exec
@@ -11930,10 +11916,10 @@ td_login() {
         assert!(deleted > exec.find("network oracle host").unwrap_or(usize::MAX));
         let after = exec.get(deleted..).unwrap_or_default();
         assert!(after.contains(
-            r#"if left=$(/bin/rg "^sandbox\toracle\t" /var/lib/td/grants.tsv 2>&1); then"#
+            "if left=$(/bin/grep \"^sandbox\toracle\t\" /var/lib/td/grants.tsv 2>&1); then"
         ));
         assert!(
-            after.contains(r#"/bin/rg -q "^sandbox\toracle\t$uid$" /var/lib/td/accounts.tsv ||"#)
+            after.contains("/bin/grep -q \"^sandbox\toracle\t$uid$\" /var/lib/td/accounts.tsv ||")
         );
         // The deleted home holds root's mark alone.
         assert!(after.contains(r#"left=$(/bin/ls -A "/var/lib/td/workloads/$uid" 2>&1);"#));
@@ -12487,7 +12473,7 @@ td_login() {
             format!("/bin/echo {TD_SESSION_CARD_READY_MARKER};"),
             r"^/bin/td-mux\x00connect\x00--hold\x00td-mux://localhost/boot\x00".to_string(),
             r"^ssh\x00-t\x00-o\x00RemoteCommand=td-mux open boot\x00--\x00localhost\x00".to_string(),
-            format!(r"^Uid:\t{UI_UID}\t{UI_UID}\t{UI_UID}\t{UI_UID}$"),
+            format!("^Uid:\t{UI_UID}\t{UI_UID}\t{UI_UID}\t{UI_UID}$"),
             "\"${connect%/cmdline}/status\"".to_string(),
             "\"${asks%/cmdline}/fd\" 2>/dev/null | /bin/grep -q \" /dev/tty$\"".to_string(),
             "[ \"$(terminals)\" -gt \"$before\" ]".to_string(),
@@ -13165,8 +13151,6 @@ td_login() {
             "td-jail's native-glibc libgcc {libgcc} must be in the image's runtime closure"
         );
         let expected_roots = vec![
-            "{in:ripgrep}".to_string(),
-            "{in:fd}".to_string(),
             "{in:git-x86-64}".to_string(),
             "{in:gcc-runtime}".to_string(),
             "{in:zlib-x86-64}".to_string(),
@@ -13188,9 +13172,7 @@ td_login() {
             steps.iter().all(|step| !matches!(
                 step,
                 Step::CopyTree { from, .. }
-                    if from.contains("ripgrep")
-                        || from.starts_with("{in:fd}")
-                        || from.contains("git-x86-64")
+                    if from.contains("git-x86-64")
                         || from.contains("glibc-x86-64")
             )),
             "runtime store items must not bypass StageRuntimeClosure"
@@ -13218,8 +13200,6 @@ td_login() {
             "an openssl command entered the image"
         );
         for (name, target) in [
-            ("rg", "{in:ripgrep}/bin/rg"),
-            ("fd", "{in:fd}/bin/fd"),
             ("git", "{in:git-x86-64}/bin/git"),
             ("git-remote-http", "{in:td-net}/bin/td-net"),
             ("git-remote-https", "{in:td-net}/bin/td-net"),
@@ -14712,11 +14692,11 @@ td_login() {
     fn application_names_cannot_shadow_direct_bin_links() {
         const COLLIDING: &[ShippedApplication] = &[
             ShippedApplication {
-                name: "rg",
-                package: "catalog-rg",
+                name: "git",
+                package: "catalog-git",
                 package_recipe: super::super::td_jail_fixture::recipe,
                 class: Class::Service,
-                runtime: "runtime-rg",
+                runtime: "runtime-git",
                 runtime_recipe: Some(super::super::empty_runtime::recipe),
             },
             ShippedApplication {
@@ -14738,7 +14718,10 @@ td_login() {
             users: SYSTEM.users,
             applications: COLLIDING,
         };
-        assert_eq!(application_name_collisions(&fixture), vec!["rg", "td-netd"]);
+        assert_eq!(
+            application_name_collisions(&fixture),
+            vec!["git", "td-netd"]
+        );
         let shape = shape_check(&TEST_ALLOC, &SYSTEM);
         assert_eq!(
             application_names(&SYSTEM),
@@ -16376,7 +16359,7 @@ td_login() {
         // seconds each.
         assert!(5 + 5 + 5 <= svc_timeouts::GRANT_EVIDENCE);
         assert!(evidence.contains(&format!(
-            "\"^([0-9]+)\\tro\\t{GRANT_EVIDENCE_DIRECTORY}$\" {FIREFOX_GRANT_VIEWS}/manifest"
+            "\"s|^([0-9]+)\\tro\\t{GRANT_EVIDENCE_DIRECTORY}$|\\1|p\" {FIREFOX_GRANT_VIEWS}/manifest) && [ -n \"$view\" ]"
         )));
         assert!(evidence.contains(&format!(
             "{FIREFOX_GRANT_VIEWS}/$view ro,[^ ]*idmapped\" /proc/self/mountinfo"
@@ -17567,12 +17550,12 @@ td_login() {
                 && bootsuccess.contains(&format!("{PRIMARY_PROBE_LAUNCHER} /bin/sh -c '"))
                 && bootsuccess.contains("/bin/cat /etc/os-release")
                 && bootsuccess.contains(
-                    "/bin/rg --color never --no-filename --fixed-strings --line-regexp -- \"$n\" /etc/hostname"
+                    "/bin/grep -Fx -- \"$n\" /etc/hostname"
                 )
                 && bootsuccess.contains(
-                    "/bin/fd --color never --absolute-path --max-depth 1 ^hostname$ /etc"
+                    "/bin/find /etc -maxdepth 1 -name hostname"
                 )
-                && bootsuccess.contains(RIPGREP_FD_RUNTIME_MARKER)
+                && bootsuccess.contains(SEARCH_RUNTIME_MARKER)
                 && bootsuccess.contains("/bin/ssh-keygen -q -t ed25519 -N ''")
                 && bootsuccess.contains("GIT_SSH_COMMAND=\"/bin/ssh -F /dev/null")
                 && bootsuccess.contains(&format!(
@@ -17739,11 +17722,11 @@ td_login() {
                 < bootsuccess
                     .find("&& /bin/td-boot on-volume success")
                     .unwrap()
-                && bootsuccess.find("/bin/rg --color never").unwrap()
+                && bootsuccess.find("r=$(/bin/grep -Fx --").unwrap()
                     < bootsuccess
                         .find("&& /bin/td-boot on-volume success")
                         .unwrap()
-                && bootsuccess.find("/bin/fd --color never").unwrap()
+                && bootsuccess.find("f=$(/bin/find /etc").unwrap()
                     < bootsuccess
                         .find("&& /bin/td-boot on-volume success")
                         .unwrap()
@@ -17761,18 +17744,20 @@ td_login() {
         );
         assert!(
             bootsuccess.contains(
-                "r=$(/bin/rg --color never --no-filename --fixed-strings --line-regexp -- \"$n\" \
-                 /etc/hostname) || { echo \"ripgrep: /bin/rg failed\"; exit 1; }"
+                "r=$(/bin/grep -Fx -- \"$n\" \
+                 /etc/hostname) || { echo \"td-txt: hostname search failed\"; exit 1; }; \
+                 [ \"$r\" = \"$n\" ] || \
+                 { echo \"td-txt: unexpected hostname result: $r\"; exit 1; }"
             ) && bootsuccess.contains(
-                "f=$(/bin/fd --color never --absolute-path --max-depth 1 ^hostname$ /etc) || \
-                 { echo \"fd: /bin/fd failed\"; exit 1; }"
+                "f=$(/bin/find /etc -maxdepth 1 -name hostname) || \
+                 { echo \"td-util: hostname lookup failed\"; exit 1; }"
             ) && bootsuccess.contains(&format!(
                 "[ \"$f\" = /etc/hostname ] || \
-                 {{ echo \"fd: unexpected hostname path: $f\"; exit 1; }}'; then \
-                 [ \"$mrf\" = 1 ] || {{ echo {RIPGREP_FD_RUNTIME_MARKER}; mrf=1; }}; \
+                 {{ echo \"td-util: unexpected hostname path: $f\"; exit 1; }}'; then \
+                 [ \"$msearch\" = 1 ] || {{ echo {SEARCH_RUNTIME_MARKER}; msearch=1; }}; \
                  else healthy=0; fi"
             )),
-            "ripgrep and fd must both return exact results before their shared marker is emitted"
+            "grep and find must both return exact results before their shared marker is emitted"
         );
         let configured = SystemDef {
             hostname: "configured.host",
@@ -18331,7 +18316,14 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     fn find_is_a_target_link_to_the_existing_multicall() {
         for sys in [&SYSTEM, &SERVER] {
             assert!(build_bootsuccess(sys)
-                .contains("/bin/find /etc/os-release -maxdepth 0 >/dev/null 2>&1 || u=0;"));
+                .contains("f=$(/bin/find /etc -maxdepth 1 -name hostname) ||"));
+            let names = packed_bin_names_for(sys);
+            for applet in ["find", "grep", "sed"] {
+                assert!(names.iter().any(|name| name == applet), "{applet}");
+            }
+            assert!(!names
+                .iter()
+                .any(|name| matches!(name.as_str(), "fd" | "rg" | "xargs")));
         }
         let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(steps
@@ -18341,9 +18333,6 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         assert!(applet_table(include_str!("../../../td-util/src/main.rs"))
             .iter()
             .any(|a| a == "find"));
-        let packed = packed_bin_names();
-        assert!(packed.iter().any(|name| name == "fd"));
-        assert!(!packed.iter().any(|name| name == "xargs"));
     }
 
     /// NOTHING on this image is busybox — not the archives, and since `getty`
@@ -20954,12 +20943,10 @@ mod server_tests {
             [
                 "ca-certificates",
                 "cpu-microcode",
-                "fd",
                 "gcc-runtime",
                 "git-x86-64",
                 "glibc-x86-64",
                 "linux-x86-64",
-                "ripgrep",
                 "td-authd",
                 "td-awk",
                 "td-boot",

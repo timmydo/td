@@ -5559,7 +5559,7 @@ mod tests {
         let executable = outside.join("outside-app");
         fs::write(&executable, minimal_static_elf()).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-        let archive_entry = unpacked.join("rg");
+        let archive_entry = unpacked.join("sc");
         std::os::unix::fs::symlink(&executable, &archive_entry).unwrap();
 
         let error = copy_file_writable(&archive_entry, &dest)
@@ -5568,7 +5568,7 @@ mod tests {
             error.contains("symlinks") && error.contains("refused"),
             "{error}"
         );
-        assert!(!dest.join("rg").exists());
+        assert!(!dest.join("sc").exists());
 
         let nested = unpacked.join("nested");
         std::os::unix::fs::symlink(&outside, &nested).unwrap();
@@ -6249,14 +6249,14 @@ mod tests {
         let directory = _directory_cleanup.join("fixture");
         let _ = fs::remove_dir_all(&directory);
         let store = directory.join("store");
-        let package = store.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-16.0.0");
+        let package = store.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-scan-seed-1.0.0");
         fs::create_dir_all(package.join("exports")).unwrap();
         let manifest =
-            td_engine::application::ApplicationDeclaration::new("empty-runtime", "/app/bin/rg")
+            td_engine::application::ApplicationDeclaration::new("empty-runtime", "/app/bin/sc")
                 .unwrap()
                 .manifest(
-                    "ripgrep-seed",
-                    "16.0.0",
+                    "scan-seed",
+                    "1.0.0",
                     td_engine::application::ApplicationProvenance::Foreign,
                 )
                 .unwrap();
@@ -6267,9 +6267,9 @@ mod tests {
         )
         .unwrap();
         let launcher =
-            td_engine::launcher::LauncherDeclaration::new("Ripgrep", &["ripgrep", "rg", "search"])
+            td_engine::launcher::LauncherDeclaration::new("Scan", &["scan", "sc", "search"])
                 .unwrap()
-                .bind("ripgrep-seed")
+                .bind("scan-seed")
                 .unwrap();
         fs::write(package.join("manifest"), manifest.to_keyfile()).unwrap();
         fs::write(package.join("spec"), spec.to_keyfile()).unwrap();
@@ -6278,17 +6278,14 @@ mod tests {
         let registry = directory.join("image/etc/td-applications.tsv");
         let table = directory.join("image/etc/td-launcher.tsv");
         let payloads = vec![
-            (
-                "ripgrep-seed".into(),
-                package.to_string_lossy().into_owned(),
-            ),
+            ("scan-seed".into(), package.to_string_lossy().into_owned()),
             (
                 "empty-runtime".into(),
                 "/td/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-empty-runtime-1".into(),
             ),
         ];
         compile_application_tables_in(
-            &["ripgrep-seed".into()],
+            &["scan-seed".into()],
             &[package.to_string_lossy().into_owned()],
             &["/td/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-empty-runtime-1".into()],
             &payloads,
@@ -6299,12 +6296,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             fs::read_to_string(&registry).unwrap(),
-            format!("ripgrep-seed\t{}\n", package.display())
+            format!("scan-seed\t{}\n", package.display())
         );
         // No alias: the window app id is the entry's file name.
         assert_eq!(
             fs::read_to_string(&table).unwrap(),
-            "ripgrep-seed\tRipgrep\tripgrep rg search\trg\n"
+            "scan-seed\tScan\tscan sc search\tsc\n"
         );
         assert_eq!(
             fs::metadata(&registry).unwrap().permissions().mode() & 0o777,
@@ -6314,7 +6311,7 @@ mod tests {
         let missing_runtime_registry = directory.join("missing-runtime/registry.tsv");
         let missing_runtime_table = directory.join("missing-runtime/launcher.tsv");
         let error = compile_application_tables_in(
-            &["ripgrep-seed".into()],
+            &["scan-seed".into()],
             &[package.to_string_lossy().into_owned()],
             &["/td/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-empty-runtime-1".into()],
             std::slice::from_ref(payloads.first().unwrap()),
@@ -6330,7 +6327,7 @@ mod tests {
         let mut mismatched_payloads = payloads.clone();
         mismatched_payloads.push(("other-runtime".into(), mismatched_runtime.clone()));
         let error = compile_application_tables_in(
-            &["ripgrep-seed".into()],
+            &["scan-seed".into()],
             &[package.to_string_lossy().into_owned()],
             &[mismatched_runtime],
             &mismatched_payloads,
@@ -6373,7 +6370,7 @@ mod tests {
         )
         .unwrap();
         let error = compile_application_tables_in(
-            &["ripgrep-seed".into()],
+            &["scan-seed".into()],
             &[package.to_string_lossy().into_owned()],
             &["/td/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-empty-runtime-1".into()],
             &payloads,
@@ -6394,7 +6391,7 @@ mod tests {
         )
         .unwrap();
         let error = compile_application_tables_in(
-            &["ripgrep-seed".into()],
+            &["scan-seed".into()],
             &[package.to_string_lossy().into_owned()],
             &["/td/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-empty-runtime-1".into()],
             &payloads,

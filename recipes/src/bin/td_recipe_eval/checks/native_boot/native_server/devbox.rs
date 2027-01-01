@@ -50,7 +50,7 @@ const FOREIGN_INTERP: &str = "/lib64/ld-linux-x86-64.so.2";
 /// finds its libraries by the loader's default search, as a foreign
 /// program does.
 const FOREIGN_RUNPATH: &str = "/nonexistent";
-/// A copy of ripgrep under a name found only in ~/.local/bin.
+/// A dynamic copy of td-txt under a name found only in ~/.local/bin.
 const PROBE: &str = "td-glibc-probe";
 /// The upload's shell: the probe arrives on standard input.
 const INSTALL: &str = "set -e; bin=\"$HOME/.local/bin\"; mkdir -p \"$bin\"; \
@@ -63,8 +63,8 @@ const INSTALL: &str = "set -e; bin=\"$HOME/.local/bin\"; mkdir -p \"$bin\"; \
 /// a file. Each step prints its line or ends the session.
 const RUNTIME: &str = "set -e; \
      if [ -e /bin/td-glibc-probe ]; then echo TD-DEVBOX-PROBE-SHADOWED; exit 1; fi; \
-     echo TD-DEVBOX-GLIBC-DIRECT | \"$HOME/.local/bin/td-glibc-probe\" --color never -Fx TD-DEVBOX-GLIBC-DIRECT -; \
-     sh -l -c 'echo TD-DEVBOX-GLIBC-LOGIN | td-glibc-probe --color never -Fx TD-DEVBOX-GLIBC-LOGIN -'; \
+     echo TD-DEVBOX-GLIBC-DIRECT | \"$HOME/.local/bin/td-glibc-probe\" grep -Fx TD-DEVBOX-GLIBC-DIRECT -; \
+     sh -l -c 'echo TD-DEVBOX-GLIBC-LOGIN | td-glibc-probe grep -Fx TD-DEVBOX-GLIBC-LOGIN -'; \
      bash -c '[[ devbox =~ ^dev(box)$ ]] && echo TD-DEVBOX-BASH-${BASH_REMATCH[1]}'; \
      for tool in bash sh curl tar mktemp uname sha256sum sha512sum grep sed awk cut tr \
      head chmod mkdir mv cp rm ln readlink id; do \
@@ -710,7 +710,7 @@ pub(in super::super) fn foreign_program(
     let interp = td_engine::elf::read_interp(to)?;
     let runpath = td_engine::elf::read_rpath(to)?;
     let needed = td_engine::elf::read_needed(to)?;
-    // Versioned library names, as a foreign build has (ripgrep names no path).
+    // Versioned library names, as a foreign build has (td-txt names no path).
     let soname = |name: &String| td_engine::flathub_app::versioned_shared_object(name);
     if interp.as_deref() != Some(FOREIGN_INTERP)
         || runpath.as_deref() != Some(FOREIGN_RUNPATH)
@@ -722,12 +722,12 @@ pub(in super::super) fn foreign_program(
     Ok(())
 }
 
-/// The image's own ripgrep in that shape.
+/// The test-only dynamic td-txt in that shape.
 fn foreign_probe(runner: &RecipeCheckRunner, root: &Path) -> Result<std::path::PathBuf, String> {
     let admission = runner.admission;
-    let ripgrep = output(runner, "ripgrep")?;
+    let txt = output(runner, "td-txt-dynamic")?;
     let probe = child(admission, root, PROBE)?;
-    foreign_program(admission, &child(admission, &ripgrep, "bin/rg")?, &probe)?;
+    foreign_program(admission, &child(admission, &txt, "bin/td-txt")?, &probe)?;
     Ok(probe)
 }
 

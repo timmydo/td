@@ -325,9 +325,6 @@ fn vendor_is_warm(root: &Path, dest: &str, lock: &Path) -> bool {
 /// differently would compute a digest td-feed never wrote. It would then ask
 /// for a repair on every run while td-feed reported `already warm` and skipped:
 /// a standoff that resolves only when someone deletes the vendor dir by hand.
-/// Today all three crates.io rungs happen to ship a lock byte-identical to
-/// their committed copy, which is exactly the sort of coincidence that stops
-/// being true quietly (review finding).
 fn vendor_warm_plan(recipe: &Recipe, dest: &str) -> Result<(Vec<String>, PathBuf), String> {
     if let Some(rel) = &recipe.local_source {
         return Ok((
@@ -340,8 +337,16 @@ fn vendor_warm_plan(recipe: &Recipe, dest: &str) -> Result<(Vec<String>, PathBuf
         .as_deref()
         .ok_or_else(|| format!("`{dest}' declares a cargoLock but no source"))?;
     let pin = source_pin_for_key(key)?;
-    if pin.file.ends_with(".crate") {
-        let name = crate_name_from_pin(&pin.file, &recipe.version)?;
+    pinned_vendor_warm_plan(recipe, dest, &pin.file)
+}
+
+fn pinned_vendor_warm_plan(
+    recipe: &Recipe,
+    dest: &str,
+    file: &str,
+) -> Result<(Vec<String>, PathBuf), String> {
+    if file.ends_with(".crate") {
+        let name = crate_name_from_pin(file, &recipe.version)?;
         // `warm crate` fetches the package and pins the closure with the lock
         // that package SHIPS, so that is the file whose digest it stamps.
         let shipped = PathBuf::from(".td-build-cache/crate-vendor")
@@ -361,16 +366,14 @@ fn vendor_warm_plan(recipe: &Recipe, dest: &str) -> Result<(Vec<String>, PathBuf
         ));
     }
     Err(format!(
-        "`{dest}' pins `{}', which is neither a crates.io `.crate' nor a local source; \
-         no vendor warm covers it",
-        pin.file
+        "`{dest}' pins `{file}', which is neither a crates.io `.crate' nor a local source; \
+         no vendor warm covers it"
     ))
 }
 
 /// The crates.io package name behind a pinned `<name>-<version>.crate`. Taken by
 /// stripping the recipe's own version rather than splitting on the last hyphen:
-/// the name may itself contain one (`fd-find`), and it need not match the recipe
-/// stem at all (`fd` builds the `fd-find` crate).
+/// the name may itself contain a hyphen and differ from the recipe stem.
 fn crate_name_from_pin(file: &str, version: &str) -> Result<String, String> {
     file.strip_suffix(&format!("-{version}.crate"))
         .filter(|name| !name.is_empty())
@@ -616,56 +619,42 @@ mod tests {
         let _ = fs::remove_dir_all(&sources);
     }
 
-    // A stale header seed must read as COLD: the name carries the pinned linux
-    // version, so a pin bump cannot be satisfied by the previous version's tar.
-
-    // The crates.io name is not the recipe stem and not "everything before the
-    // last hyphen" either; both of td's vendoring shapes have to come out right.
+    // The crates.io name may differ from the recipe stem.
     #[test]
     fn crate_names_come_from_the_pin_minus_the_recipe_version() {
         assert_eq!(
-            crate_name_from_pin("fd-find-10.2.0.crate", "10.2.0").unwrap(),
-            "fd-find"
+            crate_name_from_pin("tool-cli-10.2.0.crate", "10.2.0").unwrap(),
+            "tool-cli"
         );
         assert_eq!(
-            crate_name_from_pin("ripgrep-14.1.0.crate", "14.1.0").unwrap(),
-            "ripgrep"
+            crate_name_from_pin("tool-14.1.0.crate", "14.1.0").unwrap(),
+            "tool"
         );
-        assert!(crate_name_from_pin("ripgrep-14.1.0.crate", "0.9.1").is_err());
+        assert!(crate_name_from_pin("tool-14.1.0.crate", "0.9.1").is_err());
         assert!(crate_name_from_pin("linux-6.6.tar.xz", "6.6").is_err());
         assert!(crate_name_from_pin("-1.0.0.crate", "1.0.0").is_err());
     }
 
     #[test]
     fn malformed_crate_pin_is_not_reinterpreted_as_a_workspace_archive() {
-        let mut recipe = td_recipe::catalog::lookup("fd").unwrap();
-        recipe.version = "wrong-version".into();
-        let error = vendor_warm_plan(&recipe, "fd").unwrap_err();
+        let recipe = Recipe::rust("tool", "wrong-version");
+        let error = pinned_vendor_warm_plan(&recipe, "tool", "tool-cli-1.0.0.crate").unwrap_err();
         assert!(
             error.contains("is not `<name>-wrong-version.crate'"),
             "{error}"
         );
     }
 
-    // The vendor warms the distro's closure needs from recipe metadata rather
-    // than from a hand-kept package list.
     #[test]
-    fn vendor_jobs_cover_the_committed_lock_rungs() {
-        let root = scratch("vendor-root");
+    fn the_system_uses_only_local_vendor_jobs() {
+        let root = crate::test_temp::TempDir::new("vendor-root").unwrap();
         let graph = recipe_closure(&["system-x86-64"]).unwrap();
-        let jobs = cold_vendor_jobs(&root, &graph).unwrap();
+        let jobs = cold_vendor_jobs(root.path(), &graph).unwrap();
         assert!(jobs
             .iter()
-            .all(|job| job.dest != "uutils" && job.args.iter().all(|arg| arg != "coreutils")));
-        let fd = jobs
-            .iter()
-            .find(|j| j.dest == "fd")
-            .expect("the distro's fd rung vendors from a committed lock");
-        // Read the version off the recipe rather than writing it down again: a
-        // pin bump must not red a test about where the NAME comes from.
-        let version = td_recipe::catalog::lookup("fd").unwrap().version;
-        assert_eq!(fd.args, vec!["warm", "crate", "fd-find", &version, "fd"]);
-        let _ = fs::remove_dir_all(&root);
+            .all(|job| job.args.get(1).is_some_and(|arg| arg == "crate-local")));
+        assert!(jobs.iter().any(|job| job.dest == "td-net"));
+        assert!(!jobs.iter().any(|job| job.dest == "td-txt-dynamic"));
     }
 
     /// The default vendor plan includes every committed recipe lock.
@@ -680,10 +669,7 @@ mod tests {
             .into_iter()
             .filter_map(|(stem, recipe)| recipe.cargo_lock.is_some().then_some(stem))
             .collect();
-        assert!(
-            locked.contains(&"fd"),
-            "fd declares a committed lock but is not in the default graph: {locked:?}"
-        );
+        assert!(locked.contains(&"td-txt-dynamic"));
         let lines = vendor_warm_args_for(None).unwrap();
         assert!(lines
             .iter()
@@ -839,18 +825,16 @@ mod tests {
     /// fetches a package and uses the lock that package SHIPS, so a preflight
     /// that reached for the committed copy instead would compute a digest
     /// td-feed never wrote — asking for a repair every run while td-feed
-    /// reported `already warm`. The two files are byte-identical for every
-    /// crates.io rung today, which is exactly why nothing would notice.
+    /// reported `already warm`.
     #[test]
     fn each_warm_form_is_judged_against_the_lock_td_feed_pins_it_with() {
-        let fd = td_recipe::catalog::lookup("fd").unwrap();
-        let (args, lock) = vendor_warm_plan(&fd, "fd").unwrap();
-        assert_eq!(args.get(1).map(String::as_str), Some("crate"));
+        let recipe = Recipe::rust("tool", "1.0.0");
+        let (args, lock) =
+            pinned_vendor_warm_plan(&recipe, "tool", "tool-cli-1.0.0.crate").unwrap();
+        assert_eq!(args, ["warm", "crate", "tool-cli", "1.0.0", "tool"]);
         assert_eq!(
             lock,
-            PathBuf::from(".td-build-cache/crate-vendor/fd/src")
-                .join(format!("fd-find-{}", fd.version))
-                .join("Cargo.lock"),
+            PathBuf::from(".td-build-cache/crate-vendor/tool/src/tool-cli-1.0.0/Cargo.lock"),
             "a crates.io rung is pinned by the lock its package ships"
         );
 
