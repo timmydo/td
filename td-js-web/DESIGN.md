@@ -26,8 +26,8 @@ ends service even when the child reports success. Overlong import
 specifiers travel as empty strings, which the loader also rejects.
 
 One site child holds at most 160 realms with an aggregate caller budget.
-A document has one 32 MiB page realm and up to four 8 MiB worker
-realms numbered in creation order. The child discards its realms
+A document has one 64 MiB page realm including its module table
+and up to four 8 MiB worker heaps numbered in creation order. The child discards its realms
 together on document release. Workers cannot inherit the page binding.
 The caller supplies clocks and engine random words inside the child.
 Web Crypto draws use a separate host binding (Navigator and randomness).
@@ -43,10 +43,14 @@ Neither permission carries to the next command. Both are denied in
 worker slots and absent a host.
 
 The parent supplies admitted module graphs with
-their resolved edges. A realm retains a module table in a 32 MiB
-child of the site budget. Before execution the parent sends only new
+their resolved edges. Each module table has a 32 MiB limit. The page
+table is a child of the page realm budget so that execution can use
+its spare capacity. Worker tables charge the site budget directly.
+Before execution the parent sends only new
 identities, in order, each with its resolved edges and the length of
-its admitted source. Its body follows in chunks of up to 64 KiB.
+its admitted source. A refused unit allocation leaves the graph
+unchanged. The child collects the idle heap and retries that unit
+once. Its body follows in chunks of up to 64 KiB.
 Execution requires a complete transfer. Releasing inline roots clears
 their source and edges in the child too. No later import reuses a
 released identity. Imports return a referrer and UTF-16 specifier

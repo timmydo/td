@@ -734,6 +734,87 @@ fn rooting_holes_are_loud_under_stress() {
     }
 }
 
+#[test]
+fn pressure_release_cannot_grow_a_block_past_its_index_range() {
+    use crate::heap::arena::{Arena, Slot};
+    let size = core::mem::size_of::<Slot<u64>>();
+    let b = Budget::new(1 << 20).unwrap();
+    let mut arena = Arena::new(&b).unwrap();
+    for i in 0..256_u64 {
+        arena.reserve().unwrap();
+        arena.insert(i).unwrap();
+    }
+    let base = b.used() - 256 * size;
+    let pressure = b.charge(b.limit() - b.used() - 300 * size).unwrap();
+    arena.reserve().unwrap();
+    arena.insert(256).unwrap();
+    drop(pressure);
+    for i in 257..512 {
+        arena.reserve().unwrap();
+        arena.insert(i).unwrap();
+    }
+    assert_eq!(b.used(), base + 512 * size);
+}
+
+#[test]
+fn large_arena_growth_does_not_need_a_second_full_copy() {
+    use crate::heap::arena::{Arena, Slot};
+    const COUNT: usize = 10000;
+    type Payload = [u32; 32];
+    let b = Budget::new(core::mem::size_of::<Slot<Payload>>() * (COUNT + 1024)).unwrap();
+    let start = b.used();
+    let mut arena = Arena::new(&b).unwrap();
+    let mut held = Vec::new();
+    for i in 0..COUNT {
+        arena.reserve().unwrap();
+        let handle = arena.insert([i as u32; 32]).unwrap();
+        assert_eq!(handle.index(), i as u32);
+        held.push(handle);
+    }
+    let pressure = b.charge(b.limit() - b.used()).unwrap();
+    for (i, &handle) in held.iter().enumerate().step_by(127) {
+        assert_eq!(arena.release(handle.index()).unwrap()[0], i as u32);
+        assert!(arena.get(handle).is_none());
+    }
+    for i in (0..COUNT).step_by(127).rev() {
+        arena.reserve().unwrap();
+        let new = arena.insert([u32::MAX; 32]).unwrap();
+        assert_eq!(new.index(), held[i].index());
+        assert_ne!(new.generation(), held[i].generation());
+        assert!(arena.get(held[i]).is_none());
+        held[i] = new;
+    }
+    for (i, &id) in held.iter().enumerate() {
+        let expected = if i % 127 == 0 { u32::MAX } else { i as u32 };
+        assert_eq!(arena.get(id).unwrap()[0], expected);
+    }
+    drop(pressure);
+    drop(arena);
+    assert_eq!(b.used(), start);
+}
+
+#[test]
+fn a_half_full_heap_collects_before_doubling_the_live_slots() {
+    let b = Budget::new(8 << 20).unwrap();
+    let mut h = heap_with(&b, false);
+    h.set_gc_threshold(usize::MAX);
+    let mut head = None;
+    for _ in 0..4096 {
+        head = Some(h.alloc_object(head).unwrap());
+    }
+    h.push_register(head.unwrap().into()).unwrap();
+    let _payload = b.charge(b.limit() / 2 - b.used()).unwrap();
+    h.collect().unwrap();
+    let before = h.stats();
+    for _ in 0..3072 {
+        h.alloc_object(None).unwrap();
+    }
+    assert!(h.stats().collections > before.collections);
+    assert_eq!(h.stats().refusals, before.refusals);
+    assert!(h.counts().objects >= 4096);
+    h.verify().unwrap();
+}
+
 /// The budget grown past the headroom a collection set triggers the next
 /// one at a safepoint.
 #[test]
@@ -973,9 +1054,9 @@ fn verifier_finds_corruption() {
     assert_eq!(heap.verify().unwrap_err().what, "object slot");
     heap.objects.get_mut(o.0).unwrap().inline[0] = Value::NULL;
     heap.verify().unwrap();
-    heap.objects.slots[o.0.index as usize].mark = true;
+    heap.objects.slots.get_mut(o.0.index as usize).unwrap().mark = true;
     assert!(heap.verify().is_err());
-    heap.objects.slots[o.0.index as usize].mark = false;
+    heap.objects.slots.get_mut(o.0.index as usize).unwrap().mark = false;
     heap.objects.free_len += 1;
     assert!(heap.verify().is_err());
     // The collector does not read the count; the verification after it
@@ -1125,8 +1206,7 @@ fn one_refusal_one_collection() {
         let mut heap = heap_with(&b, false);
         heap.verify_each = false;
         heap.set_gc_threshold(usize::MAX);
-        // The arena under test with no free slot and no spare capacity:
-        // its next slot needs it to grow, by more than the garbage frees.
+        // Fill the arena so the next allocation must grow its storage.
         let mut held = Vec::new();
         loop {
             let full = if kind == "string" {
@@ -1145,10 +1225,12 @@ fn one_refusal_one_collection() {
             };
             held.push(heap.root(v).unwrap());
         }
-        // Garbage of the other kind, so freeing it frees no slot here.
+        // Reclaim exactly the payload of the new request, with no slot
+        // of its kind. The retry can copy it but cannot grow the arena.
         let text = "u".repeat(2000);
+        let count = (text.len() / core::mem::size_of::<Value>()) as u32;
         if kind == "string" {
-            heap.alloc_env(None, 300).unwrap();
+            heap.alloc_env(None, count).unwrap();
         } else {
             heap.alloc_str(&text).unwrap();
         }
@@ -1159,7 +1241,7 @@ fn one_refusal_one_collection() {
         let err = if kind == "string" {
             heap.alloc_str(&text).map(drop)
         } else {
-            heap.alloc_env(None, 200).map(drop)
+            heap.alloc_env(None, count).map(drop)
         };
         assert_eq!(err, Err(Termination::OutOfMemory), "{kind}");
         let after = heap.stats();

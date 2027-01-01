@@ -77,6 +77,19 @@ impl Host for Relay<'_> {
     }
 }
 
+fn budgets(site: &Budget, slot: u8) -> Result<(Budget, Budget)> {
+    const TABLE: usize = 32 << 20;
+    if slot == 0 {
+        // Compilation and the retained module sources share the page's
+        // allowance. A large table must still leave room for execution.
+        let page = site.child(64 << 20)?;
+        let table = page.child(TABLE)?;
+        Ok((page, table))
+    } else {
+        Ok((site.child(8 << 20)?, site.child(TABLE)?))
+    }
+}
+
 struct Realm {
     document: u64,
     slot: u8,
@@ -161,13 +174,13 @@ impl Child {
                 verify: false,
                 print: false,
             };
-            let budget = b.child(if slot == 0 { 32 << 20 } else { 8 << 20 })?;
+            let (budget, modules) = budgets(&b, slot)?;
             let engine = td_js::Engine::new(&budget, options)?;
             self.realms.try_push(Realm {
                 document,
                 slot,
                 engine,
-                graph: Graph::new(&b.child(32 << 20)?)?,
+                graph: Graph::new(&modules)?,
                 callback: None,
             })?;
             return put(out, &[0; 4]);
@@ -190,7 +203,16 @@ impl Child {
                 Some(engine.run_script_at(&mut host, source, id, fuel)?)
             }
             UNIT => {
-                realm.graph.read_unit(&mut input)?;
+                let packet = input.0;
+                match realm.graph.read_unit(&mut input) {
+                    Err(Termination::OutOfMemory) => {
+                        // A unit commits only after all storage is admitted.
+                        engine.collect_idle()?;
+                        input = Read(packet);
+                        realm.graph.read_unit(&mut input)?;
+                    }
+                    result => result?,
+                }
                 input.end()?;
                 None
             }
@@ -293,5 +315,87 @@ impl Child {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressure_collects_garbage_before_refusing_a_module() {
+        let site = Budget::new(128 << 20).unwrap();
+        let mut child = Child::new(&site).unwrap();
+        let mut host = crate::tests::Clock::default();
+        let mut reply = Bytes::new(&site).unwrap();
+        child.handle(1, &[0; 12], &mut host, &mut reply).unwrap();
+        assert_eq!(reply.as_slice(), &[0; 4]);
+        let engine = &mut child.realms.first_mut().unwrap().engine;
+        let result = engine.run_script(&mut host, b"new ArrayBuffer(2<<20)", 10_000_000);
+        assert_eq!(result, Ok(Outcome::Normal));
+        let heap = engine.heap().budget();
+        let pressure = heap
+            .charge(heap.limit() - heap.used() - (64 << 10))
+            .unwrap();
+
+        let mut packet = Bytes::new(&site).unwrap();
+        put(&mut packet, &[0, UNIT, 0, 0]).unwrap();
+        put(&mut packet, &0_u64.to_le_bytes()).unwrap();
+        word(&mut packet, 0).unwrap();
+        string(&mut packet, b"https://a.example/one").unwrap();
+        put(&mut packet, &[1]).unwrap();
+        word(&mut packet, 1 << 20).unwrap();
+        word(&mut packet, 0).unwrap();
+        child.handle(1, &packet, &mut host, &mut reply).unwrap();
+        assert_eq!(reply.as_slice(), &[4]);
+        assert_eq!(child.realms.first().unwrap().graph.url(0), None);
+        child
+            .realms
+            .first_mut()
+            .unwrap()
+            .engine
+            .clear_result()
+            .unwrap();
+        child.handle(1, &packet, &mut host, &mut reply).unwrap();
+        assert_eq!(reply.first(), Some(&0));
+        assert_eq!(
+            child.realms.first().unwrap().graph.url(0),
+            Some("https://a.example/one")
+        );
+        drop(pressure);
+    }
+
+    impl Peer for crate::tests::Clock {
+        fn exchange(&mut self, _: &[u8]) -> Result<&[u8]> {
+            Err(BAD)
+        }
+    }
+
+    #[test]
+    fn source_and_execution_charges_obey_both_limits() {
+        let site = Budget::new(128 << 20).unwrap();
+        let initial = site.used();
+        {
+            let (page, table) = budgets(&site, 0).unwrap();
+            assert_eq!(page.limit(), 64 << 20);
+            assert_eq!(table.limit(), 32 << 20);
+            let source = table.charge(table.limit() - table.used()).unwrap();
+            assert!(table.charge(1).is_err());
+            let runtime = page.charge(page.limit() - page.used()).unwrap();
+            assert!(page.charge(1).is_err());
+            drop(source);
+            let borrowed = page.charge(24 << 20).unwrap();
+            assert!(table.charge(9 << 20).is_err());
+            drop(borrowed);
+            drop(runtime);
+            let (worker, modules) = budgets(&site, 1).unwrap();
+            assert_eq!(worker.limit(), 8 << 20);
+            let held = modules.charge(16 << 20).unwrap();
+            assert!(worker.charge(8 << 20).is_err());
+            assert!(worker.charge(7 << 20).is_ok());
+            drop(held);
+        }
+        assert_eq!(site.used(), initial);
     }
 }

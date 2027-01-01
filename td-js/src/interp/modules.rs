@@ -97,6 +97,13 @@ impl Link<'_> {
         Ok(k)
     }
     fn load(&mut self, e: &mut Engine, id: usize) -> X<usize> {
+        let result = self.link_unit(e, id);
+        // The edges and code now own the names and constants they use.
+        e.trim_parse();
+        result
+    }
+
+    fn link_unit(&mut self, e: &mut Engine, id: usize) -> X<usize> {
         if !self.units.is_empty() {
             e.check_host(self.host)?;
         }

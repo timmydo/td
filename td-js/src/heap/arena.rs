@@ -22,8 +22,82 @@ pub(crate) struct Slot<T> {
     pub(crate) state: State<T>,
 }
 
+// A growing vector must admit both layouts. Only the last block and the
+// small directory ever need replacing, even when all old slots are live.
+const BLOCK: usize = 512;
+
+pub(crate) struct Slots<T> {
+    blocks: BudgetVec<BudgetVec<Slot<T>>>,
+}
+
+impl<T> Slots<T> {
+    pub(crate) fn len(&self) -> usize {
+        self.blocks
+            .split_last()
+            .map_or(0, |(last, full)| full.len() * BLOCK + last.len())
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.blocks.split_last().map_or(0, |(last, full)| {
+            full.len() * BLOCK + last.capacity().min(BLOCK)
+        })
+    }
+
+    fn reserve(&mut self) -> Result<(), BudgetError> {
+        if let Some(last) = self.blocks.last_mut().filter(|b| b.len() < BLOCK) {
+            if last.capacity() <= BLOCK / 2 {
+                return BudgetVec::try_reserve(last, 1);
+            }
+            // A partial block can have a non-power-of-two capacity.
+            // Never pay for slots past the end of its index range.
+            match BudgetVec::try_reserve_exact(last, BLOCK - last.len()) {
+                Err(BudgetError::Limit) => return BudgetVec::try_reserve_exact(last, 1),
+                result => return result,
+            }
+        }
+        BudgetVec::try_reserve(&mut self.blocks, 1)?;
+        let budget = self.blocks.budget();
+        // Grow a small arena on demand. In a large one normally admit a
+        // block at once. Near the limit, keep trying a slot at a time.
+        let mut next = if self.blocks.is_empty() {
+            BudgetVec::new(budget)?
+        } else {
+            match td_alloc::BudgetVec::with_capacity(budget, BLOCK) {
+                Ok(block) => block,
+                Err(BudgetError::Limit) => BudgetVec::new(budget)?,
+                Err(e) => return Err(e),
+            }
+        };
+        BudgetVec::try_reserve(&mut next, 1)?;
+        self.blocks
+            .push_within_capacity(next)
+            .map_err(|_| BudgetError::Overflow)
+    }
+
+    fn push_within_capacity(&mut self, slot: Slot<T>) -> Result<(), Slot<T>> {
+        match self.blocks.last_mut() {
+            Some(last) if last.len() < BLOCK => last.push_within_capacity(slot),
+            _ => Err(slot),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> Option<&Slot<T>> {
+        self.blocks.get(i / BLOCK)?.get(i % BLOCK)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, i: usize) -> Option<&mut Slot<T>> {
+        self.blocks.get_mut(i / BLOCK)?.get_mut(i % BLOCK)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Slot<T>> {
+        self.blocks.iter().flat_map(|block| block.iter())
+    }
+}
+
 pub(crate) struct Arena<T> {
-    pub(crate) slots: BudgetVec<Slot<T>>,
+    pub(crate) slots: Slots<T>,
     pub(crate) free: u32,
     pub(crate) live: u32,
     pub(crate) free_len: u32,
@@ -33,7 +107,9 @@ pub(crate) struct Arena<T> {
 impl<T> Arena<T> {
     pub(crate) fn new(budget: &Budget) -> Result<Self, BudgetError> {
         Ok(Arena {
-            slots: BudgetVec::new(budget)?,
+            slots: Slots {
+                blocks: BudgetVec::new(budget)?,
+            },
             free: NONE,
             live: 0,
             free_len: 0,
@@ -51,15 +127,14 @@ impl<T> Arena<T> {
         if self.free != NONE {
             return Ok(());
         }
-        // Before the capacity test: a vector with room past the last index
-        // a slot may have still cannot take another.
+        // Even a block with spare room cannot take a slot past the last index.
         if self.slots.len() >= NONE as usize {
             return Err(BudgetError::Overflow);
         }
         if self.slots.len() < self.slots.capacity() {
             return Ok(());
         }
-        self.slots.try_reserve(1)
+        self.slots.reserve()
     }
 
     /// Places `value` in a free slot or a new one, or gives it back when
@@ -136,7 +211,7 @@ impl<T> Arena<T> {
     }
 
     pub(super) fn clear_marks(&mut self) {
-        for slot in self.slots.iter_mut() {
+        for slot in self.slots.blocks.iter_mut().flat_map(|b| b.iter_mut()) {
             slot.mark = false;
             slot.revisit = false;
         }

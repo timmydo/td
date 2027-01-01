@@ -383,7 +383,13 @@ impl Heap {
         let live = self.occupied();
         // After a large burst we still sweep all arenas and can have
         // wide payloads. Keep headroom proportional to that cost too.
-        self.next_gc_slots = live.saturating_add(live.max(MIN_HEADROOM).max(used / 4));
+        let room = live.max(used / 4);
+        let room = if used >= self.budget.limit() / 2 {
+            room / 2
+        } else {
+            room
+        };
+        self.next_gc_slots = live.saturating_add(room.max(MIN_HEADROOM));
         if self.verify_each && self.verify().is_err() {
             self.faulted = true;
             return Err(Fault::Corrupt.into());

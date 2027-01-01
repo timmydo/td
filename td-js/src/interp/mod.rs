@@ -575,6 +575,13 @@ impl Engine {
         }
     }
 
+    /// Reclaim unreachable objects before a host retries an allocation
+    /// charged to the idle engine's budget.
+    pub fn collect_idle(&mut self) -> Result<(), Termination> {
+        self.idle()?;
+        self.heap.collect()
+    }
+
     /// The heap, for a host's handles and reads.
     pub fn heap(&self) -> &Heap {
         &self.heap
@@ -651,7 +658,22 @@ impl Engine {
         let result = self.compile_source(source, strict, lone, eval, constructor);
         // A Program owns the live references even when an eval is never installed.
         self.ast.regexes.clear();
+        if !matches!(result, Ok(Prepared::Program(_))) {
+            self.trim_parse();
+        }
         result
+    }
+
+    fn trim_parse(&mut self) {
+        if self.ast.nodes.capacity() * core::mem::size_of::<crate::Node>() > crate::MIN_HEADROOM
+            || self.ast.units.capacity() * core::mem::size_of::<u16>() > crate::MIN_HEADROOM
+        {
+            let budget = self.ast.nodes.budget();
+            if let (Ok(ast), Ok(scratch)) = (Ast::new(budget), Scratch::new(budget)) {
+                self.ast = ast;
+                self.scratch = scratch;
+            }
+        }
     }
 
     fn compile_source(
@@ -898,6 +920,7 @@ impl Engine {
         let r = self
             .install_in(&program, &scope, referrer)
             .and_then(|code| self.push_script(code));
+        self.trim_parse();
         let closed = self.heap.close_scope(&scope);
         r?;
         Ok(closed?)

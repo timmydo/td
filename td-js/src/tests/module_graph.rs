@@ -46,6 +46,67 @@ fn run(src: &[(&str, &str)], expected: &str, outcome: Outcome) {
 }
 
 #[test]
+fn pressure_from_large_script_buffers_ends_at_installation() {
+    for source in [
+        format!("{}function f(){{return 42}}", ";".repeat(40000)),
+        format!("eval('{}function f(){{return 42}}')", ";".repeat(40000)),
+        format!("var f=Function('{}return 42')", ";".repeat(40000)),
+    ] {
+        let (b, mut vm) = engine(Opts {
+            budget: 16 << 20,
+            ..Opts::default()
+        });
+        let before = b.used();
+        let mut h = TestHost::default();
+        assert_eq!(
+            vm.run_script(&mut h, source.as_bytes(), 1_000_000),
+            Ok(Outcome::Normal)
+        );
+        assert!(
+            b.used() < before + (1 << 20),
+            "retained {} bytes",
+            b.used() - before
+        );
+        assert_eq!(
+            vm.run_script(&mut h, b"f()===42", 1000),
+            Ok(Outcome::Normal)
+        );
+        assert_eq!(vm.result().unwrap().as_bool(), Some(true));
+    }
+}
+
+#[test]
+fn large_module_releases_parse_storage_without_losing_linked_code() {
+    let (b, mut vm) = engine(Opts {
+        budget: 16 << 20,
+        ..Opts::default()
+    });
+    let before = b.used();
+    let source = format!(
+        "{}export function digit(){{return /[0-9]/.test('1')}}",
+        ";".repeat(40000)
+    );
+    let graph = Graph(&[
+        (
+            "main",
+            "import {digit} from 'lib';print(digit());print(digit.toString())",
+        ),
+        ("lib", &source),
+    ]);
+    let mut h = TestHost::default();
+    assert_eq!(
+        vm.run_module(&mut h, &graph, 0, 1_000_000),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(h.out, "true\nfunction digit(){return /[0-9]/.test('1')}\n");
+    assert!(
+        b.used() < before + (1 << 20),
+        "retained {} bytes",
+        b.used() - before
+    );
+}
+
+#[test]
 fn cyclic_hoisting_and_live_bindings() {
     run(
         &[

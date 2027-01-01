@@ -4,7 +4,7 @@ use td_html::document::{parse_with_options, ParseOptions};
 use td_js::{Host, StrView, Termination};
 
 #[derive(Default)]
-struct Clock {
+pub(super) struct Clock {
     window: crate::WindowState,
     stop: bool,
     ms: u64,

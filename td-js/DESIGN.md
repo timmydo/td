@@ -299,7 +299,12 @@ Both use the same realm cache and require stable identities across
 entries. Sharing alone grants no permission to request imports.
 An idle host can release cache roots with `retain_modules` when its
 loader will never refer to those identities again.
-Traversal compiles each identity once with an explicit stack. Named
+Traversal compiles each identity once with an explicit stack. Once a
+unit has copied out its linkage and code, the engine releases parser
+storage if either the syntax nodes or the UTF-16 buffer alone had more
+than 256 KiB of capacity. Script installation, including eval and
+function constructors, releases large parse buffers on the same
+terms. Small parses reuse their storage. Named
 and star exports converge to direct bindings, with explicit exports
 taking precedence. Missing and ambiguous imports fail before any
 body runs. `Engine::begun` says whether the last script or module got
@@ -397,9 +402,11 @@ accessor property's getter and setter; a `for`-`in` enumeration's
 state, async-from-sync adapters, async generator request queues,
 pending reactions, queued jobs and promise combinator records.
 Keeping code in the object arena lets a handle scope root it while it
-is installed. Each
-arena is a vector of slots under the heap's budget, each slot live,
-free (on a free list, reused last-freed first) or retired.
+is installed. Each arena indexes blocks of 512 slots through a
+directory under the heap's budget. A short last block can grow without
+moving earlier slots. The index and generation address the same slot
+across growth, whether live, free (on a free list, reused last-freed
+first) or retired.
 
 A `Value` is an opaque `u64`, NaN-boxed: a double is its own bits, read
 with `f64::from_bits`, every NaN, quiet or signalling, of either sign
@@ -574,9 +581,10 @@ starts when either of two measures has grown by its headroom.
 
 - The budget's use must grow by at least the previous use or
   `MIN_HEADROOM`, whichever is larger.
-- Occupied arena bytes must grow by at least the largest of their
-  previous count, `MIN_HEADROOM` and a quarter of the previous
-  budget use.
+- For occupied arena bytes, take the larger of the previous count
+  and a quarter of the previous budget use. Halve that growth allowance
+  if at least half the budget was in use. In either case allow at least
+  `MIN_HEADROOM` of growth.
   The five traced arenas count each live slot at its storage size.
   Reusing a free slot changes this count without a new budget charge.
   The quarter floor spaces out sweeps after a large burst and when
@@ -614,6 +622,8 @@ A heap made with `verify` runs it after every collection, a failure
 being an engine fault; with `stress`, every safepoint collects. The
 self-differential tests ("Testing") run with both.
 
+An idle host sharing a budget with the heap can use
+`Engine::collect_idle` before retrying a refused allocation.
 A collection runs only at a safepoint: between instructions, where
 every live value is in a register or a frame, or inside a built-in at
 an allocation, where every value the built-in holds is in a rooted slot
@@ -1849,8 +1859,9 @@ site process a kept page loses its script state.
 The window charges the live document, binding state and resource
 queues to a 32 MiB child of the page budget inside PAGES. A laid
 snapshot belongs to the page. The JS heaps have separate limits
-in the site process. Each main realm has 32 MiB and each dedicated
-worker has 8 MiB. A 128 MiB root covers all of the site's realms,
+in the site process. Each main realm shares 64 MiB with its module
+table, which can take up to 32 MiB. A dedicated worker has an 8 MiB
+heap and a separate 32 MiB table. A 128 MiB root covers all realms,
 protocol storage and control structures. Retired heap slots still
 count. See td-web/DESIGN.md §10 for the aggregate jail terms.
 

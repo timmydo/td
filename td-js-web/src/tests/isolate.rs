@@ -225,6 +225,26 @@ fn options() -> EngineOptions {
 }
 
 #[test]
+fn a_page_can_use_spare_module_space_and_release_it() {
+    let baseline = empty_site_bytes();
+    let mut session = begin(
+        212,
+        r#"<p id=out></p><script type=module>
+            const buffer=new ArrayBuffer(35<<20);
+            globalThis.held=buffer;
+            document.querySelector('p').textContent=String(buffer.byteLength);
+        </script>"#,
+    );
+    let b = Budget::new(1 << 20).unwrap();
+    let doc = session.snapshot(&b).unwrap();
+    assert_eq!(first(&doc, by_id(&doc, "out")), "36700160");
+    assert!(site_bytes() >= baseline + (35 << 20));
+    drop(session);
+    release(212);
+    assert_eq!(site_bytes(), baseline);
+}
+
+#[test]
 fn ui_data_and_interest_cross_the_isolated_callback() {
     let mut s = begin(
         777,
