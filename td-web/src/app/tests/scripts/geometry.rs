@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn projection_membership_follows_edits_and_shadow_hosts() {
+    let (app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<!doctype html>
+        <svg id=chart style="display:block;width:93px;height:21px"></svg>
+        <div id=h></div><p id=t>before</p>
+        <script>
+            const chart=document.getElementById("chart");
+            const child=document.createElement("div");
+            child.style.width="71px";
+            chart.appendChild(child);
+            if(chart.offsetWidth!==93 || child.offsetWidth || getComputedStyle(child).length)throw 1;
+            const root=document.getElementById("h").attachShadow({mode:"open"});
+            root.appendChild(child);
+            if(child.offsetWidth!==71 || !getComputedStyle(child).length)throw 2;
+            chart.appendChild(child);
+            if(child.offsetWidth || getComputedStyle(child).length)throw 3;
+            document.getElementById("t").textContent="done";
+        </script>"#,
+    );
+    assert_eq!(page_text(&app).trim(), "done");
+}
+
+#[test]
 fn measurements_follow_live_edits_and_return_independent_boxes() {
     let (app, table) = visit(
         true,

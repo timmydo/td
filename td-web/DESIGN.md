@@ -3354,6 +3354,13 @@ in quirks mode with block geometry reports the CSS viewport for its
 client dimensions. Other measurements use
 `Laid::client_box`, including its limits for inline bounds.
 
+Before measuring a box or reading computed style, rule out nodes
+excluded by the live HTML projection. A descendant of an inline
+SVG drawing, for example, has no separate box or declaration. Such
+reads return empty geometry with the task's viewport dimensions or
+no style, without building a private snapshot. The drawing itself
+and children of an open shadow root can still require layout.
+
 One task can retain one such layout, reusing it only on equal present
 versions. Its tree shares unchanged blocks with the displayed document.
 The binding charges tree,

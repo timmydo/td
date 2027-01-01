@@ -2340,7 +2340,9 @@ A host without measurements installs none of these APIs.
 
 The host receives a LayoutSource with read-only access to live control
 state and a private snapshot for layout. It cannot publish a partial
-task or consume pending mutation records. The caller charges work,
+task or consume pending mutation records. LayoutSource.may_project
+charges each ancestor visited by td-dom's check for elements outside
+the HTML projection. The caller charges work,
 observes cancellation and enforces its tree and layout budgets. A
 termination propagates through the task, including through Web Storage.
 

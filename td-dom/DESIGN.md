@@ -121,6 +121,13 @@ td-css. The adapter neither stores computed styles nor silently substitutes
 defaults after a refusal. A layout consumer chooses its own retention and
 refusal policy. Source encoding and resource fetching remain caller work.
 
+Before building an index, `may_project` can rule out an element by
+walking its live parent chain, one visit per node and no allocation.
+It allows only an HTML chain above the subject, which can itself be
+an inline drawing. A parentless element is detached. A fragment root
+can supply layout children to a shadow host, so the walk leaves
+membership undecided there.
+
 ## Bounds and cost
 
 `MAX_INDEX_NODES` is td-html's `MAX_NODES`, 262,144, including document,

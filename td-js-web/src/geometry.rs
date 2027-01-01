@@ -127,6 +127,12 @@ fn paint_only_versions_require_a_clean_baseline_and_no_other_change() {
 pub struct LayoutSource<'a>(pub(crate) &'a Dom);
 
 impl<'a> LayoutSource<'a> {
+    /// Whether the HTML projection could give this element a box.
+    /// Charge each live parent link. Never use a prior snapshot here.
+    pub fn may_project(&self, node: NodeId, call: &mut Binding<'_>) -> bool {
+        td_dom::may_project(self.0.tree.document(), node, || call.charge(1))
+    }
+
     /// None forbids reuse, including when the previous read gave None.
     pub fn version(&self) -> Option<LayoutVersion> {
         let dom = self.0;

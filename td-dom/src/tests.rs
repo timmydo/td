@@ -160,6 +160,14 @@ fn an_inline_drawing_is_a_leaf_subject() {
     let subjects = ["p", "s", "q", "e", "t", "h"].map(|id| subject(&tree, id).node_id());
     let named = tree.elements().filter(|e| e.attribute("id").is_some());
     assert!(named.map(|e| e.node_id()).eq(subjects));
+    for (id, _) in doc.nodes() {
+        let mut visits = 0;
+        assert_eq!(
+            may_project(&doc, id, || visits += 1),
+            tree.element(id).is_some()
+        );
+        assert!((1..=doc.len()).contains(&visits));
+    }
     // `:empty`: holding elements or text, not; comments alone, so.
     // Which of p, s, q, e, t and h each selector matches.
     let matched = |selector: &str| {

@@ -653,6 +653,27 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
             && (self.element.name.as_str() == "button" || self.tree.state.summary(self.id))
     }
 }
+/// A cheap negative membership test before building a layout snapshot.
+/// Hosted fragments can still be projected by the snapshot, so leave
+/// their membership to the host.
+pub fn may_project(document: &Document, element: NodeId, mut visit: impl FnMut()) -> bool {
+    let mut at = element;
+    while let Some(node) = document.node(at) {
+        visit();
+        match node.kind() {
+            NodeKind::Document | NodeKind::DocumentFragment => return at != element,
+            NodeKind::Element(e)
+                if e.namespace == Namespace::Html || (at == element && drawing(e)) => {}
+            _ => return false,
+        }
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        at = parent;
+    }
+    false
+}
+
 /// Whether `e`, reached by the walk, is an inline drawing.
 fn drawing(e: &td_html::document::Element) -> bool {
     e.namespace == Namespace::Svg && e.name.as_str() == "svg"

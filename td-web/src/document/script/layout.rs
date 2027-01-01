@@ -343,6 +343,9 @@ impl PageHost for Clock<'_> {
         call: &mut Binding<'_>,
     ) -> Result<Option<td_js_web::ResolvedStyle<'_>>, Termination> {
         use td_css::{ComputedValue, Property};
+        if !view.may_project(node, call) {
+            return Ok(None);
+        }
         let laid = self.measure(view, call)?;
         let styled = laid.styled();
         let Some(at) = styled.box_of(node) else {
@@ -408,7 +411,15 @@ impl PageHost for Clock<'_> {
         node: NodeId,
         call: &mut Binding<'_>,
     ) -> Result<Geometry, Termination> {
-        let scroll = self.layout.as_ref().ok_or(td_js::Fault::Corrupt)?.scroll;
+        let layout = self.layout.as_ref().ok_or(td_js::Fault::Corrupt)?;
+        if !view.may_project(node, call) {
+            return Ok(Geometry {
+                viewport_width: layout.want.width,
+                viewport_height: layout.want.height,
+                ..Geometry::default()
+            });
+        }
+        let scroll = layout.scroll;
         let stopped = self.stopped;
         self.measure(view, call)?;
         let layout = self.layout.as_mut().ok_or(td_js::Fault::Corrupt)?;
@@ -497,6 +508,43 @@ impl PageHost for Clock<'_> {
 mod tests {
     use super::*;
     use td_page::controls::Public;
+
+    #[test]
+    fn excluded_nodes_need_no_private_layout_for_style_or_geometry() {
+        let markup = r#"<svg id=chart><svg></svg></svg><script>
+            const chart=document.getElementById("chart");
+            const label=document.createElementNS("http://www.w3.org/2000/svg","text");
+            chart.appendChild(label);
+            const outside=document.createElement("div");
+            for(const node of [label,chart.firstChild,outside]){
+                node.textContent="label";
+                if(node.offsetWidth || node.getBoundingClientRect().height ||
+                   getComputedStyle(node).width!=="")throw 1;
+            }
+        </script>"#;
+        let page = Budget::new(128 << 20).unwrap();
+        let script = page.child(SCRIPT).unwrap();
+        let stopped = AtomicBool::new(false);
+        let activity = Activity::new(Instant::now());
+        let mut host = Clock::new(Instant::now(), &stopped, &activity);
+        host.layout = Some(Layout::startup(
+            &page,
+            markup.len(),
+            None,
+            crate::made::WANT,
+        ));
+        let options = EngineOptions {
+            hash_key: [1, 2],
+            stress: false,
+            verify: false,
+            print: false,
+        };
+        let session = Session::load(markup, &script, options, &mut host)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.errors(), 0);
+        assert!(host.layout.as_ref().unwrap().cached.is_none());
+    }
 
     #[test]
     fn control_edits_invalidate_the_private_projection() {
