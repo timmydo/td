@@ -2678,8 +2678,7 @@ impl<'a> Connection<'a> {
         else {
             return Ok(());
         };
-        let names = self.copy_names(names)?;
-        if Bus::validate_portal_names(&names).is_err() {
+        if Bus::validate_portal_names(names).is_err() {
             return self.refuse_if_wanted(
                 message,
                 "td.Portal1.Error.Refused",
@@ -2695,6 +2694,7 @@ impl<'a> Connection<'a> {
                 wants_reply,
             );
         };
+        let names = self.copy_names(names)?;
         let mut text = [0; GUID_LEN];
         let token = guid_text(&mut text).map_err(Ended::PortalToken)?;
         self.bus
@@ -2926,12 +2926,13 @@ impl<'a> Connection<'a> {
         let mut claimed = owned.iter().chain(services.iter());
         if let Some(reserved) = claimed.find(|name| policy::is_reserved_name(name)) {
             if wants_reply {
-                let why = allocation::format_in(
-                    &self.admission,
-                    format_args!("{reserved:?} is reserved for this broker and the portal"),
-                )
-                .map_err(|_| Ended::NoGrantMemory)?;
-                self.refuse(message, "td.Jail1.Error.Refused", &why)?;
+                // A checked bus name contains neither quotes nor escapes.
+                const SUFFIX: &str = " is reserved for this broker and the portal";
+                let mut text = [0; crate::name::MAX_NAME_LEN + 2 + SUFFIX.len()];
+                let why =
+                    allocation::format_into(&mut text, format_args!("\"{reserved}\"{SUFFIX}"))
+                        .map_err(|_| Ended::NoGrantMemory)?;
+                self.refuse(message, "td.Jail1.Error.Refused", why)?;
             }
             return Ok(None);
         }
@@ -2947,7 +2948,7 @@ impl<'a> Connection<'a> {
         }))
     }
 
-    /// One `as` argument read as at most `LIMIT` well-known bus names.
+    /// Read one `as` argument into the caller's slots for well-known names.
     ///
     /// Both of `Register`'s name lists want the identical grading and differ
     /// only in what they are FOR, so the two refusals are parameters rather
@@ -10476,7 +10477,13 @@ mod tests {
         let mut caller =
             Connection::accept(server, Guid::new(GUID).unwrap(), &quota, &bus, &instances).unwrap();
         caller.unique = Some(":1.1".to_string());
+        let prefix = "org.freedesktop.portal.";
+        let longest = format!(
+            "{prefix}{}",
+            "a".repeat(crate::name::MAX_NAME_LEN - prefix.len())
+        );
         for (bad, expected) in [
+            (longest.as_str(), "td.Jail1.Error.Refused"),
             ("org.freedesktop.DBus", "td.Jail1.Error.Refused"),
             (":1.3", "org.freedesktop.DBus.Error.InvalidArgs"),
         ] {
@@ -10497,21 +10504,20 @@ mod tests {
                 caller.jail_register(&request, false).unwrap();
                 assert_eq!(caller.outbox.frames_pending(), 0);
             }
-            if bad == "org.freedesktop.DBus" {
-                assert!(matches!(
-                    caller.jail_register(&request, true),
-                    Err(Ended::NoGrantMemory)
-                ));
-                assert_eq!(caller.outbox.frames_pending(), 0);
-            }
             assert_eq!(instances.granted("fixture"), None);
-            caller.admission = Alloc::UNLIMITED;
+            caller.admission = Alloc::new(0);
             caller.jail_register(&request, true).unwrap();
             assert_eq!(caller.outbox.frames_pending(), 1);
             let refusal = caller.outbox.take().unwrap();
             assert_eq!(error_of(&refusal.bytes).as_deref(), Some(expected));
+            if expected == "td.Jail1.Error.Refused" {
+                let (reply, _) = message::decode(&refusal.bytes, 0).unwrap();
+                let text = format!("{bad:?} is reserved for this broker and the portal");
+                assert_eq!(reply.args(), &[crate::wire::Value::Str(&text)]);
+            }
             caller.outbox.finished(refusal.bytes.len(), 0);
         }
+        caller.admission = Alloc::UNLIMITED;
         let frame = jail_call("Register", 3, "ssasas", |writer| {
             writer.string("fixture")?;
             writer.string("fixture")?;
@@ -12513,6 +12519,12 @@ mod tests {
         ] {
             let invalid = portal_prepare(&names, serial);
             let (invalid, _) = message::decode(&invalid, 0).expect("decode Prepare");
+            supervisor_connection.admission = Alloc::new(0);
+            supervisor_connection
+                .portal_prepare_using(&invalid, false, &direct)
+                .unwrap();
+            assert_eq!(supervisor_connection.outbox.frames_pending(), 0);
+            supervisor_connection.admission = Alloc::UNLIMITED;
             supervisor_connection
                 .portal_prepare_using(&invalid, true, &direct)
                 .expect("the invalid-name refusal was sent");
@@ -12551,12 +12563,14 @@ mod tests {
             7,
         );
         let (replacement, _) = message::decode(&replacement, 0).unwrap();
-        supervisor_connection.admission = Alloc::new(2);
-        assert!(matches!(
-            supervisor_connection.portal_prepare_using(&replacement, true, &direct),
-            Err(Ended::NoGrantMemory)
-        ));
-        assert_eq!(supervisor_connection.outbox.frames_pending(), 0);
+        for allowance in 0..3 {
+            supervisor_connection.admission = Alloc::new(allowance);
+            assert!(matches!(
+                supervisor_connection.portal_prepare_using(&replacement, true, &direct),
+                Err(Ended::NoGrantMemory)
+            ));
+            assert_eq!(supervisor_connection.outbox.frames_pending(), 0);
+        }
         supervisor_connection.admission = Alloc::UNLIMITED;
 
         child_connection.credential.uid = 1000;
@@ -12627,6 +12641,15 @@ mod tests {
             .expect("a token")
             .to_string();
         reaped.supervisor_alive.set(false);
+        // A fresh Prepare observes a new peer descriptor.
+        let gone = PortalProcfs::new(supervisor, child, supervisor.pid);
+        gone.supervisor_alive.set(false);
+        supervisor_connection.admission = Alloc::new(0);
+        supervisor_connection
+            .portal_prepare_using(&other, false, &gone)
+            .unwrap();
+        assert_eq!(supervisor_connection.outbox.frames_pending(), 0);
+        supervisor_connection.admission = Alloc::UNLIMITED;
         let other = portal_activate(&other_token, 4);
         let (other, _) = message::decode(&other, 0).expect("decode Activate");
         child_connection

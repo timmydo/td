@@ -1336,14 +1336,15 @@ impl Bus {
         PortalActivation::Activated(handovers)
     }
 
-    pub(crate) fn validate_portal_names(names: &[String]) -> Result<(), &'static str> {
+    pub(crate) fn validate_portal_names(names: &[impl AsRef<str>]) -> Result<(), &'static str> {
         // At most 32 entries. Comparing against the prefix needs no auxiliary set.
         if names.is_empty()
             || names.len() > MAX_NAMES_PER_CONNECTION
             || names.iter().enumerate().any(|(i, name)| {
+                let name = name.as_ref();
                 !crate::name::valid_well_known_name(name)
                     || !policy::is_portal_service_name(name)
-                    || names.iter().take(i).any(|prior| prior == name)
+                    || names.iter().take(i).any(|prior| prior.as_ref() == name)
             })
         {
             return Err(
