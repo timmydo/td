@@ -152,7 +152,6 @@ example, from the agent's computer:
 
 ```sh
 ssh operator-computer env -i HOME=/home/OPERATOR \
-  TD_INFRA_HOME=/home/OPERATOR/.td-infra \
   TD_INFRA_NET=/home/OPERATOR/td/net/target/release/td-net \
   /home/OPERATOR/td/td-infra/target/release/td-infra \
   --context forge-test --browser desktop login /home/OPERATOR/private/desktop.json

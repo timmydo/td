@@ -29,7 +29,8 @@ Use a trusted operator account. `create` validates and copies one
 profile under `$TD_INFRA_HOME/NAME/context.json`. The default root
 is `$HOME/.td-infra`. Its parent must already exist. Choose an absolute
 path with no dot or empty components, on a filesystem that supports
-directory locks. Ancestors must be real directories owned by root or
+directory locks. The links in `$HOME` are followed first, as td's `/home` is
+one; a root that `TD_INFRA_HOME` names is taken as it stands. Ancestors must be real directories owned by root or
 the operator and writable by neither group nor others. The CLI creates
 its own directories private and requires private, singly linked regular
 files inside. Keep other data out of the registry.

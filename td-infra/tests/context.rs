@@ -31,6 +31,35 @@ impl Registry {
     }
 }
 
+/// td's `/home` is a link to `/var/home`.
+#[test]
+fn the_default_registry_is_found_through_a_linked_home() {
+    let r = Registry::new();
+    let (real, link) = (r.0.join("real"), r.0.join("home"));
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &link).unwrap();
+    let run = |name: &str, value: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_td-infra"))
+            .env_clear()
+            .env(name, value)
+            .args(["context", "create", "test", TEST])
+            .output()
+            .unwrap()
+    };
+    // A registry named in full is taken as it stands.
+    let named = run("TD_INFRA_HOME", &link.join("state"));
+    assert!(!named.status.success(), "{named:?}");
+    let found = run("HOME", &link);
+    assert!(found.status.success(), "{found:?}");
+    assert!(real.join(".td-infra/test/context.json").exists());
+    for odd in [".", "real", "/proc/self/../self/cwd", "/proc/self/cwd/"] {
+        let refused = run("HOME", odd.as_ref());
+        assert!(!refused.status.success(), "{refused:?}");
+        let why = String::from_utf8(refused.stderr).unwrap();
+        assert!(why.contains("absolute context home"), "{odd} {why}");
+    }
+}
+
 #[test]
 fn selections_are_explicit_or_local_and_production_needs_an_explicit_target() {
     let r = Registry::new();

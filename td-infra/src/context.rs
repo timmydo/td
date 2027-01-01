@@ -34,22 +34,27 @@ pub fn path<'b>(base: &str, file: &str, buf: &'b mut [u8]) -> Result<&'b str> {
         .ok_or("context path too long")
 }
 
+/// `dir`, if it is absolute without dot or empty components.
+fn plain(dir: &str) -> Result<&str> {
+    let odd = |s| matches!(s, "" | "." | "..");
+    if !dir.starts_with('/') || dir.split('/').skip(1).any(odd) {
+        return Err("expected an absolute context home without dot or empty components");
+    }
+    Ok(dir)
+}
+
 fn home(buf: &mut [u8]) -> Result<&str> {
     let root = match std::env::var("TD_INFRA_HOME") {
         Ok(dir) => format_into(buf, format_args!("{dir}")).map_err(|_| IO)?,
         Err(std::env::VarError::NotPresent) => {
-            path(&std::env::var("HOME").map_err(|_| IO)?, ".td-infra", buf)?
+            // td's `/home` is a link, which the check below refuses.
+            let home = std::env::var("HOME").map_err(|_| IO)?;
+            let home = fs::canonicalize(plain(&home)?).map_err(|_| IO)?;
+            path(home.to_str().ok_or(IO)?, ".td-infra", buf)?
         }
         Err(_) => return Err(IO),
     };
-    if !root.starts_with('/')
-        || root
-            .split('/')
-            .skip(1)
-            .any(|s| matches!(s, "" | "." | ".."))
-    {
-        return Err("expected an absolute context home without dot or empty components");
-    }
+    let root = plain(root)?;
     let uid = fs::metadata("/proc/self").map_err(|_| IO)?.uid();
     td_fs::check_server_ancestors(Path::new(root), uid)
         .map_err(|_| "untrusted context home ancestors")?;
