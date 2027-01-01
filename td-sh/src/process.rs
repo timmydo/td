@@ -2964,7 +2964,7 @@ fn run_external(
     };
 
     if let Some(place) = &mut place {
-        place.joined(&child);
+        place.joined(&child, &sh.allowance);
     }
     if let Some(offer) = sh.offer.take().filter(|_| !child.is_captured()) {
         match offer.accept((child, place)) {
@@ -3003,20 +3003,26 @@ fn run_external(
     } else {
         // One that came before the child did not reach it, and stays pending. One
         // that came as it started may have: it did if the child lives through it.
-        let unanswered = who.pending() && !lives_through_interrupts(sh, child.id());
+        let now = who.settled();
+        let met = now != who && crate::group::lives_through_interrupts(child.id());
+        let unanswered = now != who && !met;
         let ended = match place {
             Some(place) => place.wait(&mut child),
-            None => child.wait(),
+            None => child
+                .wait()
+                .map(|status| (status, Some(sh.interrupts.settled()))),
         };
         ended
-            .inspect(|status| {
+            .inspect(|(status, answered)| {
                 if ended_by_interrupt(*status) {
                     who.catch_up();
                 } else if !unanswered {
-                    sh.interrupts.settle();
+                    for answer in [met.then_some(now), *answered].into_iter().flatten() {
+                        sh.interrupts.adopt(answer);
+                    }
                 }
             })
-            .and_then(|status| child.finish_drains(sh.listening()).map(|()| status))
+            .and_then(|(status, _)| child.finish_drains(sh.listening()).map(|()| status))
     };
     drop(interrupt_guard);
 
@@ -3034,23 +3040,6 @@ fn run_external(
             Ok(())
         }
     }
-}
-
-/// Whether the process `pid` catches or ignores SIGINT.
-fn lives_through_interrupts(sh: &Shell, pid: u32) -> bool {
-    let path = crate::allocation::format_in(&sh.allowance, format_args!("/proc/{pid}/status"));
-    let status = path
-        .ok()
-        .and_then(|path| std::fs::read_to_string(path).ok());
-    let status = status.unwrap_or_default();
-    status
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("SigCgt:")
-                .or(line.strip_prefix("SigIgn:"))
-        })
-        .filter_map(|set| u64::from_str_radix(set.trim(), 16).ok())
-        .any(|set| set & 1 << (SIGINT - 1) != 0)
 }
 
 /// Whether a command that shares the terminal's group with this shell was ended

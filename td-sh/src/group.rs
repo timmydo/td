@@ -50,6 +50,7 @@
 //! An `&` list that turns out to be one program is that program's job instead,
 //! with no holder (`jobs::Offer`).
 
+use crate::allocation;
 use crate::ast::AndOr;
 use crate::exec::{End, Shell, Sig, Var, R};
 use crate::fd_exec::{Child, Modes, TerminalJob};
@@ -401,8 +402,8 @@ struct State {
     /// A stop meant for the whole job that is not over yet: since when, and by
     /// which signal.
     suspended: Option<(Instant, i32)>,
-    /// A Ctrl-C that is yet to be counted: see `holds_back`.
-    interrupted: bool,
+    /// How many Ctrl-Cs are yet to be counted: see `holds_back`.
+    uncounted: u32,
     /// How many `Pause`s hold the job where it is, and how many programs are
     /// about to start.
     paused: u32,
@@ -413,6 +414,10 @@ struct State {
     /// The programs running or about to, and how many of them are stopped.
     programs: u32,
     stopped: u32,
+    /// The programs running, by the PIDs that are theirs until `Program::wait` has
+    /// taken them off, each with the count up to which it has lived through
+    /// interrupts.
+    running: Vec<(u32, Option<u32>)>,
     /// The parts of the job that a thread runs, the programs that have the place of
     /// one, and how many of these are stopped.
     parts: u32,
@@ -440,9 +445,10 @@ impl State {
             stage: Stage::Held,
             over: false,
             suspended: None,
-            interrupted: false,
+            uncounted: 0,
             programs: 0,
             stopped: 0,
+            running: Vec::new(),
             parts: 0,
             placed: 0,
             placed_stopped: 0,
@@ -639,17 +645,35 @@ impl Group {
         self.interrupts.load(Ordering::SeqCst)
     }
 
+    /// The same with those that are held back, each of which has a number already.
+    fn come(&self, state: &State) -> u32 {
+        self.interrupts().wrapping_add(state.uncounted)
+    }
+
     /// Under the lock, which one that waits holds until it does.
     fn interrupt(&self, state: &mut State) {
-        state.interrupted = true;
+        state.uncounted = state.uncounted.wrapping_add(1);
         self.count(state);
+    }
+
+    /// The same for a Ctrl-C that the holder has got just now. A program that is
+    /// still there and has the signal at its default dies of it, or had begun to end
+    /// and never got it.
+    fn interrupt_typed(&self, state: &mut State) {
+        let count = self.come(state).wrapping_add(1);
+        for (pid, lived) in &mut state.running {
+            if lives_through_interrupts(*pid) {
+                *lived = Some(count);
+            }
+        }
+        self.interrupt(state);
     }
 
     /// Have the job's threads see a Ctrl-C that nothing holds back any more.
     fn count(&self, state: &mut State) {
-        if state.interrupted && !state.holds_back() {
-            state.interrupted = false;
-            self.interrupts.fetch_add(1, Ordering::SeqCst);
+        if state.uncounted > 0 && !state.holds_back() {
+            let more = std::mem::take(&mut state.uncounted);
+            self.interrupts.fetch_add(more, Ordering::SeqCst);
             self.changed.notify_all();
         }
     }
@@ -914,6 +938,29 @@ impl Drop for Pause {
     }
 }
 
+/// Whether the process `pid` catches or ignores SIGINT. One that has ended answers
+/// too, as what it had at its end, until it is waited for.
+pub fn lives_through_interrupts(pid: u32) -> bool {
+    // By far longer than the line up to the two sets.
+    let (mut path, mut stat) = ([0; 32], [0; 1024]);
+    let path = allocation::format_into(&mut path, format_args!("/proc/{pid}/stat"));
+    let read = path.ok().and_then(|path| {
+        let read = File::open(path).and_then(|file| file.read_at(&mut stat, 0));
+        read.ok()
+    });
+    let stat = stat.get(..read.unwrap_or_default()).unwrap_or_default();
+    // The name comes in brackets, and can have any byte in it.
+    let name = stat.iter().rposition(|byte| *byte == b')');
+    let rest = name.and_then(|end| stat.get(end + 1..));
+    let rest = rest.and_then(|rest| std::str::from_utf8(rest).ok());
+    // The fields 33 and 34, where the first after the name is the third.
+    let mut sets = rest.unwrap_or_default().split_ascii_whitespace().skip(30);
+    sets.by_ref()
+        .take(2)
+        .filter_map(|set| set.parse::<u64>().ok())
+        .any(|set| set & 1 << (process::SIGINT - 1) != 0)
+}
+
 /// A program's place in its job.
 pub struct Program {
     member: Member,
@@ -921,6 +968,8 @@ pub struct Program {
     /// `starting`.
     leader: u32,
     starting: bool,
+    /// Its PID in `State::running`.
+    pid: Option<u32>,
     /// It has the place of a `Part`.
     placed: bool,
 }
@@ -943,11 +992,16 @@ impl Program {
     /// `program` has joined the group. Give it the key that came just before, if
     /// that was Ctrl-Z; a Ctrl-C is counted by now. A signal that ended the job before
     /// that has missed it, so it is ended here.
-    pub fn joined(&mut self, program: &Child) {
+    pub fn joined(&mut self, program: &Child, room: &impl allocation::Reservations) {
         // Under one lock, as `Group::go` sends its SIGCONT, and as a signal for the
         // whole job waits until none is starting.
         let mut state = self.member.group().caught_up();
         self.started(&mut state);
+        // One there is no room for is judged by what it has at its end.
+        let entry = (program.id(), None);
+        if allocation::push_in(room, &mut state.running, entry).is_ok() {
+            self.pid = Some(program.id());
+        }
         // The others go on with it after a nudge.
         let nudged = std::mem::take(&mut state.nudged);
         if state.killed() {
@@ -968,13 +1022,26 @@ impl Program {
         self.placed
     }
 
-    /// Wait for it to end, reporting each stop.
-    pub fn wait(self, program: &mut Child) -> io::Result<ExitStatus> {
+    /// Take it off the running ones, and say up to where it lived through interrupts.
+    fn forget(&mut self, state: &mut State) -> Option<u32> {
+        let pid = self.pid.take()?;
+        let at = state.running.iter().position(|(it, _)| *it == pid)?;
+        state.running.swap_remove(at).1
+    }
+
+    /// Wait for it to end, reporting each stop. With its status comes up to where it
+    /// answered the interrupts that came: one that came after it ended, or while it
+    /// did, is not its.
+    pub fn wait(mut self, program: &mut Child) -> io::Result<(ExitStatus, Option<Interrupts>)> {
         let group = self.member.group();
         let mut stopped_in = None;
         loop {
-            let mut status = program.watch(sys::Wait::Change)?;
+            program.await_change()?;
+            // Under the lock, as `running` names it only while the PID is its.
             let mut state = group.state();
+            // One that answers by ending can have done so before that is heard of.
+            let lives = lives_through_interrupts(program.id());
+            let mut status = program.watch(sys::Wait::PollJob)?;
             // The job may have gone on since it stopped.
             while let Some(stop) = status.filter(|it| it.stopped_signal().is_some()) {
                 status = program.watch(sys::Wait::PollJob)?;
@@ -983,7 +1050,9 @@ impl Program {
                     break;
                 }
             }
-            let status = status.ok_or(io::ErrorKind::Other)?;
+            let Some(status) = status else {
+                continue;
+            };
             if stopped_in.take() == Some(state.turn) {
                 state.stopped = state.stopped.saturating_sub(1);
                 state.placed_stopped = state.placed_stopped.saturating_sub(self.placed.into());
@@ -1000,10 +1069,16 @@ impl Program {
                 state.signal = signal;
                 state.weigh();
             } else if !status.continued() {
+                let lived = self.forget(&mut state);
                 drop(state);
                 // Whatever it answered is counted before the shell asks.
-                drop(group.caught_up());
-                return Ok(status);
+                let state = group.caught_up();
+                let answered = if lives {
+                    Some(group.come(&state))
+                } else {
+                    lived
+                };
+                return Ok((status, answered.map(|count| Interrupts::Job(group, count))));
             }
         }
     }
@@ -1014,6 +1089,7 @@ impl Drop for Program {
         let group = self.member.group();
         let mut state = group.state();
         self.started(&mut state);
+        self.forget(&mut state);
         state.programs = state.programs.saturating_sub(1);
         state.placed = state.placed.saturating_sub(self.placed.into());
         state.weigh();
@@ -1132,6 +1208,7 @@ impl Member {
             member: self.share(),
             leader,
             starting: true,
+            pid: None,
             placed,
         })
     }
@@ -1305,7 +1382,7 @@ impl Holder {
                     drop(state);
                     group.changed.notify_all();
                 }
-                [INTERRUPT] => group.interrupt(&mut group.state()),
+                [INTERRUPT] => group.interrupt_typed(&mut group.state()),
                 [BYTE] => {
                     let mut byte = [0];
                     self.report.read_exact(&mut byte)?;
@@ -1966,7 +2043,7 @@ mod tests {
             BEFORE.set(Some(Box::new(move || {
                 let _ = said.recv_timeout(Duration::from_millis(wait_ms));
             })));
-            place.joined(&program.0);
+            place.joined(&program.0, &Shell::new().allowance);
             let _job = leaves.join().unwrap();
             answers(dir.path());
         }
@@ -1987,7 +2064,7 @@ mod tests {
             SIGTERM,
             dirs[0].path(),
         ));
-        place.joined(&part.0);
+        place.joined(&part.0, &Shell::new().allowance);
         let lead = |it: &mut Command| {
             it.process_group(0);
         };
@@ -2186,6 +2263,124 @@ mod tests {
             assert_eq!(who.deafened(), Interrupts::Deaf);
         }
         assert_eq!(Interrupts::Fatal.for_job(), Interrupts::Fatal);
+    }
+
+    /// A Ctrl-C that comes when a program of the job has ended, and before the shell
+    /// has seen that, is the job's: the program never got it. One that the program
+    /// lived through is not, whether it still can at its end or not.
+    #[test]
+    fn a_key_that_finds_a_program_at_its_end_is_the_jobs() {
+        let at_end = |group: &'static Group| {
+            // The first time the thread catches up, the program has just started.
+            BEFORE.set(Some(Box::new(move || {
+                BEFORE.set(Some(Box::new(move || {
+                    group.interrupt_typed(&mut group.state());
+                })));
+            })));
+        };
+        let once = "trap \"\" INT; : > here; while [ ! -e go ]; do :; done; trap - INT";
+        for (line, before, after, goes_on) in [
+            (":", false, true, false),
+            ("trap \"\" INT", false, true, true),
+            (once, true, false, true),
+            (once, true, true, false),
+        ] {
+            let dir = td_fs::TempDir::new("td-sh-at-end").unwrap();
+            let source = format!("cd '{}'; /bin/sh -c '{line}'; went=1", dir.path().display());
+            let holder = holder();
+            let group = holder.group();
+            let went = move |sh: &mut Subshell| {
+                if after {
+                    at_end(group);
+                }
+                let _ = crate::exec::run_source(sh, &source);
+                Ok(End::left(sh.vars.contains_key("went").into()))
+            };
+            let mut job = holder.run(&mut Shell::new(), went).unwrap();
+            group.go(Stage::Behind);
+            if before {
+                running(group, dir.path());
+                group.interrupt_typed(&mut group.state());
+                std::fs::write(dir.path().join("go"), "").unwrap();
+            }
+            let code = in_time(move || loop {
+                if let Ok(Some(Step::Done(outcome))) = job.look(TICK_MS) {
+                    break outcome.code();
+                }
+            });
+            assert_eq!(code, i32::from(goes_on), "{line}, {before}, {after}");
+        }
+    }
+
+    /// A Ctrl-C in a job that is stopped, or about to be, is counted once that goes
+    /// on. What its program answered by then is answered: no wait ends by it
+    /// meanwhile, and the job goes on. Another one after that is the job's.
+    #[test]
+    fn a_key_in_a_stop_is_answered_by_its_number() {
+        let waits = "trap \"\" INT; : > here; while [ ! -e go ]; do :; done";
+        // Something else has its output open until `hold` is gone.
+        let leaves = "trap - INT; /bin/sh -c \"while [ -e hold ]; do :; done\" &";
+        let own = format!("/bin/sh -c '{waits}'; went=1");
+        let once = format!("/bin/sh -c '{waits}; trap - INT'; went=1");
+        let captured = format!("echo '{waits}; {leaves}' > line; x=$(/bin/sh line); went=1");
+        for stopping in [false, true] {
+            for (source, again, goes_on) in [
+                (&own, false, true),
+                (&once, false, true),
+                (&once, true, false),
+                (&captured, false, true),
+            ] {
+                let dir = td_fs::TempDir::new("td-sh-in-a-stop").unwrap();
+                let hold = dir.path().join("hold");
+                std::fs::write(&hold, "").unwrap();
+                let line = format!("cd '{}'; {source}", dir.path().display());
+                let holder = holder();
+                let group = holder.group();
+                let went = move |sh: &mut Subshell| {
+                    let _ = crate::exec::run_source(sh, &line);
+                    Ok(End::left(sh.vars.contains_key("went").into()))
+                };
+                let mut job = holder.run(&mut Shell::new(), went).unwrap();
+                group.go(Stage::Behind);
+                running(group, dir.path());
+                if stopping {
+                    group.state().suspended = Some((Instant::now(), SIGTSTP.into()));
+                } else {
+                    group.state().halt(SIGTSTP.into());
+                }
+                group.interrupt_typed(&mut group.state());
+                std::fs::write(dir.path().join("go"), "").unwrap();
+                in_time(move || {
+                    while !group.state().running.is_empty() {
+                        std::thread::yield_now();
+                    }
+                });
+                assert!(group.state().holds_back());
+                if again {
+                    group.interrupt_typed(&mut group.state());
+                }
+                // Time for the thread to give up the wait for the output, if it does.
+                std::thread::sleep(2 * TICK);
+                std::fs::remove_file(&hold).unwrap();
+                group.go(Stage::Behind);
+                let code = in_time(move || loop {
+                    if let Ok(Some(Step::Done(outcome))) = job.look(TICK_MS) {
+                        break outcome.code();
+                    }
+                });
+                assert_eq!(code, i32::from(goes_on), "{source}, {again}, {stopping}");
+            }
+        }
+    }
+
+    /// Wait until the program in `dir` is there, and the shell knows of it.
+    fn running(group: &'static Group, dir: &Path) {
+        let here = dir.join("here");
+        in_time(move || {
+            while !here.exists() || group.state().running.is_empty() {
+                std::thread::yield_now();
+            }
+        });
     }
 
     /// Each stage has its own say about a signal, and its end takes back no other's.

@@ -3,8 +3,8 @@
 One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
-The shell confines twelve Linux syscalls to one instruction in
-`td-sh/src/sys.rs`, and a thirteenth, `rt_sigreturn(2)`, to the
+The shell confines thirteen Linux syscalls to one instruction in
+`td-sh/src/sys.rs`, and a fourteenth, `rt_sigreturn(2)`, to the
 trampoline its one signal handler returns through. The `umask` and
 `trap` builtins and process guards use `umask(2)` and `rt_sigaction(2)`,
 and an interactive shell installs that handler with the latter. The line
@@ -28,8 +28,7 @@ statuses starts a fresh group with `CommandExt::process_group(0)`.
 `TIOCSPGRP` (0x5410) on fd 0 hands the terminal to that child or back to
 the shell. Around this ioctl `rt_sigprocmask` blocks SIGTTOU (22) on the
 caller and restores the prior eight-byte mask. The exact-child
-`wait4` can request stops (WUNTRACED, 2), stops and resumptions
-(WUNTRACED | WCONTINUED, 10) or poll background changes
+`wait4` can request stops (WUNTRACED, 2) or poll background changes
 (WUNTRACED | WNOHANG | WCONTINUED, 11). A stopped child stays waitable.
 `fg` restores its terminal modes and foreground ownership before resuming
 it. `bg` resumes it in place. Five signals can be sent: SIGTERM (15),
@@ -41,6 +40,19 @@ same way. A prompt that leaves sends its stopped jobs SIGTERM and SIGCONT.
 `wait4`, `kill` and a handover of the terminal to a child take no PID. They
 are methods of `sys::OwnChild`, which only a spawn makes, and once its own
 `wait4` has seen the child end they signal nothing and hand nothing over.
+So is `waitid(P_PID, pid, NULL, WSTOPPED | WEXITED | WCONTINUED | WNOWAIT,
+NULL)`, which waits for such a change and collects nothing. It writes
+nothing either: both of its pointers are null. Its fifth argument is why the
+instruction has a fifth register, which holds zero for every call.
+
+That look comes before the `wait4` for each program of a job with a holder.
+Ctrl-C is for the program in front where that one lives through it, and for
+the job where it dies of it. A program that ended with a status of its own
+says neither, as the key can have come when it was ending, which the kernel
+then drops. So the shell asks `/proc/PID/stat` whether SIGINT is caught or
+ignored: of each running program when the holder reports the key, and of
+one that has ended while it still has its PID. One that does neither has
+not answered the key, and the job ends by it.
 
 A prompt's pipeline, subshell or other asynchronous list runs on interpreter
 threads, and has no one process that lives as long as it does. The shell
@@ -424,10 +436,15 @@ answered too.
 A job of a prompt with a group of its own keeps a count of its own, which
 the holder's reports advance, and its programs get SIGINT and SIGQUIT at
 their defaults: the terminal sends the keys to the foreground group alone.
+There a normal end of a program alone does not make a Ctrl-C the program's. It
+has to have lived through the key, which the shell asks the kernel as said
+where `waitid` is.
 A Ctrl-C typed while a part of the job that a thread runs is stopped, or about
 to be, is counted once the job goes on, as a stopped process gets its SIGINT.
+It has its number from the start, so a program that lives through it meanwhile
+has answered that one, and not another one that comes later in the same stop.
 A program counts as having had the key once it is in the group. A key that
-came while it was joining is taken for its own if `/proc/PID/status` says
+came while it was joining is taken for its own if `/proc/PID/stat` says
 that it catches or ignores SIGINT, and for the list's otherwise. The keys go
 to the job's group also while a thread of the job reads the terminal, since
 the holder reads it for the thread. What the prompt does with a signal does

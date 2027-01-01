@@ -1417,6 +1417,7 @@ mod confinement {
                 concat!("SYS", "_KILL:usize=62").to_string(),
                 concat!("SYS", "_RT_SIGPROCMASK:usize=14").to_string(),
                 concat!("SYS", "_WAIT4:usize=61").to_string(),
+                concat!("SYS", "_WAITID:usize=247").to_string(),
                 concat!("SYS", "_MEMFD_CREATE:usize=319").to_string(),
                 concat!("SYS", "_POLL:usize=7").to_string(),
                 concat!("SYS", "_RT_SIGACTION:usize=13").to_string(),
@@ -1609,6 +1610,7 @@ mod confinement {
             "    in(\"rsi\") a2,\n",
             "    in(\"rdx\") a3,\n",
             "    in(\"r10\") a4,\n",
+            "    in(\"r8\") 0usize,\n",
             "    out(\"rcx\") _,\n",
             "    out(\"r11\") _,\n",
             "    options(nostack),\n",
@@ -1692,7 +1694,7 @@ mod confinement {
         let name = concat!("syscall", "4");
         assert_eq!(
             code.matches(name).count(),
-            25,
+            26,
             "unexpected raw syscall site"
         );
         assert_eq!(
@@ -1719,6 +1721,7 @@ mod confinement {
             "SYS_FCNTL,fdasusize,F_SETFD,FD_CLOEXEC,0)",
             "SYS_DUP3,src.as_raw_fd()asusize,destasusize,0,0,",
             "SYS_WAIT4,self.pidasusize,(&mutstatusas*muti32)asusize,options,0,",
+            "SYS_WAITID,P_PID,pid,0,LOOK)",
             "SYS_KILL,(-group)asusize,15,0,0)",
             "SYS_KILL,(-group)asusize,18,0,0)",
             "SYS_KILL,(-group)asusize,20,0,0)",
@@ -1749,7 +1752,10 @@ mod confinement {
             "constCLOSE_RANGE_UNSHARE:usize=2;",
             "letend=u32::MAXasusize;",
             "letmutstatus=0i32;",
-            "letoptions=matchhow{Wait::Exit=>0,Wait::Job=>2,Wait::PollJob=>1|2|8,Wait::Change=>2|8,};",
+            "letoptions=matchhow{Wait::Exit=>0,Wait::Job=>2,Wait::PollJob=>1|2|8,};",
+            "constP_PID:usize=1;",
+            "constLOOK:usize=2|4|8|0x0100_0000;",
+            "letpid=self.unreaped()?asusize;loop{letret=syscall4(SYS_WAITID",
             // Whom a signal or the terminal can go to: a child that a spawn made,
             // until its end has been seen.
             "letchild=command.spawn()?;letpid=i32::try_from(child.id())",

@@ -3,7 +3,7 @@
 //! The crate denies unsafe code except for the syscall instruction and
 //! adoption of inherited and freshly created descriptors (UNSAFE.md, td-sh).
 //!
-//! Twelve syscalls are reached from seven modules:
+//! Thirteen syscalls are reached from seven modules:
 //! `builtin.rs`, for `ulimit` queries and the `umask` and `trap` builtins; `process.rs`, for the
 //! guards that hand a subshell back the process state a real fork would have
 //! kept for it, for the one that stops the shell listening to the terminal
@@ -76,6 +76,7 @@ const SYS_PRLIMIT64: usize = 302;
 const SYS_KILL: usize = 62;
 const SYS_RT_SIGPROCMASK: usize = 14;
 const SYS_WAIT4: usize = 61;
+const SYS_WAITID: usize = 247;
 const SYS_MEMFD_CREATE: usize = 319;
 const SYS_POLL: usize = 7;
 const SYS_RT_SIGACTION: usize = 13;
@@ -177,6 +178,7 @@ const UNCHANGEABLE: &[u8] = &[9, 19];
 /// `td-util/src/sys.rs`. Its body owns the only assembly instruction. The scoped
 /// `#[allow]` covers where `unsafe` may appear, not what may be passed here — this
 /// fn is safe to call, so module privacy and the source guard pin its typed callers.
+/// The fifth argument is always zero: only `waitid` has one, a pointer that is not used.
 #[inline]
 #[allow(unsafe_code)]
 fn syscall4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
@@ -199,6 +201,7 @@ fn syscall4(n: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
             in("rsi") a2,
             in("rdx") a3,
             in("r10") a4,
+            in("r8") 0usize,
             out("rcx") _,
             out("r11") _,
             options(nostack),
@@ -356,8 +359,6 @@ pub(super) enum Wait {
     Exit,
     Job,
     PollJob,
-    /// The next stop, continuation or end.
-    Change,
 }
 
 /// Whether a child's PID is still its own.
@@ -391,6 +392,24 @@ impl OwnChild {
         self.pid.unsigned_abs()
     }
 
+    /// Wait until `wait` has an end, a stop or a resumption to report, and leave it to
+    /// that one: until then a child that has ended keeps its PID and its `/proc/PID`.
+    pub(super) fn await_change(&mut self) -> std::io::Result<()> {
+        const P_PID: usize = 1;
+        // WSTOPPED | WEXITED | WCONTINUED | WNOWAIT
+        const LOOK: usize = 2 | 4 | 8 | 0x0100_0000;
+        if matches!(self.end, End::Seen(_)) {
+            return Ok(());
+        }
+        let pid = self.unreaped()? as usize;
+        loop {
+            let ret = syscall4(SYS_WAITID, P_PID, pid, 0, LOOK);
+            if ret != -4 {
+                return fd_result(ret).map(drop);
+            }
+        }
+    }
+
     /// `None` where there is nothing to report yet. An end is reported each time.
     pub(super) fn wait(&mut self, how: Wait) -> std::io::Result<Option<std::process::ExitStatus>> {
         use std::os::unix::process::ExitStatusExt;
@@ -404,7 +423,6 @@ impl OwnChild {
             Wait::Exit => 0,
             Wait::Job => 2,             // WUNTRACED
             Wait::PollJob => 1 | 2 | 8, // WNOHANG | WUNTRACED | WCONTINUED
-            Wait::Change => 2 | 8,      // WUNTRACED | WCONTINUED
         };
         let mut status = 0i32;
         let ret = loop {
@@ -1011,7 +1029,10 @@ mod tests {
         child.suspend().unwrap();
         child.resume_group().unwrap();
         let ended = loop {
-            let status = child.wait(Wait::Change).unwrap().unwrap();
+            child.await_change().unwrap();
+            let Some(status) = child.wait(Wait::PollJob).unwrap() else {
+                continue;
+            };
             if status.stopped_signal().is_none() && !status.continued() {
                 break status;
             }

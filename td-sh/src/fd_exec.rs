@@ -320,6 +320,11 @@ impl Child {
         Ok(seen.filter(|status| status.stopped_signal().is_none() && !status.continued()))
     }
 
+    /// Until `watch` has something to report, which is left to it.
+    pub(super) fn await_change(&mut self) -> io::Result<()> {
+        self.process.await_change()
+    }
+
     pub(super) fn watch(&mut self, how: sys::Wait) -> io::Result<Option<ExitStatus>> {
         self.process.wait(how)
     }

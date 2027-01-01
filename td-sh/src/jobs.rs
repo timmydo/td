@@ -1741,7 +1741,9 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Started, String> {
             // program.
             drop(child);
             match watched.recv() {
-                Ok((mut program, place)) => place.wait(&mut program).map_or((127, false), ended),
+                Ok((mut program, place)) => place
+                    .wait(&mut program)
+                    .map_or((127, false), |(status, _)| ended(status)),
                 Err(_) => (status, false),
             }
         },

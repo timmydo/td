@@ -78,6 +78,12 @@ impl Interrupts {
         Self::Abandon(sys::interrupts())
     }
 
+    /// Whether `other` interrupts are more than `own`. The count wraps, so the later
+    /// of two is a signed distance.
+    fn is_more(other: u32, own: u32) -> bool {
+        (1..1 << 31).contains(&other.wrapping_sub(own))
+    }
+
     /// The interrupts this shell has answered, and those that have come.
     fn counts(self) -> Option<(u32, u32)> {
         match self {
@@ -98,7 +104,10 @@ impl Interrupts {
     pub fn pending(self) -> bool {
         match self {
             Self::Job(group, _) | Self::DeafIn(group) if group.is_dead() => true,
-            _ => self.counts().is_some_and(|(seen, come)| seen != come),
+            // A job that is stopped has answered some before they are counted.
+            _ => self
+                .counts()
+                .is_some_and(|(seen, come)| Self::is_more(come, seen)),
         }
     }
 
@@ -117,12 +126,20 @@ impl Interrupts {
 
     /// Count every interrupt so far as answered.
     pub fn settle(&mut self) {
-        let Some((_, come)) = self.counts() else {
+        let Some((answered, come)) = self.counts() else {
             return;
         };
-        if let Self::Abandon(seen) | Self::Job(_, seen) = self {
+        if let (Self::Abandon(seen) | Self::Job(_, seen), true) =
+            (self, Self::is_more(come, answered))
+        {
             *seen = come;
         }
+    }
+
+    /// The same shell with every interrupt so far answered.
+    pub fn settled(mut self) -> Self {
+        self.settle();
+        self
     }
 
     /// Take over what a finished clone had answered, where that is more: a
@@ -134,8 +151,7 @@ impl Interrupts {
             _ => false,
         };
         if let (true, Some((own, _)), Some((other, _))) = (same, self.counts(), clone.counts()) {
-            // The count wraps, so the later of two is a signed distance.
-            if other.wrapping_sub(own) < 1 << 31 {
+            if Self::is_more(other, own) {
                 *self = clone;
             }
         }
