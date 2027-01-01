@@ -296,6 +296,8 @@ fn element_scroll_waits_for_focus_and_survives_a_suspended_layout() {
         let at = shown.geometry_of(node).unwrap();
         assert!(shown.scroll_box(at, 0., 60.));
         if suspend {
+            // It lays out only once the room is back, however late that is.
+            let held = hold_render(&app);
             let root = app.renderer.budget();
             let pressure = root
                 .charge(root.limit() - root.used() - (64 << 10))
@@ -304,6 +306,7 @@ fn element_scroll_waits_for_focus_and_survives_a_suspended_layout() {
             app.relayout();
             assert!(app.current.relayout.as_ref().unwrap().let_go);
             drop(pressure);
+            drop(held);
             relaid(&mut app);
         }
         if blur {
