@@ -315,6 +315,7 @@ impl Page {
             env.dom.fetch = Some(fetch::Queue::new(budget)?);
         }
         install(&mut engine, &mut env, include_bytes!("text.js"))?;
+        install(&mut engine, &mut env, include_bytes!("intl.js"))?;
         let realm = if env
             .dom
             .address

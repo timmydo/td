@@ -446,6 +446,19 @@ fn source_grants_are_single_use_and_bound_to_a_session() {
 }
 
 #[test]
+fn intl_formats_worker_chart_labels_without_network_access() {
+    let mut page = session(
+        r#"<p id=out>start</p><script>
+        const worker=new Worker("work.js");
+        worker.onmessage=e=>document.querySelector("p").textContent=e.data;
+        </script>"#,
+        r#"postMessage(new Intl.DateTimeFormat("en").format(0)+" "+new Intl.NumberFormat().format(1205))"#,
+    );
+    drain(&mut page);
+    result(&mut page, "1/1/1970 1,205");
+}
+
+#[test]
 fn worker_text_codecs_do_not_require_network_or_document_grants() {
     let mut page = session(
         r#"<p id=out>start</p><script>

@@ -433,6 +433,12 @@ impl Slot {
                     include_bytes!("text.js"),
                     Argument::Number(0.0),
                 )?;
+                bootstrap(
+                    &mut engine,
+                    &mut env,
+                    include_bytes!("intl.js"),
+                    Argument::Number(0.0),
+                )?;
                 // Both worker grants require an HTTPS document and script.
                 bootstrap(
                     &mut engine,

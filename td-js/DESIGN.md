@@ -31,7 +31,9 @@ decorators; proper tail calls, which no browser but one ships. The
 `toLocale*` methods answer as en-US does, fixed, whatever the person's
 locale; `localeCompare` compares by code points, since without
 collation data there is no locale order (a documented departure). A
-later `Intl` is en-US only and carries no CLDR data.
+browser host can install the limited en-US `Intl` formatters described
+in td-js-web/DESIGN.md. The bare engine still omits `Intl`. Neither
+the formatters nor the engine carry CLDR data.
 
 **An interpreter, never a JIT.** td-web never asks for writable and
 executable memory, never maps a file executable and never loads native

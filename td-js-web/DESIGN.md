@@ -605,6 +605,35 @@ one entry. `onLine` stays true because the browser has no offline mode.
 It makes no connection test and reveals no network state. Only a page
 receives the credentials binding.
 
+The page and worker installers expose a subset of the
+[ECMA-402](https://tc39.es/ecma402/) date and number formatters.
+Only `en-US` with Latin digits, the Gregorian calendar and UTC is
+available, including when another language is requested. The basic
+language tag check accepts up to 256 entries of up to 255 units each.
+`supportedLocalesOf` reports English requests. There is no host locale,
+time zone database or CLDR input.
+
+Both constructors work with or without new. Each keeps a private
+record in its own realm, captures the intrinsics it needs and
+returns a stable bound format function. `formatToParts` uses the
+same fields as format and `resolvedOptions` returns a copy. Values and
+work use ordinary engine limits. No new native operation is exposed.
+
+`Intl.DateTimeFormat` supports individual date and clock fields,
+weekday and month names, dateStyle, timeStyle, the four hour cycles
+and up to three fractional second digits. An unsupported time zone
+or invalid date throws RangeError. `Intl.NumberFormat` supports
+standard and compact decimal, percent and basic currency output,
+grouping, sign display, minimum integer digits, and either fraction
+or significant digit limits. Compact defaults use the more precise
+of zero fraction digits and two significant digits, including for
+currencies. It rounds the decimal spelling of a
+Number or BigInt, ties away from zero. Other inputs use Number
+coercion. Locale extensions, format ranges, full language tag
+canonicalization, localized pattern matching, full currency data
+and other rounding modes remain outside this subset. The engine's
+existing toLocale methods are unchanged.
+
 Both expose the random methods of [Web Crypto](https://www.w3.org/TR/webcrypto-2/).
 `crypto.getRandomValues` returns the same integer typed array, including
 clamped and BigInt arrays. The binding checks the actual view and its
@@ -1270,7 +1299,7 @@ over its lifetime. Each runs in a fresh td-js engine with an 8 MiB
 child budget of the script budget, and its own hash key, globals,
 heap, GC, jobs and fuel. Catalog and queues share the page budget.
 The worker receives self, onmessage, postMessage, close, navigator,
-crypto, TextEncoder and TextDecoder on top of ECMAScript with string
+crypto, Intl, TextEncoder and TextDecoder on top of ECMAScript with string
 compilation disabled.
 It has no DOM, fetch,
 storage, imports, timer or nested worker bindings. It sees the host

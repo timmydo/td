@@ -1334,6 +1334,7 @@ mod attributes;
 mod blob;
 mod events;
 mod forms;
+mod intl;
 mod markup;
 mod navigator;
 mod observers;
