@@ -391,6 +391,18 @@ device 11, then 12, the model `td-vmm SATA disk` and the serial
 `td-vmm-sata000000001`, then `td-vmm-sata000000002`. No firmware boot order
 names them. Linux gives them `sd` names, which a USB medium shares.
 
+`--disk-health sound|failing|silent|stuck` gives every NVMe and SATA disk of the
+machine a made-up health record. `sound` is an NVMe health log (log page 2)
+with 3% of its life used and a good SMART verdict with no bad place;
+`failing` has 12 media errors in the log, a SMART verdict that the disk is
+about to fail and 8 places that cannot be read. With `silent` an NVMe disk
+never completes a request for that log, and a SATA disk is sound. With `stuck` a
+SATA disk gives the failing verdict and never completes SMART READ DATA until
+the host resets its link, and an NVMe disk is sound. Without the
+option the log is empty and the SATA disk aborts SMART. SMART READ DATA and
+RETURN STATUS are all of SMART that is there. The option needs such a disk; a
+CD drive has no record.
+
 For offline write-prefix tests, `--write-log NEW` creates a private,
 exclusive log for the primary writable virtio disk (`--disk-rw`).
 The log starts with the eight ASCII bytes `TDVMLOG1` and the disk

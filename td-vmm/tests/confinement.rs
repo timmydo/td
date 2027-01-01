@@ -178,6 +178,7 @@ fn only_the_kvm_module_owns_raw_resources() {
             "ahci.rs",
             "block.rs",
             "boot.rs",
+            "disk_health.rs",
             "endpoint.rs",
             "firmware.rs",
             "keyboard.rs",

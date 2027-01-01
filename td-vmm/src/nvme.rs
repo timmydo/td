@@ -1,4 +1,5 @@
 //! NVMe 1.4 PCI controller presenting one raw namespace.
+use crate::disk_health::Health;
 use crate::{
     block::Block,
     invalid,
@@ -69,6 +70,7 @@ pub(super) struct Controller {
     acq: u64,
     masked: bool,
     write_cache: bool,
+    health: Option<Health>,
     events: u8,
     sq: [Submission; QUEUES],
     cq: [Completion; QUEUES],
@@ -191,10 +193,15 @@ impl Controller {
             acq: 0,
             masked: false,
             write_cache: true,
+            health: None,
             events: 0,
             sq: [Submission::default(); QUEUES],
             cq: [Completion::default(); QUEUES],
         }
+    }
+
+    pub(super) fn set_health(&mut self, health: Health) {
+        self.health = Some(health);
     }
 
     fn reset(&mut self) {
@@ -580,6 +587,10 @@ impl Controller {
                     SUCCESS
                 }
             }
+            // Left open, as by a disk that does not answer.
+            0x02 if self.health == Some(Health::Silent) && cmd.dword(10) & 0xff == 2 => {
+                return Ok(None);
+            }
             0x02 => {
                 let dwords = u64::from(cmd.dword(10) >> 16 | (flags & 0xffff) << 16) + 1;
                 let len = dwords * 4;
@@ -589,8 +600,14 @@ impl Controller {
                 {
                     INVALID_FIELD
                 } else {
-                    walk(mem, ram, cmd.prp(), len, |addr, _, n| {
+                    let page = match self.health {
+                        Some(health) if cmd.dword(10) & 0xff == 2 => health.nvme_log(),
+                        _ => [0; crate::disk_health::PAGE],
+                    };
+                    walk(mem, ram, cmd.prp(), len, |addr, at, n| {
                         mem.write_all_at(ZERO.get(..n).unwrap_or_default(), addr)?;
+                        let told = page.get(at as usize..).unwrap_or_default();
+                        mem.write_all_at(told.get(..n).unwrap_or(told), addr)?;
                         Ok(SUCCESS)
                     })?
                 }
@@ -1034,6 +1051,28 @@ mod tests {
         rig.write(0x1004, 3)?;
         let busy = [(0, 4 | 0x13 << 16), (10, 1)];
         assert_eq!(rig.admin(3, &busy)?, QUEUE_DELETION);
+        Ok(())
+    }
+
+    #[test]
+    fn made_up_health_is_told_in_log_two_alone() -> io::Result<()> {
+        let log = |slot: u32, id: u32| {
+            [
+                (0, 2 | slot << 16),
+                (1, u32::MAX),
+                (6, PAGE_OUT as u32),
+                (10, 127 << 16 | id),
+            ]
+        };
+        let mut rig = Rig::new(8192, true, 512, 4)?;
+        assert_eq!(rig.admin(0, &log(0x20, 2))?, SUCCESS);
+        assert_eq!(read_at::<512>(&rig.mem, PAGE_OUT)?, [0; 512]);
+        rig.nvme.set_health(Health::Failing);
+        assert_eq!(rig.admin(1, &log(0x21, 2))?, SUCCESS);
+        let page = read_at::<512>(&rig.mem, PAGE_OUT)?;
+        assert_eq!((page[5], page[160]), (3, 12));
+        assert_eq!(rig.admin(2, &log(0x22, 1))?, SUCCESS);
+        assert_eq!(read_at::<512>(&rig.mem, PAGE_OUT)?, [0; 512]);
         Ok(())
     }
 

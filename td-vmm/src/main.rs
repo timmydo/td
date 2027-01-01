@@ -6,6 +6,7 @@ mod acpi;
 mod ahci;
 mod block;
 mod boot;
+mod disk_health;
 mod endpoint;
 mod firmware;
 mod keyboard;
@@ -146,7 +147,7 @@ fn limits(out: &mut impl io::Write) -> io::Result<()> {
 fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--data-disk-rw RAW] [--sata-disk-rw RAW (up to twice)] [--usb-stick RAW SOCKET] [--net isolated|user|public|pair-server|pair-server-time|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--forward-ssh SOCKET] [--cloud azure|ec2|gce] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..65536] [--cpus 1..64] | --limits",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--data-disk-rw RAW] [--sata-disk-rw RAW (up to twice)] [--disk-health sound|failing|silent|stuck] [--usb-stick RAW SOCKET] [--net isolated|user|public|pair-server|pair-server-time|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--forward-ssh SOCKET] [--cloud azure|ec2|gce] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..65536] [--cpus 1..64] | --limits",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -163,6 +164,7 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let mut companion = None;
     let mut data_disk = None;
     let mut sata_disks = [None, None];
+    let mut health = None;
     let mut install_sector_size = None;
     let mut bus_choice = None;
     let mut sata_cdrom = false;
@@ -213,6 +215,9 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
                 .find(|s| s.is_none())
                 .ok_or_else(usage)?;
             *slot = Some(block::Block::open(path.as_ref(), true)?);
+        } else if flag == "--disk-health" && health.is_none() {
+            let word = path.to_str().and_then(disk_health::Health::parse);
+            health = Some(word.ok_or_else(usage)?);
         } else if flag == "--write-log" && write_log.is_none() {
             write_log = Some(path);
         } else if flag == "--install-source-ro" && first == "--ovmf" && medium.is_none() {
@@ -441,6 +446,9 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     }
     for disk in sata_disks.into_iter().flatten() {
         bus.sata_disk(disk, bytes.min(boot::LOW_LIMIT))?;
+    }
+    if let Some(health) = health {
+        bus.disk_health(health)?;
     }
     let usb_port = match usb_stick {
         Some((disk, socket)) => {

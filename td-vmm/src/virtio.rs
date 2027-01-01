@@ -1,4 +1,5 @@
 //! Legacy virtio PCI transport shared by disk and Ethernet functions.
+use crate::disk_health::Health;
 use crate::{block::Block, invalid, kvm::Ram, network};
 use std::{fs::File, io, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
 pub(super) const QUEUE: u16 = 128;
@@ -495,6 +496,23 @@ impl Bus {
             }
         }
         Err(invalid("--sata-disk-rw attaches at most two disks"))
+    }
+
+    /// Give every NVMe and SATA disk this made-up health.
+    pub(super) fn disk_health(&mut self, health: Health) -> io::Result<()> {
+        let mut any = false;
+        for slot in &mut self.storage {
+            any |= match &mut slot.device {
+                Some(Storage::Nvme(disk)) => {
+                    disk.set_health(health);
+                    true
+                }
+                Some(Storage::Ahci(disk)) => disk.set_health(health),
+                _ => false,
+            };
+        }
+        any.then_some(())
+            .ok_or_else(|| invalid("--disk-health needs an NVMe or SATA disk"))
     }
 
     /// A writable USB stick beside the other media, which `plug_stick` pulls

@@ -1,5 +1,6 @@
 //! AHCI 1.3 SATA host bus adapter with one port: a 512-byte disk or an
 //! ATAPI optical drive.
+use crate::disk_health::Health;
 use crate::{
     block::Block,
     invalid,
@@ -57,6 +58,8 @@ struct Port {
     greeting: bool,
     /// A failed command stopped the port until the host clears start.
     halted: bool,
+    /// The device never ends the command it has now.
+    stuck: bool,
 }
 
 pub(super) struct Controller {
@@ -69,6 +72,7 @@ pub(super) struct Controller {
     interrupts: bool,
     port: Port,
     write_cache: bool,
+    health: Option<Health>,
 }
 
 /// How a command ends, with the data bytes it moved.
@@ -161,6 +165,7 @@ impl Controller {
             interrupts: false,
             port: Port::default(),
             write_cache: true,
+            health: None,
         };
         controller.reset();
         controller
@@ -184,6 +189,13 @@ impl Controller {
         self.port.sig = u32::MAX;
         self.port.greeting = true;
         self.sense = (0, 0);
+    }
+
+    /// Whether it has one: an optical drive does not.
+    pub(super) fn set_health(&mut self, health: Health) -> bool {
+        let disk = matches!(self.device, Attached::Disk(_));
+        self.health = disk.then_some(health);
+        disk
     }
 
     pub(super) fn interrupt(&self) -> bool {
@@ -440,6 +452,11 @@ impl Controller {
         while self.port.cmd & ST != 0 && self.port.ci != 0 && !self.port.halted {
             let slot = self.port.ci.trailing_zeros();
             self.execute(slot, mem)?;
+            if std::mem::take(&mut self.port.stuck) {
+                // Until the host stops the port or resets the link.
+                self.port.halted = true;
+                return Ok(());
+            }
             self.port.ci &= !(1 << slot);
         }
         Ok(())
@@ -545,6 +562,23 @@ impl Controller {
                 };
                 self.media(mem, prd, lba, count, true)?
             }
+            0xb0 => match (self.health, byte(3), byte(5), byte(6)) {
+                (Some(Health::Stuck), 0xd0, 0x4f, 0xc2) => {
+                    self.port.tfd = BUSY;
+                    self.port.stuck = true;
+                    return Ok(());
+                }
+                (Some(health), 0xd0, 0x4f, 0xc2) => {
+                    let mut outcome = self.copy_out(mem, prd, &health.smart())?;
+                    outcome.pio_in = true;
+                    outcome
+                }
+                (Some(health), 0xda, 0x4f, 0xc2) => {
+                    let told = health.verdict();
+                    return self.finish(mem, header_at, Outcome::done(0), told, 0);
+                }
+                _ => Outcome::aborted(),
+            },
             0xe7 | 0xea | 0xe0 | 0x94 => {
                 if self.flush() {
                     Outcome::done(0)
@@ -1114,6 +1148,52 @@ mod tests {
         rig.issue(&dma(0x35, 0, 1), &[(DATA, 512)])?;
         assert_eq!(rig.read(0x120)?, 0x451);
         assert_eq!(fs::read(&rig.image)?, vec![0xee; 4096]);
+        Ok(())
+    }
+
+    #[test]
+    fn made_up_health_is_told_over_smart() -> io::Result<()> {
+        let mut drive = Rig::optical(4)?;
+        assert!(!drive.hba.set_health(Health::Sound), "a CD drive has none");
+        let data = [0x27, 0x80, 0xb0, 0xd0, 0, 0x4f, 0xc2, 0, 0, 0, 0, 0, 1];
+        let status = [0x27, 0x80, 0xb0, 0xda, 0, 0x4f, 0xc2];
+        for (health, verdict, pending) in [
+            (Health::Sound, [0x4f, 0xc2], 0),
+            (Health::Failing, [0xf4, 0x2c], 8),
+        ] {
+            let mut rig = Rig::new(4096, true)?;
+            assert!(rig.hba.set_health(health));
+            rig.issue(&status, &[])?;
+            assert_eq!(read_at::<2>(&rig.mem, FB + 0x40 + 5)?, verdict);
+            rig.issue(&data, &[(DATA, 512)])?;
+            let page = read_at::<512>(&rig.mem, DATA)?;
+            assert_eq!((page[2], page[7]), (197, pending));
+            assert_eq!(page.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
+            // Nothing else of SMART, switching it on or off included.
+            rig.issue(&[0x27, 0x80, 0xb0, 0xd8, 0, 0x4f, 0xc2], &[])?;
+            assert_eq!(rig.read(0x120)?, 0x451);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stuck_disk_gives_its_verdict_and_never_its_counts() -> io::Result<()> {
+        let mut rig = Rig::new(4096, true)?;
+        assert!(rig.hba.set_health(Health::Stuck));
+        rig.issue(&[0x27, 0x80, 0xb0, 0xda, 0, 0x4f, 0xc2], &[])?;
+        assert_eq!(read_at::<2>(&rig.mem, FB + 0x40 + 5)?, [0xf4, 0x2c]);
+        rig.write(0x110, u32::MAX)?;
+        let counts = [0x27, 0x80, 0xb0, 0xd0, 0, 0x4f, 0xc2, 0, 0, 0, 0, 0, 1];
+        rig.issue(&counts, &[(DATA, 512)])?;
+        assert_eq!((rig.read(0x138)?, rig.read(0x110)?), (1, 0));
+        assert_eq!(rig.read(0x120)? & BUSY, BUSY);
+        // The host stops the port and resets the link, and the disk is back.
+        rig.restart()?;
+        rig.write(0x12c, 1)?;
+        rig.write(0x12c, 0)?;
+        rig.issue(&[0x27, 0x80, 0xe5], &[])?;
+        assert_eq!(rig.read(0x138)?, 0);
+        assert_eq!(read_at::<1>(&rig.mem, FB + 0x40 + 12)?, [0xff]);
         Ok(())
     }
 
