@@ -207,7 +207,7 @@ impl Bench<'_> {
         let built = child_path(self.root, "target/release/td-builder", &mut buf)?;
         let mut dest = [0; 4096];
         self.publish(name(self.root, commit, &mut dest)?, |part| {
-            fs::copy(built, part).map(drop)
+            copy_program(built, part)
         })?;
         // A branch can be based on an older main than the last one built.
         let mut newest = *commit;
@@ -243,6 +243,26 @@ impl Bench<'_> {
         }
         Ok(())
     }
+}
+
+/// Copies the program `from` to `to`. Another process writes it: one open for
+/// writing here is copied into each child that another slot is starting, and
+/// until that child runs its own program Linux refuses to run this one
+/// (ETXTBSY).
+fn copy_program(from: &Path, to: &Path) -> io::Result<()> {
+    let copied = Command::new("cp")
+        .env_clear()
+        .envs(std::env::var_os("PATH").map(|v| ("PATH", v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .args(["--reflink=auto", "--"])
+        .arg(from)
+        .arg(to)
+        .status()?;
+    if !copied.success() {
+        return Err(io::Error::other("copying td-builder"));
+    }
+    Ok(())
 }
 
 fn commit_arg<'a>(id: &Id, buf: &'a mut [u8; 64]) -> io::Result<&'a str> {

@@ -504,9 +504,12 @@ fn a_worker_reports_and_works_on_where_it_cannot() {
     }
 }
 
+/// Makes `text` the program at `path`. A child writes it: one open for writing
+/// here is copied into each child that another test is starting, and until that
+/// child runs its own program Linux refuses to run this one (ETXTBSY).
 pub(super) fn executable(path: &Path, text: &str) {
     let written = Command::new("/bin/sh")
-        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
         .arg(path)
         .arg(text)
         .status()

@@ -173,16 +173,14 @@ fn removing_a_key_revokes_new_sessions_over_td_sshd() {
     let root = f.scratch.path().canonicalize().unwrap();
     // td-git's login shell dispatches the forced role, as td-forge -c does.
     let shell = root.join("shell");
-    fs::write(
+    machines::executable(
         &shell,
-        format!(
+        &format!(
             "#!/bin/sh\ncase \"$1 $2\" in\n\"-c agent \"*) exec {} ssh {}/repo td.git \"${{2#agent }}\" ;;\nesac\nexit 1\n",
             super::ssh::forced(&f),
             root.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let host = super::ssh::loopback_as(&f, bin, &[], &shell);
     for name in ["alpha", "spare"] {
         assert!(Command::new(bin.join("td-ssh-keygen"))

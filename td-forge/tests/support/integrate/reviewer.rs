@@ -14,8 +14,7 @@ fn builder() -> std::path::PathBuf {
 }
 
 fn script(path: &Path, text: &str) {
-    fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    machines::executable(path, &format!("#!/bin/sh\n{text}"));
 }
 
 /// An account that reviews for `f`, its CLI running `cli`.

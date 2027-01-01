@@ -1869,7 +1869,9 @@ A submitted branch never supplies it.
 The runner first requires AGAINST in the mirror's main, fetching if
 needed, so the mirror must be a bare clone of its own with an `origin`. Under the directory's lock it checks that commit out into
 `src` through an index of its own, builds with the configured toolchain,
-locked and offline, and publishes `tools/COMMIT` by rename. A later check
+locked and offline, and publishes `tools/COMMIT` by rename. A child process
+makes the copy, so no descriptor open for writing it reaches what another
+slot starts, which would leave the new tool "busy". A later check
 against the same commit reuses it. An interrupted checkout is started
 again from nothing. Tools no check has used for seven days go, except the
 one of the newest main. If a commit's td-builder does not compile, that of the newest

@@ -253,6 +253,5 @@ fn hook(f: &Fixture, name: &str, text: &str) {
     let hooks = f.scratch.join("peer/hooks");
     fs::create_dir_all(&hooks).unwrap();
     let at = hooks.join(name);
-    fs::write(&at, format!("#!/bin/sh\n{text}\n")).unwrap();
-    fs::set_permissions(&at, fs::Permissions::from_mode(0o700)).unwrap();
+    machines::executable(&at, &format!("#!/bin/sh\n{text}\n"));
 }

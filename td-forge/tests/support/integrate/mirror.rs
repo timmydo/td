@@ -1086,7 +1086,6 @@ fn publish_queue_is_bound_ordered_and_restartable() {
 #[test]
 #[ignore = "requires host Git"]
 fn a_send_lasts_and_is_tried_again_after_it_stood_still() {
-    use std::os::unix::fs::PermissionsExt;
     let (f, base) = start("sha1", "branch");
     let mut noise = vec![0; 13 << 20];
     let mut random = fs::File::open("/dev/urandom").unwrap();
@@ -1105,8 +1104,7 @@ fn a_send_lasts_and_is_tried_again_after_it_stood_still() {
     let text = format!(
         "#!/bin/sh\nif [ -e held ]; then {greet}; fi\nif [ -e slow ]; then {slow}; exit; fi\nexec {recv} peer\n"
     );
-    fs::write(&script, text).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    machines::executable(&script, &text);
     let script = script.to_str().unwrap();
     let mut add = [
         "add-mirror",

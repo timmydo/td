@@ -849,14 +849,13 @@ fn a_guest_has_the_files_its_commit_pins() {
     ] {
         write(&format!("stub/web/{name}"), text);
     }
-    write(
-        "stub/curl",
+    machines::executable(
+        &root.join("stub/curl"),
         "#!/bin/sh\nwhile [ $# -gt 1 ]; do\n[ \"$1\" = -o ] && out=$2\nshift\ndone\n\
          web=${0%/*}/web/${1##*/}\n\
          [ -e \"$web\" ] || { echo 'no such file' >&2; exit 22; }\ncp \"$web\" \"$out\"\n",
     );
     let stub = root.join("stub");
-    fs::set_permissions(stub.join("curl"), fs::Permissions::from_mode(0o700)).unwrap();
     let path = std::env::var_os("PATH").unwrap();
     let path = std::env::join_paths([stub].into_iter().chain(std::env::split_paths(&path)));
     let line = f.claim();
@@ -2404,7 +2403,6 @@ fn the_queue_shows_a_clean_check_of_main_that_failed() {
 #[test]
 #[ignore = "requires TD_FORGE_KVM, host Git and a private KVM test root"]
 fn a_full_machine_frees_what_it_can_and_then_takes_no_check() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(kit) = guest_kit() else {
         return;
     };
@@ -2426,8 +2424,7 @@ fn a_full_machine_frees_what_it_can_and_then_takes_no_check() {
     fs::create_dir(&stub).unwrap();
     let write = |name: &str, body: &str| {
         let path = stub.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        machines::executable(&path, &format!("#!/bin/sh\n{body}\n"));
     };
     let count = format!(
         "set -- {}/*; echo $((33 - $#)) 1073741824",
