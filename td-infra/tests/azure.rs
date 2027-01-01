@@ -223,9 +223,6 @@ fn prepare(world: &World) {
 }
 
 fn bootstrap(world: &World) {
-    world.azure.set("unregistered", "");
-    assert!(world.bootstrap().unwrap_err().contains("register "));
-    fs::remove_file(world.azure.0.join("unregistered")).unwrap();
     assert!(world.writes().is_empty());
     // Interrupted after the disk, then repeated.
     world.azure.set("lose", &format!("PUT {DATA}"));

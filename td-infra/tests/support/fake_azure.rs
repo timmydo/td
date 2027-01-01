@@ -135,14 +135,6 @@ pub fn helper(args: &[String]) -> ExitCode {
             },
         );
     }
-    if path.starts_with("/providers/") {
-        let word = if azure.0.join("unregistered").exists() {
-            "NotRegistered"
-        } else {
-            "Registered"
-        };
-        return answer(200, &format!(r#"{{"registrationState":"{word}"}}"#));
-    }
     let id = if path == "/resourcegroups/td-infra-mail" {
         "group"
     } else {

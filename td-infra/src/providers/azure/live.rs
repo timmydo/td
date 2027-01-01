@@ -21,18 +21,6 @@ pub(super) fn bootstrap(
     api: &mut Api<'_>,
     out: &mut impl Write,
 ) -> Result<()> {
-    for provider in ["Microsoft.Compute", "Microsoft.Network"] {
-        let mut url = [0; 256];
-        let url = resource::provider_url(p, provider, &mut url)?;
-        let registered = api.read(url, |v| {
-            Ok(v.get("registrationState").and_then(|s| s.as_str()) == Some("Registered"))
-        })?;
-        if registered != Some(true) {
-            return Err(
-                "register Microsoft.Compute and Microsoft.Network in the subscription first",
-            );
-        }
-    }
     for step in resource::bootstrap(user) {
         api.ensure(p, step)?;
     }

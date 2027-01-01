@@ -79,14 +79,6 @@ fn route(who: Who, method: &str, url: &str) -> Option<Route> {
             _ => None,
         };
     }
-    if let Some(provider) = path.strip_prefix("/providers/") {
-        return ((who, method) == (Administrator, "GET")
-            && matches!(
-                provider.strip_suffix(GROUPS)?,
-                "Microsoft.Compute" | "Microsoft.Network"
-            ))
-        .then_some(Route::Read);
-    }
     let (group, path) = path
         .strip_prefix("/resourceGroups/")?
         .split_once("/providers/")?;
@@ -740,18 +732,6 @@ mod tests {
                 format!("{SUB}/resourcegroups{GROUPS}"),
                 Route::Read,
             ),
-            (
-                A,
-                "GET",
-                format!("{SUB}/providers/Microsoft.Compute{GROUPS}"),
-                Route::Read,
-            ),
-            (
-                A,
-                "GET",
-                format!("{SUB}/providers/Microsoft.Network{GROUPS}"),
-                Route::Read,
-            ),
             (A, "GET", own.clone(), Route::Read),
             (A, "PUT", own, Route::Write),
             (A, "GET", disk("mx-data"), Route::Read),
@@ -853,6 +833,8 @@ mod tests {
         let run = group(&format!(
             "Microsoft.Compute/virtualMachines/mx/runCommand{COMPUTE}"
         ));
+        let compute = format!("{SUB}/providers/Microsoft.Compute{GROUPS}");
+        let network = format!("{SUB}/providers/Microsoft.Network{GROUPS}");
         for who in [Who::Administrator, Who::Daily] {
             for (method, url) in [
                 ("DELETE", &own),
@@ -866,6 +848,8 @@ mod tests {
                 ("GET", &direct),
                 ("POST", &machine),
                 ("POST", &run),
+                ("GET", &compute),
+                ("GET", &network),
             ] {
                 assert_eq!(route(who, method, url), None, "{method} {url}");
             }

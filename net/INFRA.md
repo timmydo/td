@@ -199,8 +199,7 @@ is discarded.
 `operator` reads the administrator's token from standard input, as the
 Google operator transport does. It may
 
-* list the subscription's resource groups and read the registration of
-  `Microsoft.Compute` and `Microsoft.Network`;
+* list the subscription's resource groups;
 * read and create a resource group, its `NAME-data` disk, that disk's lock
   `keep` and a role assignment on the group.
 

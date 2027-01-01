@@ -31,11 +31,12 @@ from a reply, and td-net refuses a write whose group lacks the `td-infra-`
 prefix. A group that exists without the matching tag and location is
 refused, not adopted.
 
-Three reads look outside the group and change nothing: whether the
-subscription has the two resource providers registered, which resource
-groups an account can see, and the public endpoint of a sign-in. td-infra
-registers no provider, since that changes the subscription. It never
-deletes a resource group, an image, an address or a data disk. It deletes
+Two reads look outside the group and change nothing: which resource groups
+an account can see, and the public endpoint of a sign-in. td-infra registers
+no resource provider, since that changes the subscription, and does not ask
+about one: the answer lists every region and can exceed any fixed reply
+limit. Without the provider, creating the first resource of its kind fails
+with `HTTP 409`. It never deletes a resource group, an image, an address or a data disk. It deletes
 two things, both of them its own: an upload's temporary disk, and the
 machine being replaced.
 

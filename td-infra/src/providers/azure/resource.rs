@@ -134,19 +134,6 @@ pub fn groups_url<'b>(p: &Profile<'_>, buf: &'b mut [u8]) -> Result<&'b str> {
     .map_err(|_| SPACE)
 }
 
-/// Whether the subscription has a resource provider registered.
-pub fn provider_url<'b>(p: &Profile<'_>, provider: &str, buf: &'b mut [u8]) -> Result<&'b str> {
-    let version = Group.version();
-    format_into(
-        buf,
-        format_args!(
-            "{API}/subscriptions/{}/providers/{provider}?api-version={version}",
-            p.subscription
-        ),
-    )
-    .map_err(|_| SPACE)
-}
-
 /// Ends the write grant on a temporary disk.
 pub fn revoke_url<'b>(p: &Profile<'_>, disk: Step<'_>, buf: &'b mut [u8]) -> Result<&'b str> {
     let version = disk.version();
