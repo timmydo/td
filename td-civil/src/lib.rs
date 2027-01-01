@@ -42,6 +42,21 @@ impl Civil {
         }
     }
 
+    /// ISO week year and week number (01 to 53) of this civil date.
+    pub fn iso_week(&self) -> Option<(i64, u8)> {
+        if !self.is_valid() {
+            return None;
+        }
+        let day = gregorian::days_from_civil(i64::from(self.year), self.month, self.day);
+        // The Thursday of a Monday-based week determines its year.
+        let monday_index = (gregorian::weekday_from_days(day) + 6) % 7;
+        let thursday = day + 3 - i128::from(monday_index);
+        let (year, _, _) = gregorian::civil_from_days(i64::try_from(thursday).ok()?);
+        let first = gregorian::days_from_civil(year, 1, 1);
+        let week = u8::try_from((thursday - first) / 7 + 1).ok()?;
+        Some((year, week))
+    }
+
     /// A real date and time. Leap seconds are not representable.
     pub fn is_valid(&self) -> bool {
         match days_in_month(self.year, self.month) {
@@ -681,6 +696,29 @@ mod tests {
             assert_eq!(unix_to_civil_utc(secs), want, "at {}", secs);
             assert_eq!(civil_to_unix_utc(&want), Some(secs), "at {}", secs);
         }
+    }
+
+    #[test]
+    fn iso_week_one_contains_january_fourth() {
+        // The weeks from the Monday of one week one to the next
+        // partition a full leap and weekday cycle.
+        let monday = |year| {
+            let fourth = unix(year, 1, 4, 0, 0, 0) / SECS_PER_DAY;
+            fourth - (fourth + 3).rem_euclid(7)
+        };
+        for year in 1800..2200 {
+            let start = monday(year);
+            for day in start..monday(year + 1) {
+                let date = unix_to_civil_utc(day * SECS_PER_DAY);
+                let week = 1 + (day - start) / 7;
+                assert_eq!(
+                    date.iso_week(),
+                    Some((i64::from(year), week as u8)),
+                    "{date}"
+                );
+            }
+        }
+        assert_eq!(civil(2023, 2, 29, 0, 0, 0).iso_week(), None);
     }
 
     #[test]

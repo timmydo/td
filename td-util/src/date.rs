@@ -95,6 +95,15 @@ fn render(out: &mut dyn Write, fmt: &str, seconds: i64, nanos: u32, zone: &Zone)
             Some('%') => put(format_args!("%"))?,
             Some('n') => put(format_args!("\n"))?,
             Some('t') => put(format_args!("\t"))?,
+            Some('G' | 'V') => {
+                let (year, week) = c.iso_week().ok_or(Error::Usage("date out of range"))?;
+                if spec == Some('G') {
+                    let digits = if year < 0 { 5 } else { 4 };
+                    put(format_args!("{year:0digits$}"))?;
+                } else {
+                    put(format_args!("{week:02}"))?;
+                }
+            }
             Some('Y') => put(format_args!("{y:0digits$}"))?,
             Some('y') => put(format_args!("{:02}", y.rem_euclid(100)))?,
             Some('m') => put(format_args!("{m:02}"))?,
@@ -292,6 +301,22 @@ mod tests {
         let mut out = Vec::new();
         render(&mut out, "%a %F %T.%3N %:z", 0, 123456789, &utc).map_err(|e| e.to_string())?;
         assert_eq!(out, b"Thu 1970-01-01 00:00:00.123 +00:00");
+        Ok(())
+    }
+
+    #[test]
+    fn iso_weeks_cross_the_calendar_year() -> Result<(), String> {
+        let mut out = Vec::new();
+        for (seconds, want) in [
+            (-86_400, "1969-12-31 1970-01"),
+            (1_609_459_200, "2021-01-01 2020-53"),
+            (1_609_718_400, "2021-01-04 2021-01"),
+            (1_735_516_800, "2024-12-30 2025-01"),
+        ] {
+            out.clear();
+            render(&mut out, "%F %G-%V", seconds, 0, &Zone::utc()).map_err(|e| e.to_string())?;
+            assert_eq!(out, want.as_bytes());
+        }
         Ok(())
     }
 
