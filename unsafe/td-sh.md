@@ -7,8 +7,9 @@ The shell confines thirteen Linux syscalls to one instruction in
 `td-sh/src/sys.rs`, and a fourteenth, `rt_sigreturn(2)`, to the
 trampoline its one signal handler returns through. The `umask` and
 `trap` builtins and process guards use `umask(2)` and `rt_sigaction(2)`,
-and an interactive shell installs that handler with the latter. The line
-editor uses three value-pinned `ioctl(2)` requests, and `read -t` and
+and `rt_sigaction` also installs that handler: an interactive shell has it,
+and a script while a background job starts a program under a guard. The
+line editor uses three value-pinned `ioctl(2)` requests, and `read -t` and
 the waits an interrupt can end use `poll(2)` on one descriptor.
 
 `ulimit` uses x86-64 `prlimit64(302)` with PID zero and a typed
@@ -249,14 +250,18 @@ shell issues `poll`, which counts its remaining time itself, and the
 sleeps and timed waits of `std`, which do the same. The holder's `poll`
 returns to it instead, since the signal is what it waits for.
 
-Only a shell reading commands at a prompt installs it: `start_listening`
-does so before the login profiles are read and `stop_listening` puts the
-default back once the session is over, so that Ctrl-C can end a shell
-waiting for its jobs. A script, `-c` and a script on stdin never do, and
-die of the signal. `execve` makes a caught signal the default, so a
-child is never without it: no moment around a spawn has the shell at
-`SIG_DFL`, which one that blocked the signals and waited for them would
-need, since `Command` hands a child the caller's mask.
+A shell reading commands at a prompt has it for as long as it does:
+`start_listening` installs it before the login profiles are read and
+`stop_listening` puts the default back once the session is over, so that
+Ctrl-C can end a shell waiting for its jobs. A script, `-c` and a script on
+stdin have it only where a guard has them ignore SIGINT or SIGQUIT, as the
+foreground waits for a program, and a background job starts another one:
+`spawn_uninherited` installs it for the length of that spawn and then puts
+the ignore back. Without a guard they die of the signal. `execve` makes a
+caught signal the default, so a child is never without it: no moment around
+such a spawn has the shell at `SIG_DFL`, which one that blocked the signals
+and waited for them would need, since `Command` hands a child the caller's
+mask.
 
 Inside a PIPELINE that install is deferred to the spawn rather than made
 when `trap` runs, because a disposition is one cell the concurrent stages
@@ -510,20 +515,25 @@ between commands — PATH resolution, expansion, parsing, the gap between
 most of all) — the shell is back at `SIG_DFL` and a signal there ends the
 script, which is what the key is for. A signal that lands INSIDE the
 guard with nothing left to die of it is lost outright rather than
-deferred, since the ignore records nothing. That is not only a timing
-tail. `kill -INT $$` is DETERMINISTICALLY
-swallowed, and it is the POSIX idiom for a script to end itself as if by
-the terminal: this shell has no general-purpose `kill` builtin, so
-`kill` is an external command, always inside the guard, and the signal
-it sends to the shell arrives on an ignored disposition and is
-discarded. `sh -c 'kill -INT $$; echo alive'` prints `alive` here where
-dash and bash report 130 — OUTSIDE a pipeline, that is. Inside one no
-guard is held, so `{ kill -INT $$; echo alive; } | cat` is the opposite
-failure and the shell dies of the signal where bash prints `alive`. The
-two are the same missing record seen from either side. `kill -QUIT $$`
-matches them, since SIGQUIT infers nothing either way. Closing either
-needs a script to record the signal, or the child in a process group of
-its own.
+deferred, since the ignore records nothing.
+
+`kill` is the exception, since it is an external command here and a
+builtin in dash and bash: `kill -INT $$` is the POSIX idiom for a script
+to end itself as if by the terminal, and no child dies of that signal.
+So no guard is taken for a command of that name, and SIGINT and SIGQUIT end
+the shell before `kill` returns, as SIGTERM and SIGHUP do with any command.
+`trap '' INT` keeps the shell, as the kernel then ignores the signal, and
+`trap 'action' INT` does not, like that of any other signal. Ctrl-C while
+`kill` runs ends the script, as it also does where the command it waits for
+dies of the key. A program of another name that signals the shell, as in
+`env kill -INT $$`, is waited for like any other, and the signal is lost if
+it does not die of it, as in bash.
+
+Inside a pipeline no guard is held, so `{ kill -INT $$; echo alive; } |
+cat` ends the whole shell where bash prints `alive`, and a `( … )` or a
+`$( … )` is a part of the shell's process, so a `kill -INT $$` in one
+ends the shell at once. Closing the first needs a script to record the
+signal, or the stages in processes of their own.
 
 A BACKGROUND JOB can run while that guard is held, on a terminal whose
 `ICANON`, `ECHO` and `ISIG` the editor has cleared for the line being

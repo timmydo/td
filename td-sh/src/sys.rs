@@ -32,8 +32,10 @@
 //! than shell bookkeeping: an ignore survives `execve`, so it is the half of
 //! `trap` that has to reach the CHILDREN a shell starts. The third is `record`,
 //! which adds one to a counter for SIGINT, to another for SIGTSTP, and does
-//! nothing for any other signal: an interactive shell has it for SIGINT and SIGQUIT, so that neither
-//! ends the session (`interrupt.rs`). It returns through `restore`, the two
+//! nothing for any other signal. An interactive shell has it for SIGINT and
+//! SIGQUIT, so that neither ends the session (`interrupt.rs`), and a script that
+//! ignores them under a guard has it while a job of it starts a program, which is to
+//! get the default (`process.rs`). It returns through `restore`, the two
 //! instructions x86-64 asks a program to supply for that. `execve` puts it back
 //! to the default, so no child ever holds it. The action of `trap 'action' SIG`
 //! is still never run.
@@ -881,8 +883,8 @@ pub enum Disposition {
     Default,
     Ignore,
     /// Count it if it is SIGINT or SIGTSTP, and carry on. What an interactive
-    /// shell has where a script has the default; a child it starts gets the
-    /// default.
+    /// shell has where a script has the default, and what a script under a guard
+    /// has where a job of it starts a program; a child gets the default.
     Record,
 }
 

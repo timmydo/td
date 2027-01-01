@@ -1364,6 +1364,9 @@ fn is_own_redirected_compound(cmd: &Cmd) -> bool {
 /// That is what a script is for: Ctrl-C ends it. A signal landing INSIDE the
 /// guard with nothing left to die of it is lost outright.
 ///
+/// So none is taken for `kill`. It is a builtin elsewhere, and sends this shell a
+/// signal that no child dies of, by which the shell is to end.
+///
 /// A disposition is PROCESS-global, so the guard is REFERENCE-COUNTED rather than
 /// per-command: the outermost holder takes it, and the last one out puts it back.
 ///
@@ -1448,6 +1451,7 @@ enum Lead<'a> {
 ///
 /// A script is briefly exposed while this window is open, which is the same
 /// exposure the guard already documents between commands rather than a new one.
+/// Where a guard already stands, the shell has `Record` instead and lives on.
 ///
 /// An interactive shell is not: `execve` makes its `Record` the default, so that
 /// is what stands in this window, also where a stage has reset what the shell
@@ -1509,16 +1513,23 @@ fn spawn_uninherited(
 
     // Under the guard's lock, so two stages cannot interleave here and neither
     // can race a guard being taken or given back.
-    let Ok(_guard) = GUARD.lock() else {
+    let Ok(guard) = GUARD.lock() else {
         return crate::fd_exec::spawn(&sh.allowance, &sh.fds, &sh.cwd, cmd, gate);
     };
     let mut saved = Vec::with_capacity(want.len());
     for (sig, want) in &want {
-        match crate::sys::signal_get(*sig) {
-            Ok(Some(now)) if now != *want && crate::sys::signal_set(*sig, *want).is_ok() => {
-                saved.push((*sig, now));
-            }
-            _ => {}
+        let Ok(Some(now)) = crate::sys::signal_get(*sig) else {
+            continue;
+        };
+        // What a guard withholds from the shell stays withheld in this window.
+        let withheld =
+            guard.depth > 0 && HELD.contains(sig) && now == crate::sys::Disposition::Ignore;
+        let want = match want {
+            crate::sys::Disposition::Default if withheld => crate::sys::Disposition::Record,
+            want => *want,
+        };
+        if now != want && crate::sys::signal_set(*sig, want).is_ok() {
+            saved.push((*sig, now));
         }
     }
     let spawned = crate::fd_exec::spawn(&sh.allowance, &sh.fds, &sh.cwd, cmd, gate);
@@ -2988,7 +2999,7 @@ fn run_external(
     // command was interrupted or answered the key itself.
     //
     // Keep the guard until capture pipes inherited by descendants close.
-    let interrupt_guard = InterruptibleChild::hold(sh);
+    let interrupt_guard = (program != "kill").then(|| InterruptibleChild::hold(sh));
     let who = sh.listening();
 
     // The shell is what the program is.
@@ -3473,6 +3484,60 @@ mod tests {
             sys::signal_get(super::SIGINT),
             Ok(Some(sys::Disposition::Ignore))
         );
+    }
+
+    /// What a background job starts while the foreground waits under a guard has both
+    /// keys at their default. The shell has neither: it lives through one that comes
+    /// in that moment.
+    #[test]
+    fn a_guarded_script_never_dies_of_an_interrupt_during_a_spawn() {
+        use crate::sys;
+        if !super::alone(a_guarded_script_never_dies_of_an_interrupt_during_a_spawn) {
+            return;
+        }
+        let mut sh = crate::exec::Shell::new_for_test();
+        for &key in super::HELD {
+            sys::signal_set(key, sys::Disposition::Default).unwrap();
+        }
+        let guard = super::InterruptibleChild::hold(&mut sh);
+        // Bits 1 and 2 of the last digit are SIGINT and SIGQUIT.
+        let line = "while read -r name set; do [ \"$name\" != SigIgn: ] || break; done \
+                    < /proc/self/status; case $set in *[0189]) exit 7;; esac; exit 1";
+        let seen = std::thread::scope(|scope| {
+            let spawns = scope.spawn(|| {
+                for _ in 0..100 {
+                    let mut command = std::process::Command::new("/bin/sh");
+                    command.args(["-c", line]);
+                    let ended =
+                        super::spawn_uninherited(&mut sh, &mut command, super::Lead::Shared, None)
+                            .unwrap()
+                            .wait()
+                            .unwrap();
+                    assert_eq!(ended.code(), Some(7), "the program ignores a key");
+                }
+            });
+            let (mut recorded, mut exposed) = ([false; 2], [false; 2]);
+            while !spawns.is_finished() {
+                for (at, &key) in super::HELD.iter().enumerate() {
+                    match sys::signal_get(key).unwrap() {
+                        Some(sys::Disposition::Record) => recorded[at] = true,
+                        Some(sys::Disposition::Default) => exposed[at] = true,
+                        _ => {}
+                    }
+                }
+            }
+            (recorded, exposed)
+        });
+        assert_eq!(seen, ([true; 2], [false; 2]));
+        for (held, after) in [
+            (Some(guard), sys::Disposition::Ignore),
+            (None, sys::Disposition::Default),
+        ] {
+            for &key in super::HELD {
+                assert_eq!(sys::signal_get(key), Ok(Some(after)));
+            }
+            drop(held);
+        }
     }
 
     /// A launcher the kernel has no memory for is not the shell's allowance

@@ -3217,6 +3217,82 @@ fn a_background_command_is_the_process_dollar_bang_names() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// A signal that the shell's own `kill` sends it has come before `kill` ends, and
+/// decides how the shell ends, each time: one that is lost now and then needs more
+/// than one round to be seen. Nothing after it runs, and no action does.
+#[test]
+fn a_shell_ends_by_the_signal_its_own_command_sends() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::process::ExitStatusExt as _;
+    const ROUNDS: usize = 20;
+    for (name, number) in [("INT", 2), ("QUIT", 3), ("TERM", 15), ("HUP", 1)] {
+        for (script, ends) in [
+            ("kill -SIG $$", true),
+            ("kill -SIG $$; echo on", true),
+            ("command kill -SIG $$; echo on", true),
+            ("f() { kill -SIG $$; }; f; echo on", true),
+            ("( kill -SIG $$ ); echo on", true),
+            ("x=$(kill -SIG $$); echo on", true),
+            ("( exec kill -SIG $$ ); echo on", true),
+            ("exec kill -SIG $$; echo on", true),
+            ("trap 'echo end' EXIT; kill -SIG $$; echo on", true),
+            ("trap 'echo no' SIG; kill -SIG $$; echo on", true),
+            ("trap 'echo no' SIG; ( kill -SIG $$ ); echo on", true),
+            ("( trap 'echo no' SIG; kill -SIG $$ ); echo on", true),
+            ("( trap 'echo no' SIG; exec kill -SIG $$ ); echo on", true),
+            ("trap 'echo no' SIG; exec kill -SIG $$; echo on", true),
+            ("trap '' SIG; trap - SIG; kill -SIG $$; echo on", true),
+            ("trap '' SIG; kill -SIG $$; echo on", false),
+            ("trap '' SIG; ( kill -SIG $$ ); echo on", false),
+            ("trap '' SIG; x=$(kill -SIG $$); echo on", false),
+            ("trap '' SIG; ( exec kill -SIG $$ ); echo on", false),
+            // A `kill` that does not mean the shell.
+            ("kill -SIG 2147483647 2> /dev/null; echo on", false),
+        ] {
+            // SIGQUIT would have each of them leave a core.
+            let script = format!("ulimit -c 0; {}", script.replace("SIG", name));
+            let wanted = if ends {
+                (Some(number), "")
+            } else {
+                (None, "on\n")
+            };
+            for round in 0..ROUNDS {
+                let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+                    .args(["-c", &script])
+                    .stdin(std::process::Stdio::null())
+                    .output()?;
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert_eq!(
+                    (out.status.signal(), &*said),
+                    wanted,
+                    "{script}, round {round}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Ctrl-C goes to the shell and to the program it waits for. It ends the script
+/// while that is `kill`, as it does with any program that dies of it.
+#[test]
+fn an_interrupt_of_the_group_ends_a_script_that_waits_for_kill(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::process::CommandExt as _;
+    for program in ["kill", "env kill"] {
+        for before in ["", "trap 'echo no' INT; "] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+                .args(["-c", &format!("{before}{program} -INT 0; echo on")])
+                .stdin(std::process::Stdio::null())
+                .process_group(0)
+                .output()?;
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(!out.status.success(), "{before}{program}: {out:?}");
+            assert_eq!(said, "", "{before}{program}");
+        }
+    }
+    Ok(())
+}
+
 /// A throwaway directory that removes itself. Exclusive create at 0700, not
 /// `create_dir_all`, and no pre-emptive remove: the name is predictable, so
 /// anything already there must RED the create rather than be adopted.
