@@ -3223,8 +3223,15 @@ fn a_background_command_is_the_process_dollar_bang_names() -> Result<(), Box<dyn
 #[test]
 fn a_shell_ends_by_the_signal_its_own_command_sends() -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::process::ExitStatusExt as _;
+    // The guard of a wait withholds the first two. No round of another signal, or of a
+    // script that goes on, differs from the next.
     const ROUNDS: usize = 20;
-    for (name, number) in [("INT", 2), ("QUIT", 3), ("TERM", 15), ("HUP", 1)] {
+    for (name, number, guarded) in [
+        ("INT", 2, true),
+        ("QUIT", 3, true),
+        ("TERM", 15, false),
+        ("HUP", 1, false),
+    ] {
         for (script, ends) in [
             ("kill -SIG $$", true),
             ("kill -SIG $$; echo on", true),
@@ -3255,7 +3262,7 @@ fn a_shell_ends_by_the_signal_its_own_command_sends() -> Result<(), Box<dyn std:
             } else {
                 (None, "on\n")
             };
-            for round in 0..ROUNDS {
+            for round in 0..if guarded && ends { ROUNDS } else { 1 } {
                 let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
                     .args(["-c", &script])
                     .stdin(std::process::Stdio::null())

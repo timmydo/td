@@ -33,9 +33,9 @@
 //! `trap` that has to reach the CHILDREN a shell starts. The third is `record`,
 //! which adds one to a counter for SIGINT, to another for SIGTSTP, and does
 //! nothing for any other signal. An interactive shell has it for SIGINT and
-//! SIGQUIT, so that neither ends the session (`interrupt.rs`), and a script that
-//! ignores them under a guard has it while a job of it starts a program, which is to
-//! get the default (`process.rs`). It returns through `restore`, the two
+//! SIGQUIT, so that neither ends the session (`interrupt.rs`), and any shell has it
+//! for a catchable signal it ignores when starting a program with the default
+//! (`process.rs`). It returns through `restore`, the two
 //! instructions x86-64 asks a program to supply for that. `execve` puts it back
 //! to the default, so no child ever holds it. The action of `trap 'action' SIG`
 //! is still never run.
@@ -380,6 +380,9 @@ pub(super) struct OwnChild {
     end: End,
 }
 
+/// What a wait answers for a PID that is no child's.
+const ECHILD: i32 = 10;
+
 impl OwnChild {
     pub(super) fn spawn(command: &mut std::process::Command) -> std::io::Result<Self> {
         let child = command.spawn()?;
@@ -407,15 +410,21 @@ impl OwnChild {
         loop {
             let ret = syscall4(SYS_WAITID, P_PID, pid, 0, LOOK);
             if ret != -4 {
-                return fd_result(ret).map(drop);
+                return fd_result(ret).map(drop).inspect_err(|e| self.lost(e));
             }
+        }
+    }
+
+    /// A PID that the kernel says is no child's is not this one's any more.
+    fn lost(&mut self, error: &std::io::Error) {
+        if error.raw_os_error() == Some(ECHILD) {
+            self.end = End::Unknown;
         }
     }
 
     /// `None` where there is nothing to report yet. An end is reported each time.
     pub(super) fn wait(&mut self, how: Wait) -> std::io::Result<Option<std::process::ExitStatus>> {
         use std::os::unix::process::ExitStatusExt;
-        const ECHILD: i32 = 10;
         match self.end {
             End::Unseen => {}
             End::Seen(status) => return Ok(Some(status)),
@@ -439,11 +448,7 @@ impl OwnChild {
                 break ret;
             }
         };
-        let got = fd_result(ret).inspect_err(|e| {
-            if e.raw_os_error() == Some(ECHILD) {
-                self.end = End::Unknown;
-            }
-        })?;
+        let got = fd_result(ret).inspect_err(|e| self.lost(e))?;
         if got == 0 {
             return Ok(None);
         }
@@ -883,16 +888,28 @@ pub enum Disposition {
     Default,
     Ignore,
     /// Count it if it is SIGINT or SIGTSTP, and carry on. What an interactive
-    /// shell has where a script has the default, and what a script under a guard
-    /// has where a job of it starts a program; a child gets the default.
+    /// shell has where a script has the default, and what any shell has, where it
+    /// ignores a catchable signal, as a program starts that is to get the
+    /// default.
     Record,
 }
 
 /// Whether `signo` is one `rt_sigaction` will accept an action for at all.
-/// Callers check this BEFORE asking, so a refusal from the two functions below
-/// always means the kernel disagreed about something it could have done.
 pub fn changeable(signo: u8) -> bool {
     (1..=SIG_MAX).contains(&signo) && !UNCHANGEABLE.contains(&signo)
+}
+
+/// Whether the shell can install its handler for `signo`. Not SIGCHLD, whose
+/// disposition is never changed. Nor what the processor raises for a fault, where a
+/// handler that returns has the same instruction fault for ever. Nor SIGTTIN and
+/// SIGTTOU: the system call that raised one starts again after the handler, and
+/// raises it again. Nor the two that the C library keeps for its threads.
+pub(super) fn may_catch(signo: u8) -> bool {
+    const FAULTS: &[u8] = &[4, 5, 7, 8, 11, 31];
+    const RAISED_AGAIN: &[u8] = &[21, 22];
+    const LIBRARY: &[u8] = &[32, 33];
+    let refused = [&[17], FAULTS, RAISED_AGAIN, LIBRARY];
+    changeable(signo) && !refused.iter().any(|them| them.contains(&signo))
 }
 
 /// `rt_sigaction(signo, act, old, sigsetsize)`, with both structs passed as
@@ -982,7 +999,7 @@ fn action(want: Disposition) -> [usize; SIGACTION_WORDS] {
 /// made. Without that the one path most needing an undo — the kernel taking
 /// something nobody asked for — would be the one path that recorded none.
 pub fn signal_set(signo: u8, want: Disposition) -> Result<Option<Disposition>, String> {
-    if !changeable(signo) {
+    if !changeable(signo) || (want == Disposition::Record && !may_catch(signo)) {
         return Err(format!(
             "rt_sigaction: signal {signo} is not td-sh's to set"
         ));

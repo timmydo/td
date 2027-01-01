@@ -1449,13 +1449,11 @@ enum Lead<'a> {
 /// handler-bearing signal is the second half of that: Rust's own SEGV/BUS
 /// handlers cannot be replaced by this loop even briefly.
 ///
-/// A script is briefly exposed while this window is open, which is the same
-/// exposure the guard already documents between commands rather than a new one.
-/// Where a guard already stands, the shell has `Record` instead and lives on.
+/// For signals the shell can catch, `execve` makes `Record` the default.
+/// That protects the shell while a child starts with the default, except
+/// for job stops which must reach the child even before `execve`.
 ///
-/// An interactive shell is not: `execve` makes its `Record` the default, so that
-/// is what stands in this window, also where a stage has reset what the shell
-/// ignores. A foreground child mostly opens none. What its background
+/// A foreground child mostly opens none. What an interactive shell's background
 /// jobs start ignores SIGINT and SIGQUIT, as POSIX has it for an asynchronous
 /// list without job control: the job shares the terminal's foreground group, and
 /// the operator's interrupt is for something else. An interrupt that arrives in
@@ -1513,7 +1511,7 @@ fn spawn_uninherited(
 
     // Under the guard's lock, so two stages cannot interleave here and neither
     // can race a guard being taken or given back.
-    let Ok(guard) = GUARD.lock() else {
+    let Ok(_guard) = GUARD.lock() else {
         return crate::fd_exec::spawn(&sh.allowance, &sh.fds, &sh.cwd, cmd, gate);
     };
     let mut saved = Vec::with_capacity(want.len());
@@ -1521,11 +1519,11 @@ fn spawn_uninherited(
         let Ok(Some(now)) = crate::sys::signal_get(*sig) else {
             continue;
         };
-        // What a guard withholds from the shell stays withheld in this window.
-        let withheld =
-            guard.depth > 0 && HELD.contains(sig) && now == crate::sys::Disposition::Ignore;
+        let spared = now != crate::sys::Disposition::Default
+            && !JOB_STOPS.contains(sig)
+            && crate::sys::may_catch(*sig);
         let want = match want {
-            crate::sys::Disposition::Default if withheld => crate::sys::Disposition::Record,
+            crate::sys::Disposition::Default if spared => crate::sys::Disposition::Record,
             want => *want,
         };
         if now != want && crate::sys::signal_set(*sig, want).is_ok() {
@@ -3537,6 +3535,54 @@ mod tests {
                 assert_eq!(sys::signal_get(key), Ok(Some(after)));
             }
             drop(held);
+        }
+    }
+
+    /// A stage has reset the script's ignore. Protect the shell from INT and
+    /// TERM during the spawn, but never install a handler for a fault (ILL).
+    #[test]
+    fn a_spawn_records_only_signals_that_can_be_caught() {
+        use crate::sys;
+        if !super::alone(a_spawn_records_only_signals_that_can_be_caught) {
+            return;
+        }
+        // The digit of SigIgn that has the signal, without its bit.
+        for (signo, free, catch) in [
+            (4, "*[01234567]", false),
+            (2, "*[014589cd]", true),
+            (15, "*[012389ab]???", true),
+        ] {
+            let line = format!(
+                "while read -r name set; do [ \"$name\" != SigIgn: ] || break; done \
+                 < /proc/self/status; case $set in {free}) exit 7;; esac; exit 1"
+            );
+            sys::signal_set(signo, sys::Disposition::Ignore).unwrap();
+            let mut sh = crate::exec::Shell::new_for_test();
+            sh.sig_may_set.insert(signo, true);
+            sh.sig_installed.push(signo);
+            let (mut recorded, mut exposed) = (false, false);
+            std::thread::scope(|scope| {
+                let spawns = scope.spawn(|| {
+                    for _ in 0..100 {
+                        let mut command = std::process::Command::new("/bin/sh");
+                        command.args(["-c", &line]);
+                        let lead = super::Lead::Shared;
+                        let child = super::spawn_uninherited(&mut sh, &mut command, lead, None);
+                        let ended = child.unwrap().wait().unwrap();
+                        assert_eq!(ended.code(), Some(7), "the program ignores {signo}");
+                    }
+                });
+                while !spawns.is_finished() {
+                    match sys::signal_get(signo).unwrap() {
+                        Some(sys::Disposition::Record) => recorded = true,
+                        Some(sys::Disposition::Default) => exposed = true,
+                        _ => {}
+                    }
+                }
+            });
+            assert_eq!((recorded, exposed), (catch, !catch), "{signo}");
+            let after = sys::signal_get(signo);
+            assert_eq!(after, Ok(Some(sys::Disposition::Ignore)), "{signo}");
         }
     }
 

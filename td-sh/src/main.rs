@@ -1766,6 +1766,12 @@ mod confinement {
             "hand_terminal(own)}",
             "block(Mask(1<<(22-1)))?;",
             "block(Mask(1<<(2-1)|1<<(3-1)|1<<(20-1)))}",
+            "if!changeable(signo)||(want==Disposition::Record&&!may_catch(signo)){",
+            "constFAULTS:&[u8]=&[4,5,7,8,11,31];",
+            "constRAISED_AGAIN:&[u8]=&[21,22];",
+            "letrefused=[&[17],FAULTS,RAISED_AGAIN,LIBRARY];\
+             changeable(signo)&&!refused.iter().any(|them|them.contains(&signo))}",
+            "constLIBRARY:&[u8]=&[32,33];",
         ] {
             assert_eq!(squeezed.matches(pin).count(), 1, "{pin}");
         }
@@ -1777,6 +1783,7 @@ mod confinement {
             ("hand_terminal(", 3),
             ("self.pid", 3),
             ("self.end=", 2),
+            ("self.lost(e)", 2),
         ] {
             assert_eq!(squeezed.matches(name).count(), count, "{name}");
         }

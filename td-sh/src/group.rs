@@ -1250,7 +1250,12 @@ impl Drop for Member {
             let held = self.group.held.load(Ordering::SeqCst);
             if held == 1 {
                 // Nobody is left who could share it.
-                let leader = self.group.state().leader.take();
+                let leader = {
+                    let mut state = self.group.state();
+                    // Nor is there a program left to count, and the group stays.
+                    state.running = Vec::new();
+                    state.leader.take()
+                };
                 if let Some(leader) = leader {
                     leader.end();
                 }

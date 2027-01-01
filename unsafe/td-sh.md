@@ -8,8 +8,9 @@ The shell confines thirteen Linux syscalls to one instruction in
 trampoline its one signal handler returns through. The `umask` and
 `trap` builtins and process guards use `umask(2)` and `rt_sigaction(2)`,
 and `rt_sigaction` also installs that handler: an interactive shell has it,
-and a script while a background job starts a program under a guard. The
-line editor uses three value-pinned `ioctl(2)` requests, and `read -t` and
+and a shell can use it for a catchable signal it ignores while starting
+a program with the default. The line editor uses three value-pinned
+`ioctl(2)` requests, and `read -t` and
 the waits an interrupt can end use `poll(2)` on one descriptor.
 
 `ulimit` uses x86-64 `prlimit64(302)` with PID zero and a typed
@@ -253,15 +254,22 @@ returns to it instead, since the signal is what it waits for.
 A shell reading commands at a prompt has it for as long as it does:
 `start_listening` installs it before the login profiles are read and
 `stop_listening` puts the default back once the session is over, so that
-Ctrl-C can end a shell waiting for its jobs. A script, `-c` and a script on
-stdin have it only where a guard has them ignore SIGINT or SIGQUIT, as the
-foreground waits for a program, and a background job starts another one:
-`spawn_uninherited` installs it for the length of that spawn and then puts
-the ignore back. Without a guard they die of the signal. `execve` makes a
-caught signal the default, so a child is never without it: no moment around
-such a spawn has the shell at `SIG_DFL`, which one that blocked the signals
-and waited for them would need, since `Command` hands a child the caller's
-mask.
+Ctrl-C can end a shell waiting for its jobs.
+
+During a spawn, a child can need the default for a signal the shell
+ignores. A guard can stand while the foreground waits for a program and
+a background job or process substitution starts another one. A pipeline
+stage or a job can also reset a `trap ''`. For a catchable signal,
+`spawn_uninherited` uses `Record` until the spawn returns and then puts
+back the old disposition. `execve` gives the child the default. The
+shell therefore survives the signal without changing the mask that
+`Command` passes to the child.
+
+Job stops must reach the child even before `execve`, so the spawn uses
+the default directly for those. The same holds for any signal excluded
+by `sys::may_catch`. Even a temporary handler for a processor fault
+could loop on the faulting instruction. `signal_set` refuses `Record`
+for every excluded signal.
 
 Inside a PIPELINE that install is deferred to the spawn rather than made
 when `trap` runs, because a disposition is one cell the concurrent stages
