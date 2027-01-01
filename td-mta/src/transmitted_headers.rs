@@ -77,10 +77,7 @@ pub(crate) fn line_endings(
         }
         check(Charge::default())?;
     }
-    if cr {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(!cr)
 }
 
 fn work(stop: Stop) -> Error {
