@@ -225,6 +225,7 @@ pub struct Heap {
     pub(crate) atoms: BudgetVec<Option<StrRef>>,
     pub(crate) atom_count: u32,
     pub(crate) root_shape: ShapeRef,
+    overflow_transitions: object::Transitions,
     pub(crate) marking: bool,
     pub(crate) mark_stack: BudgetVec<Edge>,
     /// Variable slots already scanned in the top mark stack entry.
@@ -275,6 +276,7 @@ impl Heap {
             atoms: BudgetVec::new(&budget)?,
             atom_count: 0,
             root_shape,
+            overflow_transitions: object::Transitions::Unused,
             marking: false,
             mark_stack: BudgetVec::new(&budget)?,
             mark_offset: 0,

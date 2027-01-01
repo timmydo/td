@@ -469,10 +469,16 @@ An object's properties are laid out by a shape, a hidden class: each
 shape adds one key, with its attributes, to its parent's, so an
 object's slot for a key is its place in the chain, and objects given
 the same keys in the same order share one shape through the parent's
-transitions. Transitions are weak: a shape lives while an object or a
-child shape holds it, and the collector unlinks the transitions to
-those it frees. A shape records at most `MAX_TRANSITIONS` (64,
-initial); past them a new shape is made unshared. An object past
+transitions. A shape lives while an object or a child shape holds
+it. Each shape links at most `MAX_TRANSITIONS` (64) weak children.
+On the first overflow the heap tries once to reserve 4,096 weak
+handles. Refusal leaves overflow children unshared. The high bits
+of mixed parent and property indices and attributes select one
+slot. A hit requires a live child at its recorded generation with
+that exact parent, key and attributes. A collision can only lose
+sharing. The root serves as an empty slot since it has no parent.
+
+An object past
 `MAX_SHAPE_PROPERTIES` (128, initial) properties, or one that deletes a
 property or changes one's attributes, keeps its own dictionary
 instead: its keys in order, indexed by a table hashed by SipHash-1-3
@@ -578,9 +584,10 @@ collection a refusal forces. Each live slot needs room for at most
 one outstanding entry. Returning a partially traced referent to the
 stack reuses its room after it was popped. A slot a collection frees
 can be reused with no more room. The rescan stays as the fallback
-for a stack held short. Weak shape transitions are pruned between
-marking and sweeping; the atom table, weak too, is rebuilt after the
-sweep. A reference found stale while marking, or a failed verification
+for a stack held short. The collector prunes linked transitions
+between marking and sweeping. The overflow table treats stale
+handles as misses without tracing or unlinking them. The collector
+rebuilds the weak atom table after the sweep. A reference found stale while marking, or a failed verification
 after a collection, is an engine fault, after which the heap refuses
 every operation that allocates and is only good to drop.
 
@@ -620,7 +627,8 @@ generation, that each arena's live, free and retired counts match a
 recount and its free list holds every free slot once, that no mark is
 left set, that every atom is in the table once and found by its probe,
 that every handle-scope local carries the serial of its scope, and that
-shapes, transitions (at most `MAX_TRANSITIONS` counted) and dictionaries
+shapes, linked transitions (at most `MAX_TRANSITIONS` counted)
+and dictionaries
 keep their counts and indices (every index cell empty or naming an
 entry, each live entry named once and found by its probe, a cell left
 empty). It checks each collection's live count, hash links and lookup

@@ -13,9 +13,32 @@ use td_alloc::{Budget, BudgetBox, BudgetShared, BudgetVec};
 pub const INLINE_SLOTS: usize = 4;
 /// The most properties one shape chain lays out (initial).
 pub const MAX_SHAPE_PROPERTIES: u32 = 128;
-/// The most transitions a shape records; past them a new shape is made
-/// unshared (initial).
+/// The most transitions linked directly from a shape.
 pub const MAX_TRANSITIONS: u32 = 64;
+
+const TRANSITION_SLOTS: usize = 4096;
+const _: () = assert!(TRANSITION_SLOTS > 1 && TRANSITION_SLOTS.is_power_of_two());
+
+pub(super) enum Transitions {
+    Unused,
+    Disabled,
+    Weak(BudgetVec<ShapeRef>),
+}
+
+// Mix the high bits of both products so regular arena strides need
+// not collide. Only the full guards can establish a hit.
+fn property_hash(shape: ShapeRef, index: u32) -> u32 {
+    shape.raw().index().wrapping_mul(0x9e37_79b9) ^ index.wrapping_mul(0x85eb_ca6b)
+}
+
+fn transition_index(parent: ShapeRef, key: PropertyKey, attrs: Attrs) -> usize {
+    let index = match key {
+        PropertyKey::String(r) => r.raw().index(),
+        PropertyKey::Symbol(r) => r.raw().index(),
+    };
+    let hash = property_hash(parent, index) ^ u32::from(attrs.bits()).wrapping_mul(0xc2b2_ae35);
+    (hash >> (u32::BITS - TRANSITION_SLOTS.ilog2())) as usize
+}
 
 /// A property's attributes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -781,10 +804,7 @@ impl Heap {
         let (Class::Ordinary, Props::Shaped(shape)) = (&object.class, &object.props) else {
             return Ok(None);
         };
-        // Mix high bits of both products so regular strides in either
-        // arena need not collide. The full guards decide each hit.
-        let hash = shape.raw().index().wrapping_mul(0x9e37_79b9)
-            ^ name.raw().index().wrapping_mul(0x85eb_ca6b);
+        let hash = property_hash(*shape, name.raw().index());
         let index = (hash >> (u32::BITS - PROPERTY_SETS.ilog2())) as usize;
         let [first, second] = cache.sets.get_mut(index).ok_or(Fault::Corrupt)?;
         let matches = |site: &CachedSlot| site.shape == *shape && site.name == name;
@@ -1024,6 +1044,21 @@ impl Heap {
         attrs: Attrs,
     ) -> Result<Option<ShapeRef>, Termination> {
         let shape = self.shape(parent)?;
+        if let Transitions::Weak(slots) = &self.overflow_transitions {
+            // A swept slot is a miss even after reuse. A parent can
+            // have fewer linked children now than when the entry was made.
+            let at = transition_index(parent, key, attrs);
+            if let Some(&r) = slots.get(at) {
+                if let Some(child) = self.shapes.get(r.0) {
+                    if child.parent == Some(parent)
+                        && child.key == Some(key)
+                        && child.attrs == attrs
+                    {
+                        return Ok(Some(r));
+                    }
+                }
+            }
+        }
         let mut at = shape.first_child;
         for _ in 0..shape.children {
             let Some(r) = at else { break };
@@ -1060,6 +1095,20 @@ impl Heap {
             let p = self.shapes.get_mut(parent.0).ok_or(Fault::Corrupt)?;
             p.first_child = Some(child);
             p.children = p.children.saturating_add(1);
+        } else {
+            if matches!(self.overflow_transitions, Transitions::Unused) {
+                // The root has no parent. If the optional table cannot
+                // fit, keep making unshared children for this heap.
+                self.overflow_transitions =
+                    match BudgetVec::filled(&self.budget, TRANSITION_SLOTS, self.root_shape) {
+                        Ok(slots) => Transitions::Weak(slots),
+                        Err(_) => Transitions::Disabled,
+                    };
+            }
+            if let Transitions::Weak(slots) = &mut self.overflow_transitions {
+                let at = transition_index(parent, key, attrs);
+                *slots.get_mut(at).ok_or(Fault::Corrupt)? = child;
+            }
         }
         Ok(child)
     }
@@ -1349,6 +1398,76 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::HeapOptions;
+
+    fn saturated(budget: &Budget) -> Heap {
+        let mut heap = Heap::new(budget, HeapOptions::new([1, 2])).unwrap();
+        heap.set_gc_threshold(usize::MAX);
+        for _ in 0..MAX_TRANSITIONS {
+            let o = heap.alloc_object(None).unwrap();
+            let _root = heap.root(o.into()).unwrap();
+            let key = PropertyKey::Symbol(heap.alloc_symbol(None).unwrap());
+            heap.define_own(o, key, Value::NULL, Attrs::DEFAULT)
+                .unwrap();
+        }
+        heap
+    }
+
+    #[test]
+    fn overflow_guards_each_witness_even_when_slots_collide() {
+        let budget = Budget::new(1 << 20).unwrap();
+        let mut heap = saturated(&budget);
+        let root = heap.root_shape;
+        let other = heap.shape(root).unwrap().first_child.unwrap();
+        let o = heap.alloc_object(None).unwrap();
+        let _root = heap.root(o.into()).unwrap();
+        let field = PropertyKey::String(heap.intern_str("point").unwrap());
+        let different = PropertyKey::String(heap.intern_str("chart").unwrap());
+        heap.define_own(o, field, Value::TRUE, Attrs::DEFAULT)
+            .unwrap();
+        let found = heap
+            .find_transition(root, field, Attrs::DEFAULT)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(heap.overflow_transitions, Transitions::Weak(_)));
+        if let Transitions::Weak(slots) = &mut heap.overflow_transitions {
+            slots.fill(found);
+        }
+        for (parent, key, attrs) in [
+            (other, field, Attrs::DEFAULT),
+            (root, different, Attrs::DEFAULT),
+            (root, field, Attrs::new(Attrs::ENUMERABLE)),
+        ] {
+            assert_eq!(heap.find_transition(parent, key, attrs).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn overflow_refusal_keeps_the_unshared_path() {
+        let budget = Budget::new(1 << 20).unwrap();
+        let mut heap = saturated(&budget);
+        let first = heap.alloc_object(None).unwrap();
+        let _first = heap.root(first.into()).unwrap();
+        let second = heap.alloc_object(None).unwrap();
+        let _second = heap.root(second.into()).unwrap();
+        let field = PropertyKey::String(heap.intern_str("item").unwrap());
+        let fill = BudgetVec::<u8>::with_capacity(&budget, budget.limit() - budget.used()).unwrap();
+        heap.define_own(first, field, Value::TRUE, Attrs::DEFAULT)
+            .unwrap();
+        drop(fill);
+        heap.define_own(second, field, Value::FALSE, Attrs::DEFAULT)
+            .unwrap();
+        assert!(matches!(heap.overflow_transitions, Transitions::Disabled));
+        assert_eq!(heap.counts().shapes, MAX_TRANSITIONS + 3);
+        assert_eq!(
+            heap.get_own(first, field).unwrap(),
+            Some((Value::TRUE, Attrs::DEFAULT))
+        );
+        assert_eq!(
+            heap.get_own(second, field).unwrap(),
+            Some((Value::FALSE, Attrs::DEFAULT))
+        );
+        heap.verify().unwrap();
+    }
 
     /// A slot past the count's range is refused before anything is
     /// written, so the refusal leaves the object as it was ("Collection":

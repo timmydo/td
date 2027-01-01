@@ -520,8 +520,60 @@ fn shapes_are_shared_and_weak() {
     assert_eq!(heap.counts().shapes, 1);
 }
 
-/// A shape records at most MAX_TRANSITIONS; past them new shapes are made
-/// unshared, and work the same.
+#[test]
+fn repeated_property_layouts_still_share_after_the_root_saturates() {
+    let b = budget();
+    let mut heap = heap_with(&b, false);
+    let keep = heap.open_scope().unwrap();
+    for i in 0..MAX_TRANSITIONS {
+        let k = key(&mut heap, &format!("prefix{i}"));
+        let obj = heap.alloc_object(None).unwrap();
+        heap.local(&keep, obj.into()).unwrap();
+        heap.define_own(obj, k, Value::NULL, Attrs::DEFAULT)
+            .unwrap();
+    }
+    let keys = ["point", "width", "height", "fill"].map(|name| {
+        let k = key(&mut heap, name);
+        heap.local(&keep, k.value()).unwrap();
+        k
+    });
+    let batch = heap.open_scope().unwrap();
+    for n in 0..512 {
+        let point = heap.alloc_object(None).unwrap();
+        heap.local(&batch, point.into()).unwrap();
+        for k in keys {
+            heap.define_own(point, k, Value::int(n), Attrs::DEFAULT)
+                .unwrap();
+            assert_eq!(
+                heap.get_own(point, k).unwrap(),
+                Some((Value::int(n), Attrs::DEFAULT))
+            );
+        }
+    }
+    assert_exact(&mut heap);
+    assert_eq!(
+        heap.counts().shapes,
+        1 + MAX_TRANSITIONS + keys.len() as u32
+    );
+    heap.close_scope(&batch).unwrap();
+    assert_exact(&mut heap);
+    assert_eq!(heap.counts().shapes, 1 + MAX_TRANSITIONS);
+    let point = heap.alloc_object(None).unwrap();
+    heap.local(&keep, point.into()).unwrap();
+    for k in keys {
+        heap.define_own(point, k, Value::FALSE, Attrs::DEFAULT)
+            .unwrap();
+        assert_eq!(
+            heap.get_own(point, k).unwrap(),
+            Some((Value::FALSE, Attrs::DEFAULT))
+        );
+    }
+    heap.close_scope(&keep).unwrap();
+    assert_exact(&mut heap);
+    assert_eq!(heap.counts().shapes, 1);
+}
+
+/// A shape records at most MAX_TRANSITIONS in its linked list.
 #[test]
 fn transitions_are_bounded() {
     let b = budget();
