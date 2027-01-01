@@ -209,6 +209,7 @@ dependencies = [
  "td-html",
  "td-js",
  "td-json",
+ "td-svg",
  "td-url",
 ]
 

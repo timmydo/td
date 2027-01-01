@@ -44,4 +44,5 @@ td-h1 = { path = "../td-h1" }
 td-html = { path = "../td-html" }
 td-js = { path = "../td-js" }
 td-json = { path = "../td-json" }
+td-svg = { path = "../td-svg" }
 td-url = { path = "../td-url" }

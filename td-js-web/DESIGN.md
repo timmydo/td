@@ -2410,6 +2410,16 @@ rectangle is an independent mutable DOMRect. The size properties
 round to integers. Element scroll offsets retain subpixel precision. Both offset properties currently live on Element.
 A host without measurements installs none of these APIs.
 
+With the same opt-in, SVG text and the rect, circle, ellipse and line
+elements expose SVGGraphicsElement.getBBox. Text also exposes
+SVGTextContentElement.getComputedTextLength. Both read local user
+units from the current DOM via td-svg's bounded object measurement
+(td-svg/DESIGN.md §2), independent of the host's HTML layout cache.
+getBBox returns a fresh DOMRect and uses the fill box only. Options,
+group and path bounds and full font metrics are outside the subset.
+Work including a refusal is charged to the binding. A work refusal
+raises RangeError and allocation failure terminates the task.
+
 The host receives a LayoutSource with read-only access to live control
 state and a private snapshot for layout. It cannot publish a partial
 task or consume pending mutation records. LayoutSource.may_project

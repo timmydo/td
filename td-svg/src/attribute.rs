@@ -71,6 +71,7 @@ mod tests {
     fn nothing_else_reads_an_attribute() {
         let sources: &[(&str, &str)] = &[
             ("lib.rs", include_str!("lib.rs")),
+            ("label.rs", include_str!("label.rs")),
             ("build.rs", include_str!("build.rs")),
             ("index.rs", include_str!("index.rs")),
             ("model.rs", include_str!("model.rs")),

@@ -21,6 +21,25 @@ fn svg(body: &str) -> String {
     format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>{body}</svg>")
 }
 
+#[test]
+fn object_bounds_charge_even_a_refused_text_run() {
+    let b = budget();
+    let mut markup = String::from("<svg><text>");
+    markup.push_str(&"A".repeat(MAX_BOUNDS_WORK as usize));
+    markup.push_str("</text></svg>");
+    let doc = td_html::document::parse(&markup).unwrap();
+    let mut elements = doc.nodes().filter(|(_, node)| {
+        node.element()
+            .is_some_and(|e| e.namespace == td_html::document::Namespace::Svg)
+    });
+    let (svg, _) = elements.next().unwrap();
+    assert_eq!(object_bounds(&doc, svg, &b).0.unwrap(), None);
+    let (label, _) = elements.next().unwrap();
+    let (result, spent) = object_bounds(&doc, label, &b);
+    assert!(matches!(result, Err(Error::Limit(Limit::Work))));
+    assert_eq!(spent, MAX_BOUNDS_WORK);
+}
+
 fn shapes(drawing: &Drawing) -> Vec<Shape> {
     drawing
         .ops()

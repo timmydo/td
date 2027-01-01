@@ -1,5 +1,82 @@
 use super::*;
 
+#[test]
+fn svg_label_boxes_use_local_units_and_fresh_text_without_html_layout() {
+    let mut h = Layout::default();
+    let s=start(&mut h,r##"<svg width="120" height="40">
+        <text id="label" x="60" y="20" font-size="16" text-anchor="middle" transform="scale(3)"> Dec   7 </text>
+        <rect id="bar" x="4.5" y="8" width="11" height="25" rx="1"/>
+        </svg><script>
+        const label=document.getElementById("label"), bar=document.getElementById("bar");
+        const box=label.getBBox();
+        if(!(box instanceof DOMRect) || box.x!==40 || box.y!==7 || box.width!==40 || box.height!==16)throw 1;
+        box.width=11;
+        if(label.getBBox().width!==40 || label.getComputedTextLength()!==40)throw 2;
+        label.textContent="123";
+        label.setAttribute("text-anchor","end");
+        label.setAttribute("style","font-size:12px");
+        if(label.getBBox().x!==42 || label.getBBox().width!==18 || label.getBBox().height!==12)throw 3;
+        const rect=bar.getBBox();
+        if(rect.x!==4.5 || rect.y!==8 || rect.width!==11 || rect.height!==25)throw 4;
+        let bad=false;
+        try{label.getBBox.call(document.body)}catch(e){bad=e instanceof TypeError}
+        if(!bad || "getBBox" in document.body || "getComputedTextLength" in bar)throw 5;
+        const item=document.createElementNS("http://www.w3.org/2000/svg","text");
+        item.textContent="abc";
+        if(item.getBBox().width!==24)throw 6;
+        </script>"##).unwrap();
+    assert_eq!(s.errors(), 0);
+    assert!(h.versions.is_empty());
+}
+
+#[test]
+fn svg_text_counts_scalars_and_collapses_across_spans() {
+    let mut h = Layout::default();
+    let s = start(&mut h, r#"<svg>
+        <text id="t" x="45" dx="-1" y="13" dy="2" style="font-size:50%!important; font-size:30px; text-anchor:end"> É <tspan> 🕛<tspan>  3 </tspan></tspan><title>hidden</title> </text>
+        <ellipse id="e" cx="7" cy="4" rx="3"/>
+        <line id="l" x1="5" y1="7" x2="-2" y2="7"/>
+        <circle id="c" cy="3" r="7"/>
+        <g id="g"/>
+        </svg><script>
+        const get=id=>document.getElementById(id);
+        function box(id,x,y,w,h) {
+            let b=get(id).getBBox();
+            if(b.x!==x || b.y!==y || b.width!==w || b.height!==h)throw id;
+        }
+        if(!(get("t") instanceof SVGTextContentElement)||!(get("c") instanceof SVGGeometryElement))throw 1;
+        box("t",24,8.5,20,8);
+        box("e",4,1,6,6);
+        box("l",-2,7,7,0);
+        box("c",-7,-4,14,14);
+        get("t").textContent=" ";
+        box("t",0,0,0,0);
+        let bad=0;
+        try{get("t").getComputedTextLength.call(get("e"))}catch(e){if(e instanceof TypeError)bad++}
+        try{get("t").getBBox.call(get("g"))}catch(e){if(e instanceof TypeError)bad++}
+        if(bad!==2)throw 2;
+        </script>"#).unwrap();
+    assert_eq!(s.errors(), 0);
+    assert!(h.versions.is_empty());
+}
+
+#[test]
+fn svg_measurements_require_host_geometry() {
+    let mut h = Layout {
+        disable_geometry: true,
+        ..Layout::default()
+    };
+    let s = start(
+        &mut h,
+        r#"<svg><text id="t">x</text></svg><script>
+        const label=document.getElementById("t");
+        if("getBBox" in label || "getComputedTextLength" in label)throw 1;
+        </script>"#,
+    )
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+}
+
 #[derive(Default)]
 struct Layout {
     viewport: Option<td_css::conditions::Environment>,

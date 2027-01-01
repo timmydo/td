@@ -1092,6 +1092,43 @@ impl Host for Environment<'_> {
             dom.observations = (call.number(1)? > 0.0).then_some(true);
             return Ok(Reply::Undefined);
         }
+        if is(b"svgBox") {
+            if !self.host.has_geometry() {
+                return Err(BindingError::Type("Geometry unavailable"));
+            }
+            let id = dom.resolve(call.number(1)?)?;
+            let text = call.number(2)? != 0.0;
+            if text
+                && !dom
+                    .tree
+                    .node(id)
+                    .and_then(|n| n.element())
+                    .is_some_and(|e| e.name.as_str() == "text")
+            {
+                return Err(BindingError::Type("Expected SVG text"));
+            }
+            check(self.host)?;
+            let (result, work) = td_svg::object_bounds(dom.tree.document(), id, dom.tree.budget());
+            call.charge(work as u32);
+            check(self.host)?;
+            let rect = match result {
+                Ok(Some(rect)) => rect,
+                Ok(None) => return Err(BindingError::Type("Expected SVG graphics")),
+                Err(td_svg::Error::Memory) => return Err(Termination::OutOfMemory.into()),
+                Err(_) => return Err(BindingError::Range("SVG measurement limit")),
+            };
+            if text {
+                return Ok(Reply::Number(f64::from(rect.width)));
+            }
+            dom.geometry = crate::Geometry {
+                x: f64::from(rect.x),
+                y: f64::from(rect.y),
+                width: f64::from(rect.width),
+                height: f64::from(rect.height),
+                ..crate::Geometry::default()
+            };
+            return Ok(Reply::Number(dom.geometry.x));
+        }
         if is(b"geometry") {
             if !self.host.has_geometry() {
                 return Err(BindingError::Type("Geometry unavailable"));

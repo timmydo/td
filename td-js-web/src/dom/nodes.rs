@@ -727,6 +727,7 @@ impl Dom {
                             | "transform-origin"
                             | "text-align"
                             | "text-anchor"
+                            | "font-size"
                             | "dx"
                             | "dy"
                             | "filter"

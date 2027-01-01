@@ -6,7 +6,7 @@ td-svg reads one SVG document into a `Drawing`: geometry in user units,
 paints, clips and layers, ready to rasterize. It is a `no_std` library
 (`td-std/DESIGN.md`) with path dependencies on td-alloc, td-css,
 td-html and td-math, and no external dependency. It does not rasterize, decode
-raster images, lay out text, run scripts, animate, or fetch anything.
+raster images, shape type, run scripts, animate, or fetch anything.
 Rasterizing is td-coverage's, which td-ui re-exports
 (`coverage::Rasterizer::fill`, td-coverage/DESIGN.md §2),
 and td-svg-paint maps a drawing's ops onto it (td-page/DESIGN.md
@@ -51,8 +51,8 @@ td-html adjusts no other prefix, so `xml:href` and `xmlns:href` are
 plain attributes by those names and are never an `href`. td-html never
 expands an entity it does not know, so a DTD's entities cannot multiply
 the input. The first SVG-namespace `svg` element in tree order is the
-root; a document with none is `Error::NotSvg`. The public API names no
-td-html type: td-html's refusals are wrapped in `Markup`.
+root; a document with none is `Error::NotSvg`. Parsing wraps td-html's
+refusals in `Markup`.
 
 `Options` has five fields:
 - `color`: the `color` property's value at the root, which
@@ -106,6 +106,26 @@ Everything reading holds is charged to `memory`. On return only the
 that runs out of bytes or reservation attempts gives `Error::Memory`.
 On either refusal parsing releases all charges it acquired and returns
 only the error. Only a complete drawing can be returned.
+
+### Local object bounds
+
+`object_bounds(&Document, NodeId, &Budget)` reads one object directly
+from a live td-html document. It returns a local `Rect` in user units
+or none for an unsupported node, plus the work spent even on refusal.
+It charges attribute reads as in §7 and each visited child, text byte
+and parsed declaration, with a separate 131,072-unit ceiling per read.
+No drawing, selector matching or HTML layout is needed.
+
+The subset covers rect, circle, ellipse and line with absolute lengths,
+and a single horizontal run for text. It excludes transforms, stroke,
+clipping and filters. Each Unicode scalar occupies half an em. The
+baseline is 13/16 em from the top. ASCII whitespace collapses across
+text nodes and nested tspan boundaries. Other subtrees are omitted.
+The origin uses single absolute x, y, dx and dy. Text-anchor (start,
+middle or end) and font-size come from the text element's attributes
+and inline declarations. The base and default size is 16 user units.
+This does not handle inherited styles, per-span positions, bidi or
+shaping. Empty runs have the zero box.
 
 ## 3. The model
 

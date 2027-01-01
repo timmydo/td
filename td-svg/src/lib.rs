@@ -8,12 +8,14 @@
 mod attribute;
 mod build;
 mod index;
+mod label;
 mod model;
 mod number;
 mod path;
 mod style;
 mod transform;
 
+pub use label::{object_bounds, MAX_BOUNDS_WORK};
 pub use model::{
     Align, AspectRatio, Cap, Clip, ClipShape, ClipUse, Drawing, Fill, FillRule, Gradient,
     GradientKind, Intrinsic, Join, Op, Paint, Point, Rect, Rgba, Segment, Shape, Span, Spread,

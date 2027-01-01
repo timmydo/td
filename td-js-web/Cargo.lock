@@ -101,6 +101,7 @@ dependencies = [
  "td-html",
  "td-js",
  "td-json",
+ "td-svg",
  "td-url",
 ]
 
@@ -123,6 +124,16 @@ version = "0.1.0"
 [[package]]
 name = "td-std"
 version = "0.1.0"
+
+[[package]]
+name = "td-svg"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-css",
+ "td-html",
+ "td-math",
+]
 
 [[package]]
 name = "td-unicode"

@@ -43,7 +43,7 @@
             if(type===1 && !canvas && !input) {
                 const ns=native("namespaceURI",id);
                 if(ns===svgURI)
-                    proto=native("localName",id)==="svg"?SVGSVGElement.prototype:SVGElement.prototype;
+                    proto=(svgTypes[native("localName",id)]||SVGElement).prototype;
                 else if(ns===htmlURI){
                     const name=native("localName",id);
                     proto=name==="iframe"?HTMLIFrameElement.prototype:HTMLElement.prototype;
@@ -1883,6 +1883,7 @@
         }
     });
     const boxes=new WeakTable();
+    let svgMeasure;
     let observe, geometryCount=0, mediaCount=0, resizeCount=0;
     function watch(count) {
         geometryCount=count;
@@ -1940,6 +1941,13 @@
 
         // Read all primitive fields before any page code can run.
         const field=i=>native("geometryField",i);
+        svgMeasure={
+            getBBox(){
+                const x=native("svgBox",receiver(this),0);
+                return new DOMRect(x,field(1),field(2),field(3));
+            },
+            getComputedTextLength(){return native("svgBox",receiver(this),1);}
+        };
         const methods={
             getBoundingClientRect(){
                 const x=native("geometry",receiver(this));
@@ -1988,7 +1996,24 @@
         }
     }
     class SVGSVGElement extends SVGElement {}
-    for(const type of [SVGElement,SVGSVGElement]){
+    class SVGGraphicsElement extends SVGElement {}
+    class SVGGeometryElement extends SVGGraphicsElement {}
+    class SVGTextContentElement extends SVGGraphicsElement {}
+    class SVGTextElement extends SVGTextContentElement {}
+    class SVGRectElement extends SVGGeometryElement {}
+    class SVGCircleElement extends SVGGeometryElement {}
+    class SVGEllipseElement extends SVGGeometryElement {}
+    class SVGLineElement extends SVGGeometryElement {}
+    const svgTypes={__proto__:null,svg:SVGSVGElement,text:SVGTextElement,rect:SVGRectElement,
+        circle:SVGCircleElement,ellipse:SVGEllipseElement,line:SVGLineElement};
+    if(svgMeasure) {
+        define(SVGGraphicsElement.prototype,"getBBox",
+            {value:svgMeasure.getBBox,writable:true,enumerable:true,configurable:true});
+        define(SVGTextContentElement.prototype,"getComputedTextLength",
+            {value:svgMeasure.getComputedTextLength,writable:true,enumerable:true,configurable:true});
+    }
+    for(const type of [SVGElement,SVGSVGElement,SVGGraphicsElement,SVGGeometryElement,
+        SVGTextContentElement,SVGTextElement,SVGRectElement,SVGCircleElement,SVGEllipseElement,SVGLineElement]){
         define(type.prototype,Symbol.toStringTag,{value:type.name,configurable:true});
         define(window,type.name,{value:type,configurable:true,writable:true});
     }
