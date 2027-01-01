@@ -653,7 +653,9 @@ can use the [trusted-main update interface](../td-update/ADMIN.md).
 Updating the system preserves application data and configuration.
 
 The packaged app reads the human user's `~/.config/td-mail`, mounted into its
-jail, and keeps its cache, data and state under `~/.td/app/mail`. It carries
+jail, and keeps its cache, data and state under `.td/app/mail` in the home of
+the account it runs as, which the human user cannot read
+(`applications/updates.md`). It carries
 no shell, so no `password_command` can run there: use `secret = "td-pass"`,
 as the provisioned account `main` does, and the app's server/address setup
 form, or a `password_file` kept in that directory (below), which needs no such

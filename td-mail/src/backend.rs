@@ -1103,6 +1103,10 @@ pub fn spawn(
     }
 }
 
+/// What a list says that has nothing to show offline: the server may have
+/// messages, so it is not an empty folder.
+const NOTHING_SAVED: &str = "no messages of this folder are saved here";
+
 /// An answer that could not be served offline: `what`, and the reason
 /// the backend is offline when a connection was tried and failed, so a
 /// window shows why and not only that.
@@ -1329,6 +1333,8 @@ fn handle_offline_command(
                             "message bodies not cached; request headers_only for summaries",
                             reason,
                         ))
+                    } else if loaded == 0 && !origin.starts_with("cli") {
+                        Err(offline_error(NOTHING_SAVED, reason))
                     } else {
                         Ok(cached_emails)
                     };
@@ -1353,8 +1359,8 @@ fn handle_offline_command(
                         filtered: false,
                         search_id: *search_id,
                         mailbox_id: mailbox_id.clone(),
-                        emails: Ok(Vec::new()),
-                        total: Some(0),
+                        emails: Err(offline_error(NOTHING_SAVED, reason)),
+                        total: None,
                         position: 0,
                         loaded: 0,
                         thread_counts: HashMap::new(),
@@ -4718,6 +4724,57 @@ mod tests {
             assert_eq!(open(name, b"one"), dir.path().join("attachment"));
         }
         assert!(save_download(dir.path(), "..", b"one", false).is_err());
+    }
+
+    #[test]
+    fn an_offline_list_with_nothing_saved_says_why_and_not_that_it_is_empty() {
+        let _env = crate::testing::env_lock();
+        let dir = td_fs::TempDir::new("mail-nothing-saved").unwrap();
+        std::env::set_var("XDG_CACHE_HOME", dir.path());
+        let cache = Some(Cache::open("nothing-saved").unwrap());
+        let why = "mail.password: others can reach it (mode 644); run chmod 600 on it";
+        let list = |origin: &str, mailbox: &str| {
+            let (to, from) = mpsc::channel();
+            let command = BackendCommand::QueryEmails {
+                origin: origin.to_string(),
+                mailbox_id: mailbox.to_string(),
+                page_size: 50,
+                position: 0,
+                search_query: None,
+                search_id: None,
+                search_from: None,
+                received_after: None,
+                received_before: None,
+            };
+            assert!(handle_offline_command(
+                command,
+                &to,
+                &cache,
+                &mut Vec::new(),
+                1,
+                Some(why)
+            ));
+            match from.try_recv().unwrap() {
+                BackendResponse::Emails { emails, total, .. } => (emails, total),
+                _ => panic!("no list"),
+            }
+        };
+        let (emails, total) = list("ui", "never-listed");
+        let said = emails.unwrap_err();
+        assert!(said.contains(why), "{said}");
+        assert_eq!(total, None);
+        // So does one whose last message has gone from what is saved.
+        let email = Email::from_json(&td_json::json!({
+            "id":"message", "keywords":{}, "mailboxIds":{"inbox":true}
+        }))
+        .unwrap();
+        let saved = cache.as_ref().unwrap();
+        saved.put_emails(&[email]);
+        saved.put_mailbox_index("inbox", &["message".to_string()]);
+        assert_eq!(list("ui", "inbox").0.unwrap().len(), 1);
+        saved.put_mailbox_index("inbox", &[]);
+        assert!(list("ui", "inbox").0.unwrap_err().contains(why));
+        assert!(list("cli.list", "inbox").0.unwrap().is_empty());
     }
 
     #[test]
