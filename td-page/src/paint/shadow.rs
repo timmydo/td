@@ -32,6 +32,10 @@ const PRODUCT_COST: usize = 4;
 const ROW_COST: usize = 5;
 const HARD_ROWS: usize = 16;
 
+/// Cache the first four sampled layers. Additional ones keep the
+/// point-by-point path so stack space stays independent of MAX_SHADOWS.
+const CACHED: usize = 4;
+
 /// Work units each shadow adds to a row's setup: its band and its
 /// reach's and whole part's spans.
 const CAST_SETUP: usize = 3;
@@ -130,23 +134,29 @@ impl Cast {
         // Where the rows within reach of `y` are all straight, the shape
         // is a rectangle there, and the blur of one is the product of
         // each axis's.
-        let (from, to) = ((y - self.reach).max(t), (y + self.reach).min(b));
         if !self.integrated(y) {
             return across(l, r) * 0.5 * (erf((y - t) / s) - erf((y - b) / s));
         }
         // A corner within reach: each row's extent blurred across, the
         // rows weighed by the Gaussian down, at their midpoints.
-        let step = (to - from) / ROWS as f64;
         let mut total = 0.0;
+        self.weights(y, |sl, sr, weight| total += weight * across(sl, sr));
+        total.clamp(0.0, 1.0)
+    }
+
+    fn weights(&self, y: f64, mut take: impl FnMut(f64, f64, f64)) {
+        let [_, t, _, b] = self.shape;
+        let (from, to) = ((y - self.reach).max(t), (y + self.reach).min(b));
+        let step = (to - from) / ROWS as f64;
+        let s = self.sigma * core::f64::consts::SQRT_2;
         for k in 0..ROWS {
             let row = from + (k as f64 + 0.5) * step;
             let Some((sl, sr)) = span(self.shape, self.radii, row) else {
                 continue;
             };
             let weight = 0.5 * (erf((row + step / 2.0 - y) / s) - erf((row - step / 2.0 - y) / s));
-            total += weight * across(sl, sr);
+            take(sl, sr, weight);
         }
-        total.clamp(0.0, 1.0)
     }
     /// `edges` grown by `by` each way, their radii with them.
     fn grown(edges: Edges, radii: Radii, by: f64) -> (Edges, Radii) {
@@ -179,6 +189,57 @@ fn alike_until(edges: Edges, radii: Radii, by: f64, y: f64) -> Option<f64> {
 
 /// The most shadows one paint composes: td-css's own bound.
 const MOST: usize = td_css::values::MAX_SHADOWS;
+
+/// Extents and vertical weights shared by cells at one height.
+struct Samples {
+    rows: [(f64, f64, f64); ROWS],
+    len: usize,
+    left: f64,
+    right: f64,
+    scale: f64,
+}
+
+impl Samples {
+    fn new(cast: &Cast, y: f64) -> Self {
+        let mut samples = Self {
+            rows: [(0.0, 0.0, 0.0); ROWS],
+            len: 0,
+            left: f64::NEG_INFINITY,
+            right: f64::INFINITY,
+            scale: cast.sigma * core::f64::consts::SQRT_2,
+        };
+        cast.weights(y, |l, r, weight| {
+            if let Some(row) = samples.rows.get_mut(samples.len) {
+                *row = (l, r, weight);
+                samples.len += 1;
+                samples.left = samples.left.max(l);
+                samples.right = samples.right.min(r);
+            }
+        });
+        samples
+    }
+
+    fn share(&self, x: f64, charge: impl FnOnce(usize) -> bool) -> Option<f64> {
+        // At |z| >= 7 the tail is below 1e-21 and erf rounds to +/-1.
+        let left = x - self.left < 7.0 * self.scale;
+        let right = self.right - x < 7.0 * self.scale;
+        let axes = usize::from(left) + usize::from(right);
+        if !charge(1 + ROWS / 4 + axes * self.len) {
+            return None;
+        }
+        let mut total = 0.0;
+        for &(l, r, weight) in self.rows.iter().take(self.len) {
+            let a = if left { erf((x - l) / self.scale) } else { 1.0 };
+            let b = if right {
+                erf((x - r) / self.scale)
+            } else {
+                -1.0
+            };
+            total += weight * (0.5 * (a - b));
+        }
+        Some(total.clamp(0.0, 1.0))
+    }
+}
 
 /// A box's outer shadows ready to paint: each scaled to device pixels,
 /// bottom first, over the ground they are composed on.
@@ -264,7 +325,10 @@ impl Shade {
     /// What shows at device point (`x`, `y`): the shadows composed on the
     /// ground, or the ground.
     pub(super) fn at(&self, x: f64, y: f64) -> u32 {
-        composed(self.casts(), &self.ground, self.screen, x, y).unwrap_or(self.screen)
+        composed(self.casts(), &self.ground, self.screen, |_, cast| {
+            Some(cast.share(x, y))
+        })
+        .unwrap_or(self.screen)
     }
     /// What `at` costs at height `y`, in work units.
     pub(super) fn cost(&self, y: f64) -> usize {
@@ -294,10 +358,15 @@ fn cost(casts: &[Option<Cast>], y: f64) -> usize {
 
 /// What the shadows show at `(x, y)`, each at its share over those below
 /// it; none where they leave the ground as it shows.
-fn composed(casts: &[Option<Cast>], ground: &Ground, screen: u32, x: f64, y: f64) -> Option<u32> {
+fn composed(
+    casts: &[Option<Cast>],
+    ground: &Ground,
+    screen: u32,
+    mut sample: impl FnMut(usize, &Cast) -> Option<f64>,
+) -> Option<u32> {
     let (mut colour, mut alpha) = ([0.0; 3], 0.0);
-    for cast in casts.iter().flatten() {
-        let share = cast.share(x, y) * cast.alpha;
+    for (i, cast) in casts.iter().flatten().enumerate() {
+        let share = sample(i, cast)? * cast.alpha;
         for (out, c) in colour.iter_mut().zip(cast.colour) {
             *out = c * share + *out * (1.0 - share);
         }
@@ -398,7 +467,7 @@ fn cast_all(p: &mut Painter, casts: &[Option<Cast>], caster: &Caster, ground: Gr
             }
         }
         let parts = parts.get(..casts.len()).unwrap_or(&[]);
-        let row_cost = cost(casts, sample);
+        let mut cache = [const { None }; CACHED];
         let cuts = cuts.get_mut(..n).unwrap_or(&mut []);
         // Sorting the cuts, a unit each.
         if !p.work(cuts.len()) {
@@ -425,13 +494,27 @@ fn cast_all(p: &mut Painter, casts: &[Option<Cast>], caster: &Caster, ground: Gr
             let falling = parts
                 .iter()
                 .any(|&(reach, whole)| within(reach) && !within(whole));
-            // Each cell pays for every shadow's share there.
-            if !p.work(row_cost.max(1)) {
-                return runs.flush(p);
-            }
             let stop = if falling { (x + cell).min(end) } else { end };
             let centre = (x as f64 + stop as f64) / 2.0;
-            runs.add(p, x, stop, composed(casts, &ground, screen, centre, sample));
+            let colour = composed(casts, &ground, screen, |i, cast| {
+                if let Some(slot) = cache
+                    .get_mut(i)
+                    .filter(|_| cast.sigma >= 0.5 && cast.integrated(sample))
+                {
+                    if slot.is_none() && !p.work(3 * ROWS) {
+                        return None;
+                    }
+                    return slot
+                        .get_or_insert_with(|| Samples::new(cast, sample))
+                        .share(centre, |cost| p.work(cost));
+                }
+                p.work(cast.cost(sample))
+                    .then(|| cast.share(centre, sample))
+            });
+            if p.cut {
+                return runs.flush(p);
+            }
+            runs.add(p, x, stop, colour);
             x = stop;
         }
         runs.flush(p);
@@ -477,6 +560,56 @@ mod tests {
         assert_eq!(pill.share(-0.5, 20.5), 0.0);
         let edge = pill.share(100.5, 0.0);
         assert!(edge > 0.4 && edge < 0.6, "{edge}");
+    }
+
+    #[test]
+    fn cached_rows_match_point_samples_at_both_edges_and_between() {
+        for sigma in [0.5, 3.0, 9.0, 50.0] {
+            let cast = Cast {
+                shape: [0.25, 2.0, 211.5, 109.0],
+                radii: [(40.0, 13.0), (9.0, 24.0), (0.0, 0.0), (22.0, 20.0)],
+                sigma,
+                reach: REACH * sigma,
+                colour: [0.0; 3],
+                alpha: 1.0,
+            };
+            for y in [1.5, 7.0, 18.25, 93.0, 108.0, 110.25] {
+                assert!(cast.integrated(y));
+                let samples = Samples::new(&cast, y);
+                assert_eq!(samples.share(10.5, |_| false), None);
+                for col in -50..260 {
+                    let x = f64::from(col) + 0.5;
+                    assert_eq!(samples.share(x, |_| true), Some(cast.share(x, y)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_rows_charge_for_each_active_end() {
+        let cast = Cast {
+            shape: [0.0, 0.0, 200.0, 50.0],
+            radii: [(12.0, 12.0); 4],
+            sigma: 6.0,
+            reach: 18.0,
+            colour: [0.0; 3],
+            alpha: 1.0,
+        };
+        let samples = Samples::new(&cast, 3.0);
+        for (x, axes) in [(3.5, 1), (100.0, 0), (203.5, 1)] {
+            assert!(samples
+                .share(x, |cost| cost == 1 + ROWS / 4 + axes * ROWS)
+                .is_some());
+        }
+        let wide = Cast {
+            sigma: 24.0,
+            reach: 72.0,
+            ..cast
+        };
+        let samples = Samples::new(&wide, 3.0);
+        assert!(samples
+            .share(100.0, |cost| cost == 1 + ROWS / 4 + 2 * ROWS)
+            .is_some());
     }
 
     /// A share costs what its arithmetic does: a rectangle's product, a

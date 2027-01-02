@@ -6688,6 +6688,19 @@ mod tests {
         assert_eq!(pixel(&out, 41, 41), Some(0));
     }
 
+    #[test]
+    fn a_menu_with_layered_shadows_still_paints_its_choices() {
+        let (out, painted) = draws(
+            "<body style='margin:0'><div style='margin:48px;background:white;\
+             width:192px;height:176px;border-radius:12px;\
+             box-shadow:0 0 0 1px #40506040,0 6px 12px -3px #2028300a,\
+             0 6px 18px #2028301f'>Month<br>Year</div>",
+            Marks::default(),
+        );
+        assert!(!painted.cut);
+        assert_eq!(glyphs(&out), "MonthYear");
+    }
+
     /// Shadows lie one over another, each at its share: two half-black
     /// rings make three quarters, and two soft layers a deeper shade than
     /// either. Where they leave the ground as it is, nothing is filled.
