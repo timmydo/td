@@ -321,6 +321,9 @@ impl Inbox {
 
     fn add_background(&self) -> Result<(), BudgetError> {
         let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.gone.load(Ordering::SeqCst) {
+            return Err(BudgetError::Limit);
+        }
         places
             .0
             .as_mut()
@@ -1837,14 +1840,18 @@ impl Pictures {
         let bytes = url.len();
         let url = BudgetString::copy(&self.term, url)?;
         self.inbox.add_background()?;
-        self.backdrops.try_push(Backdrop {
-            near: true,
-            url,
-            foreign,
-            state: State::Wanted,
-        })?;
+        self.backdrops
+            .push_within_capacity(Backdrop {
+                near: true,
+                url,
+                foreign,
+                state: State::Wanted,
+            })
+            .map_err(|_| BudgetError::Limit)?;
+        self.resolved
+            .push_within_capacity((hash, at))
+            .map_err(|_| BudgetError::Limit)?;
         self.url_bytes += bytes;
-        self.resolved.try_push((hash, at))?;
         index_last(&mut self.resolved, |pair| pair.0);
         Ok(Some(at))
     }
@@ -4384,6 +4391,9 @@ pub(crate) mod tests {
             .iter()
             .all(|p| matches!(p, Place::Ready(Outcome::Refused(Why::Room), _))));
         drop(slots);
+        inbox.close();
+        assert!(inbox.add_background().is_err());
+        assert_eq!(inbox.places.lock().unwrap().len(), 1003);
         inbox.clear();
         assert!(inbox.add_background().is_err());
     }
