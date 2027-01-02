@@ -5443,7 +5443,14 @@ read from the body it kept or its page's `data:` URL, never fetched. A
 navigated SVG is named and offered for saving as another type is, not
 shown.
 
-**Inline drawings.** An `<svg>` written in the page, the outermost SVG
+**Inline drawings.** Supply td-ui's `ASCII_BITMAPS` for the short
+horizontal SVG text runs measured by scripts (td-svg/DESIGN.md §2
+and §4). This draws printable ASCII in the same fixed cells, with a
+question mark for other scalars. It uses the existing path, clip and
+work limits, including on repaint. Text in an SVG loaded as an image
+gets no face. SVG text has no separate page text or selection boxes.
+
+An `<svg>` written in the page, the outermost SVG
 `svg` element with only HTML elements above it (td-page's
 `Tree::drawing`), is a picture of the page in tree order with the
 `img`s. td-dom projects it as a leaf and td-layout lays it as a

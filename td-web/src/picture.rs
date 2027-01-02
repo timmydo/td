@@ -98,12 +98,13 @@ pub(crate) fn paint_inline_into(
         bytes,
         pixels,
     };
-    td_picture::paint_inline_with_properties(
+    td_picture::paint_inline_with_context(
         body,
         term,
         LIMITS,
         paint,
         drawn.and_then(|s| s.properties.as_ref()),
+        Some(&td_ui::ASCII_BITMAPS),
     )
 }
 

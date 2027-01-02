@@ -132,6 +132,46 @@ fn inline_svg_palettes_mix_colors_without_leaking_into_the_page() {
     assert_eq!(table.urls(), [HERE]);
 }
 
+#[test]
+fn inline_chart_labels_paint_and_update_the_measured_run() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r##"<body style="margin:0">
+        <svg width="24" height="16" style="display:block"><rect width="24" height="16" fill="white"/>
+        <text id="label" font-size="16" fill="#006edb" x="12" y="13" text-anchor="middle">A</text></svg><p>Change label</p>
+        <script>
+        const label=document.getElementById("label");
+        if(label.getBBox().width!==8 || label.getComputedTextLength()!==8)throw 1;
+        document.onclick=()=>label.textContent="B";
+        </script>"##,
+    );
+    let face = td_ui::font::pinned().unwrap();
+    for scalar in ['A', 'B'] {
+        if scalar == 'B' {
+            dispatch(&mut app);
+        }
+        pictured(&mut app);
+        let nodes = picture_nodes(&app);
+        assert_eq!(nodes.len(), 1);
+        let pixels = window_pixels(&mut app);
+        let (x, y) = picture_point(&app, nodes[0]);
+        for row in 0..16 {
+            for column in 0..8 {
+                let on = face.pixel(face.index(scalar), column, row);
+                let want = if on { [219, 110, 0, 255] } else { [255; 4] };
+                assert_eq!(
+                    pixel(&app, &pixels, (x + column as i64 - 4, y + row as i64 - 8)),
+                    want,
+                    "{scalar} at {column},{row}"
+                );
+            }
+        }
+    }
+    assert_eq!(table.urls(), [HERE]);
+}
+
 mod compatibility;
 mod computed;
 mod controls;

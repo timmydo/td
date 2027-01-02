@@ -40,6 +40,43 @@ pub mod filter;
 pub mod finder;
 pub mod font;
 mod font_data;
+
+/// Printable ASCII rows from the pinned Unifont PSF2, most significant
+/// bit at the left. Verify the header offset and glyph order against
+/// the validated index in tests.
+pub static ASCII_BITMAPS: [[u8; 16]; 95] = {
+    let mut rows = [[0; 16]; 95];
+    if let Some((_, mut hex)) = crate::font_data::UNIFONT_HEX.split_at_checked(32 * 2) {
+        let mut out = rows.as_flattened_mut();
+        while let [row, tail @ ..] = out {
+            let Some((pair, rest)) = hex.split_at_checked(2) else {
+                break;
+            };
+            let Ok(byte) = u8::from_str_radix(pair, 16) else {
+                break;
+            };
+            *row = byte;
+            hex = rest;
+            out = tail;
+        }
+    }
+    rows
+};
+
+#[cfg(test)]
+#[test]
+fn ascii_rows_agree_with_the_validated_psf2_index() -> Result<(), td_std::string::String> {
+    let face = font::pinned()?;
+    for (i, rows) in ASCII_BITMAPS.iter().enumerate() {
+        let scalar = char::from(b' ' + i as u8);
+        assert_eq!(
+            face.bitmap(face.index(scalar)),
+            Some(rows.as_slice()),
+            "{scalar}"
+        );
+    }
+    Ok(())
+}
 pub mod font_search;
 pub mod frames;
 pub mod inbox;

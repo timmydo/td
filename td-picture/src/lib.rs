@@ -891,16 +891,17 @@ pub fn paint_inline(
     limits: Limits,
     paint: Paint<'_>,
 ) -> Result<Painted, Error> {
-    paint_inline_with_properties(body, term, limits, paint, None)
+    paint_inline_with_context(body, term, limits, paint, None, None)
 }
 
-/// Paint with the embedding box's custom properties for inline SVG.
-pub fn paint_inline_with_properties(
+/// Paint inline SVG with the embedding box's custom properties and label face.
+pub fn paint_inline_with_context(
     body: &[u8],
     term: &td_alloc::Budget,
     limits: Limits,
     paint: Paint<'_>,
     properties: Option<&td_svg::CustomProperties>,
+    labels: Option<&'static td_svg::LabelFace>,
 ) -> Result<Painted, Error> {
     if body.len() as u64 > limits.body {
         return Err(Error::Input(Format::Svg));
@@ -956,6 +957,7 @@ pub fn paint_inline_with_properties(
                 alpha,
             },
             image: !inline,
+            labels: labels.filter(|_| inline),
             object: object.map(|(w, h)| (w as f32, h as f32)),
             max_work: lent,
             ..td_svg::Options::default()
@@ -2854,6 +2856,36 @@ mod tests {
             pixels: None,
         };
         paint_inline(body.as_bytes(), &term, LIMITS, paint).unwrap()
+    }
+
+    #[test]
+    fn a_label_face_is_confined_to_inline_drawings() {
+        static FACE: td_svg::LabelFace = [[0xff; 16]; 95];
+        let body = svg(
+            "width='8' height='16'",
+            "<rect width='8' height='16' fill='white'/><text y='13' fill='blue'>A</text>",
+        );
+        for (inline, expected) in [(true, [255, 0, 0, 255]), (false, [255; 4])] {
+            let term = td_alloc::Budget::new(48 << 20).unwrap();
+            let paint = Paint {
+                scale: 1.,
+                least: LEAST_SHARE,
+                object: None,
+                color: BLACK,
+                inline,
+                each: 1 << 22,
+                work: &mut { 1 << 22 },
+                reading: &mut { u64::MAX },
+                cancel: &AtomicBool::new(false),
+                total: u64::MAX,
+                bytes: None,
+                pixels: None,
+            };
+            let drawn =
+                paint_inline_with_context(body.as_bytes(), &term, LIMITS, paint, None, Some(&FACE))
+                    .unwrap();
+            assert_eq!(drawn.picture.bgra[..4], expected);
+        }
     }
 
     /// `currentColor` is the color it is painted with, each channel and

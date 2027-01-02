@@ -101,7 +101,10 @@ to `PathBuf`, handles file I/O and owns the display connection.
   `pinned_in` takes one reservation policy for hex decoding, indexing
   and bitmap storage. `pinned` allows unlimited attempts. On storage
   refusal the error string is empty. Provenance and licences stay in
-  `td-widgets/assets`.
+  `td-widgets/assets`. `ASCII_BITMAPS` holds the 95 printable ASCII
+  glyphs in order as 8 by 16 cells, most significant bit at the left.
+  It reads only the pinned PSF2's initial glyphs at compile time. A
+  test compares every row with the validated Unicode index.
 - `wire` is the shared Wayland framing codec. `take_in` admits
   a complete payload before draining the input. On refusal the stream
   remains unchanged and the error string is empty. `Cursor::string_ref`

@@ -83,6 +83,7 @@ pub mod face_file;
 pub use td_widgets::filter;
 pub use td_widgets::finder;
 pub use td_widgets::font;
+pub use td_widgets::ASCII_BITMAPS;
 pub mod hint;
 pub use td_draw::links;
 pub use td_keyboard::{keyboard, repeat, xkb};
