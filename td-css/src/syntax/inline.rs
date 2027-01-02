@@ -504,6 +504,26 @@ impl crate::ComputedStyle {
         }
     }
 
+    /// CSS Overflow §3.1. Serialize the computed axes, x first.
+    pub fn write_overflow(&self, out: &mut BudgetString) -> Result<(), Error> {
+        use crate::{
+            ComputedValue::Keyword,
+            Property::{OverflowX, OverflowY},
+        };
+        out.clear();
+        let (Some(Keyword(x)), Some(Keyword(y))) = (self.get(OverflowX), self.get(OverflowY))
+        else {
+            return Err(Error::InvalidContext);
+        };
+        let mut writer = Writer(out);
+        writer.emit(x)?;
+        if x != y {
+            writer.emit(" ")?;
+            writer.emit(y)?;
+        }
+        Ok(())
+    }
+
     pub fn write_custom_property(&self, name: &str, out: &mut BudgetString) -> Result<(), Error> {
         out.clear();
         if name.len() <= MAX_TOKEN_BYTES {

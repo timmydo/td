@@ -2563,7 +2563,9 @@ Indices enumerate td-css longhands in roster order. Custom properties
 can be read by exact name. The other property names fold ASCII case.
 See td-css/DESIGN.md §6 for serialization and omissions. A supplied
 width and height follow box-sizing. Used padding and margin are in
-CSS pixels. Priorities, shorthands and cssText return empty strings.
+CSS pixels. The overflow shorthand reads both computed axes, returning
+one keyword when they agree. Priorities, other shorthands and cssText
+return empty strings.
 Mutation attempts through setters and mutating methods throw
 NoModificationAllowedError.
 

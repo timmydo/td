@@ -517,16 +517,26 @@ fn font_shorthand_resets_optional_parts_and_handles_pending_tokens() {
 }
 #[test]
 fn overflow_pair_computation_and_display_blockification() {
-    for (input, x, y) in [
-        ("overflow:hidden", "hidden", "hidden"),
-        ("overflow:visible scroll", "auto", "scroll"),
-        ("overflow:clip auto", "hidden", "auto"),
-        ("overflow:visible clip", "visible", "clip"),
-        ("overflow:scroll;overflow-x:visible", "auto", "scroll"),
+    let mut out = td_alloc::BudgetString::new(&crate::memory().unwrap()).unwrap();
+    for (input, x, y, shorthand) in [
+        ("", "visible", "visible", "visible"),
+        ("overflow:hidden", "hidden", "hidden", "hidden"),
+        ("overflow:visible scroll", "auto", "scroll", "auto scroll"),
+        ("overflow:clip auto", "hidden", "auto", "hidden auto"),
+        ("overflow:visible clip", "visible", "clip", "visible clip"),
+        (
+            "overflow:scroll;overflow-x:visible",
+            "auto",
+            "scroll",
+            "auto scroll",
+        ),
+        ("overflow:visible auto", "auto", "auto", "auto"),
     ] {
         let s = child(input);
         assert_eq!(s.get(OverflowX), Some(&ComputedValue::Keyword(x)));
         assert_eq!(s.get(OverflowY), Some(&ComputedValue::Keyword(y)));
+        s.write_overflow(&mut out).unwrap();
+        assert_eq!(out.as_str(), shorthand);
     }
     for (input, display) in [
         ("float:left", "block"),

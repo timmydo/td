@@ -271,6 +271,7 @@ impl Dom {
             return Err(BAD.into());
         };
         let mut property = None;
+        let mut overflow = false;
         if get {
             let name = call.text(3)?;
             let units = name.len().min(MAX_TOKEN_BYTES);
@@ -282,8 +283,9 @@ impl Dom {
             }
             if !self.attribute_name.starts_with("--") {
                 call.charge(Property::ALL.len() as u32);
+                overflow = self.attribute_name.eq_ignore_ascii_case("overflow");
                 property = Property::longhand(&self.attribute_name);
-                if property.is_none() {
+                if !overflow && property.is_none() {
                     return Ok(Some(Reply::Text("")));
                 }
             }
@@ -334,7 +336,9 @@ impl Dom {
             check(host)?;
             return Ok(Some(result));
         }
-        let result = if let Some(p) = property {
+        let result = if overflow {
+            value.style.write_overflow(&mut self.scratch)
+        } else if let Some(p) = property {
             value
                 .style
                 .write_property(p, value.length(p), &mut self.scratch)

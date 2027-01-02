@@ -1517,7 +1517,10 @@ Callers discard partial output on refusal.
 `Property::longhand` resolves physical and logical longhands and legacy
 grid gap aliases case-insensitively. A caller reading the cascade can
 supply a BudgetString to
-`ComputedStyle::write_property` for one longhand. The caller can
+`ComputedStyle::write_property` for one longhand.
+`ComputedStyle::write_overflow` writes the shorthand into the same sort
+of buffer, one keyword for equal computed axes or both in x/y order.
+For a longhand the caller can
 supply an already resolved length in CSS px where layout determines
 the used value. This length must be finite with magnitude at most
 u32::MAX. `syntax::write_pixels` writes that length directly with the

@@ -571,6 +571,36 @@ fn computed_styles_are_live_read_only_and_use_resolved_lengths() {
 }
 
 #[test]
+fn computed_overflow_finds_the_clipping_parent_of_a_floating_menu() {
+    let mut host = Layout::default();
+    let page = start(
+        &mut host,
+        r#"<body>
+        <div id=clip style="overflow:auto"><div style="position:relative">
+        <ul id=menu></ul></div></div>
+        <script>
+        const menu=document.getElementById("menu"), clip=document.getElementById("clip");
+        let parent=menu.parentElement;
+        while(parent && getComputedStyle(parent).overflow==="visible")
+            parent=parent.parentElement;
+        if(parent!==clip) throw 1;
+        const s=getComputedStyle(clip);
+        if(s.overflow!=="auto" || s.getPropertyValue("OVERFLOW")!=="auto" ||
+           s.getPropertyPriority("overflow")!=="" || Array.from(s).includes("overflow")) throw 2;
+        clip.style.overflow="visible hidden";
+        if(s.overflow!=="auto hidden" || s.overflowX!=="auto" ||
+           s.overflowY!=="hidden") throw 3;
+        clip.style.overflow="clip visible";
+        if(s.getPropertyValue("overflow")!=="clip visible") throw 4;
+        clip.style.display="none";
+        if(s.overflow!=="") throw 5;
+        </script>"#,
+    )
+    .unwrap();
+    assert_eq!(page.errors(), 0);
+}
+
+#[test]
 fn computed_view_keeps_just_its_detached_element_alive() {
     let budget = Budget::new(32 << 20).unwrap();
     let limits = ParseLimits::default();
