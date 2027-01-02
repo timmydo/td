@@ -837,6 +837,23 @@ fn measures_use_marks_clock_and_options_and_share_the_timeline() {
 }
 
 #[test]
+fn clearing_resource_timings_preserves_marks_and_measures() {
+    let mut p = page("", false);
+    run(
+        &mut p,
+        r#"
+        const p = performance;
+        const start = p.mark("start"), elapsed = p.measure("elapsed", "start");
+        if(p.clearResourceTimings()!==undefined || p.getEntriesByType("resource").length!==0 ||
+           p.getEntriesByName("start")[0]!==start || p.getEntriesByName("elapsed")[0]!==elapsed)
+            throw 1;
+        try { p.clearResourceTimings.call({}); throw 2 }
+        catch(e) { if(!(e instanceof TypeError)) throw e }
+    "#,
+    );
+}
+
+#[test]
 fn invalid_measures_never_publish_an_entry() {
     let mut p = page("", false);
     run(

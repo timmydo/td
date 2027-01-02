@@ -264,12 +264,14 @@ fn chart_presentation_is_writable_only_with_the_svg_spelling() {
         attrs(svg,{focusable:"false",version:"1.1",xmlns:ns,display:"block",overflow:"hidden",tabindex:"-1"});
         attrs(document.createElementNS(ns,"text"),{"text-anchor":"middle","text-align":"center",
             "transform-origin":"12 24",visibility:"visible",dx:"2",dy:"3"});
+        attrs(document.createElementNS(ns,"circle"),{"vector-effect":"non-scaling-stroke"});
         attrs(document.createElementNS(ns,"g"),{"clip-rule":"evenodd","clip-path":"url(#box)",filter:"url(#shadow)"});
         attrs(document.createElementNS(ns,"clipPath"),{clipPathUnits:"userSpaceOnUse"});
         attrs(document.createElementNS(ns,"filter"),{filterUnits:"userSpaceOnUse"});
         attrs(document.createElementNS(ns,"feDropShadow"),{stdDeviation:"3","flood-color":"blue","flood-opacity":"0.3"});
         for(const [el,name] of [[svg,"onload"],[svg,"onclick"],[svg,"href"],[svg,"xlink:href"],
-            [svg,"src"],[svg,"clippathunits"],[svg,"filterunits"],[svg,"stddeviation"],[document.getElementById("m"),"display"]]){
+            [svg,"src"],[svg,"vectorEffect"],[document.getElementById("m"),"vector-effect"],
+            [svg,"clippathunits"],[svg,"filterunits"],[svg,"stddeviation"],[document.getElementById("m"),"display"]]){
             try{el.setAttribute(name,"no");throw name}catch(e){if(!(e instanceof TypeError))throw e}
             if(el.hasAttribute(name))throw name;
         }

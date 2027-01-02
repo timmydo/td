@@ -716,6 +716,7 @@ impl Dom {
                             | "stroke-opacity"
                             | "stroke-dasharray"
                             | "stroke-dashoffset"
+                            | "vector-effect"
                             | "offset"
                             | "stop-color"
                             | "stop-opacity"

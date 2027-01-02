@@ -595,6 +595,8 @@ detail before publishing an entry. getEntries, getEntriesByType and
 getEntriesByName return fresh arrays in start time order, stable on
 ties. clearMarks and clearMeasures drop only entries of their own type,
 optionally by name. There are no resource or navigation timing entries.
+clearResourceTimings checks its receiver and returns undefined, leaving
+the user timing entries intact.
 
 ## Navigator and randomness
 
@@ -1665,9 +1667,9 @@ The normal mutation budgets cover geometry, transform, viewBox,
 paint and gradient stops, visibility and clipping, and the text,
 filter and root attributes listed in `dom/nodes.rs`. Their names
 are case-sensitive. The painter resolves only same-drawing fragment
-references. Text and filter attributes round trip in the DOM even
-where the painter ignores them (td-svg/DESIGN.md §§6, 8). No write
-grants a fetch, a link target or an event handler.
+references. Text and filter attributes and vector-effect round trip in
+the DOM even where the painter ignores them (td-svg/DESIGN.md §§6, 8).
+No write grants a fetch, a link target or an event handler.
 Node navigation exposes parentNode, parentElement, firstChild,
 lastChild, previousSibling and nextSibling, with element-only siblings
 and first and last element children. Script can inspect nodeType,

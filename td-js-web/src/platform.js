@@ -327,6 +327,7 @@
         },
         clearMarks(name=undefined){timing(this);clearTimes("mark",name);},
         clearMeasures(name=undefined){timing(this);clearTimes("measure",name);},
+        clearResourceTimings(){timing(this);},
         getEntries(){timing(this);return entries();},
         getEntriesByName(name,type=undefined){
             timing(this);
