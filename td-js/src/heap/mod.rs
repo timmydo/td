@@ -386,7 +386,10 @@ impl Heap {
         // After a large burst we still sweep all arenas and can have
         // wide payloads. Keep headroom proportional to that cost too.
         let room = live.max(used / 4);
-        let room = if used >= self.budget.limit() / 2 {
+        let limit = self.budget.limit();
+        let room = if used >= limit - limit / 4 {
+            room / 4
+        } else if used >= limit / 2 {
             room / 2
         } else {
             room

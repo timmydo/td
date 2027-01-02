@@ -603,8 +603,9 @@ starts when either of two measures has grown by its headroom.
   `MIN_HEADROOM`, whichever is larger.
 - For occupied arena bytes, take the larger of the previous count
   and a quarter of the previous budget use. Halve that growth allowance
-  if at least half the budget was in use. In either case allow at least
-  `MIN_HEADROOM` of growth.
+  at half the budget and halve it again at three quarters, leaving
+  room for other allocations as the arenas fill. Always allow at
+  least `MIN_HEADROOM` of growth.
   The five traced arenas count each live slot at its storage size.
   Reusing a free slot changes this count without a new budget charge.
   The quarter floor spaces out sweeps after a large burst and when

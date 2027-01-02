@@ -894,15 +894,24 @@ fn large_arena_growth_does_not_need_a_second_full_copy() {
 
 #[test]
 fn a_half_full_heap_collects_before_doubling_the_live_slots() {
+    assert_collects_under_pressure(4096, 2);
+}
+
+#[test]
+fn a_three_quarters_full_heap_collects_before_half_as_many_more_slots() {
+    assert_collects_under_pressure(8192, 3);
+}
+
+fn assert_collects_under_pressure(live: u32, quarters: usize) {
     let b = Budget::new(8 << 20).unwrap();
     let mut h = heap_with(&b, false);
     h.set_gc_threshold(usize::MAX);
     let mut head = None;
-    for _ in 0..4096 {
+    for _ in 0..live {
         head = Some(h.alloc_object(head).unwrap());
     }
     h.push_register(head.unwrap().into()).unwrap();
-    let _payload = b.charge(b.limit() / 2 - b.used()).unwrap();
+    let _payload = b.charge(b.limit() / 4 * quarters - b.used()).unwrap();
     h.collect().unwrap();
     let before = h.stats();
     for _ in 0..3072 {
@@ -910,7 +919,7 @@ fn a_half_full_heap_collects_before_doubling_the_live_slots() {
     }
     assert!(h.stats().collections > before.collections);
     assert_eq!(h.stats().refusals, before.refusals);
-    assert!(h.counts().objects >= 4096);
+    assert!(h.counts().objects >= live);
     h.verify().unwrap();
 }
 
