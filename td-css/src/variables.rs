@@ -165,9 +165,10 @@ impl Budget {
 
     /// Expand an already parsed value using the computed map. An invalid
     /// reference invalidates the whole value, including unused fallbacks.
+    /// A missing map supplies no names but still permits fallbacks.
     pub fn resolve(
         &mut self,
-        custom: &CustomProperties,
+        custom: Option<&CustomProperties>,
         values: &[Component],
     ) -> Result<Substitution, Error> {
         match self.inspect(values)? {
@@ -622,15 +623,10 @@ impl<'a> Resolver<'a> {
 
 pub(crate) fn substitute(
     values: &[Component],
-    custom: &CustomProperties,
+    custom: Option<&CustomProperties>,
     budget: &mut Budget,
 ) -> Result<Option<BudgetVec<Component>>, Error> {
-    expand(values, 0, budget, &|key| {
-        custom
-            .entries
-            .get(key)
-            .and_then(|entry| entry.value.as_ref().map(|tokens| &***tokens))
-    })
+    expand(values, 0, budget, &|key| custom?.get(key))
 }
 fn copy_values(
     values: &[Component],
@@ -865,7 +861,7 @@ mod entry_tests {
             let input = parse_components(text).unwrap();
             let got = Budget::limited(&memory, usize::MAX)
                 .unwrap()
-                .resolve(&custom, input.value())
+                .resolve(Some(&custom), input.value())
                 .unwrap();
             let expected = expected.map(|s| parse_components(s).unwrap());
             assert_eq!(
@@ -882,15 +878,45 @@ mod entry_tests {
         let input = parse_components("var(--big)").unwrap();
         let mut work = Budget::limited(&memory, usize::MAX).unwrap();
         assert!(matches!(
-            work.resolve(&custom, input.value()).unwrap(),
+            work.resolve(Some(&custom), input.value()).unwrap(),
             super::Substitution::Tokens(_)
         ));
         assert!(work.spent() >= 16);
         let mut limited = Budget::limited(&memory, work.spent() - 1).unwrap();
         assert!(matches!(
-            limited.resolve(&custom, input.value()),
+            limited.resolve(Some(&custom), input.value()),
             Err(crate::Error::Limit("MAX_SUBSTITUTION_WORK"))
         ));
+    }
+
+    #[test]
+    fn overlay_charges_for_merging_the_parent_only_with_a_winner() {
+        use crate::syntax::parse_declarations;
+        let memory = crate::memory().unwrap();
+        let declarations = parse_declarations("--a:blue;--b:red").unwrap();
+        let parent = super::Budget::limited(&memory, usize::MAX)
+            .unwrap()
+            .overlay(None, declarations.value())
+            .unwrap();
+        let merge = parent.bytes + parent.entries.len();
+        for (changes, extra) in [("--c:lime", merge), ("--c:var(invalid)", 0), ("", 0)] {
+            let declarations = parse_declarations(changes).unwrap();
+            let mut own = super::Budget::limited(&memory, usize::MAX).unwrap();
+            own.overlay(None, declarations.value()).unwrap();
+            let total = own.spent() + extra;
+            let mut exact = super::Budget::limited(&memory, total).unwrap();
+            let result = exact.overlay(Some(&parent), declarations.value()).unwrap();
+            assert_eq!(exact.spent(), total);
+            assert!(result.get("--a").is_some());
+            if extra != 0 {
+                let mut short = super::Budget::limited(&memory, total - 1).unwrap();
+                assert!(matches!(
+                    short.overlay(Some(&parent), declarations.value()),
+                    Err(crate::Error::Limit("MAX_SUBSTITUTION_WORK"))
+                ));
+                assert_eq!(short.spent(), total);
+            }
+        }
     }
 
     #[test]
@@ -903,7 +929,7 @@ mod entry_tests {
             let mut budget = super::Budget::limited(&memory, 64).unwrap();
             assert!(
                 matches!(
-                    budget.resolve(&custom, input.value()),
+                    budget.resolve(Some(&custom), input.value()),
                     Err(crate::Error::Limit("MAX_SUBSTITUTION_WORK"))
                 ),
                 "{end}"

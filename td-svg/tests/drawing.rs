@@ -868,6 +868,45 @@ fn defined_tokens_spend_the_inline_readers_work() {
 }
 
 #[test]
+fn standalone_paint_resolves_fallbacks_without_a_palette() {
+    for style in [
+        "",
+        ":root {--: 1}",
+        ":root {--bad:var(invalid)}",
+        ":root {--a:blue}",
+    ] {
+        let markup = svg(&format!(
+            "<style>{style}</style>\
+            <rect width='2' height='2' fill='var(--none,blue)'/>\
+            <rect width='1' height='1' fill='var(--none,color-mix(in srgb,red 50%,transparent))'/>"
+        ));
+        let drawing = parse(&markup, &budget(), Options::default()).unwrap();
+        let rects = shapes(&drawing);
+        assert_eq!(fill_color(&rects[0]), Some(BLUE), "{style}");
+        assert_eq!(
+            fill_color(&rects[1]),
+            Some(Rgba { alpha: 128, ..RED }),
+            "{style}"
+        );
+    }
+}
+
+#[test]
+fn unchanged_quoted_servers_and_substituted_servers_are_distinct() {
+    let markup = svg(r##"<style>:root {--empty:;}</style>
+        <linearGradient id='g'><stop stop-color='blue'/><stop offset='1' stop-color='red'/></linearGradient>
+        <g fill='red'>
+        <rect width='3' height='3' fill='url("#g")'/>
+        <rect width='3' height='3' fill='url("#g" var(--empty))'/>
+        </g>"##);
+    let drawing = parse(&markup, &budget(), Options::default()).unwrap();
+    let rects = shapes(&drawing);
+    let (_, stops) = gradient_of(&drawing, &rects[0]);
+    assert_eq!(stops[0].color, BLUE);
+    assert_eq!(fill_color(&rects[1]), Some(RED));
+}
+
+#[test]
 fn root_palette_uses_local_priority_and_fallbacks_within_one_drawing() {
     let markup=svg("<style>:root {--a: blue!important;--b:var(--a);--bad:var(--bad)}\
                     @supports (color: red){:root {--a:red!important}}\
@@ -929,9 +968,10 @@ fn only_inline_colors_can_use_the_pages_variable_context() {
     assert!(matches!(parse(false, work-1), (Err(Error::Limit(Limit::Work)), n) if n==work-1));
     let standalone = parse(true, MAX_WORK).0.unwrap();
     let rects = shapes(&standalone);
-    assert_ne!(fill_color(&rects[0]), Some(RED));
-    assert!(rects[0].stroke.is_none());
-    assert!(rects[3].fill.is_some());
+    assert_eq!(fill_color(&rects[0]), Some(BLUE));
+    assert_eq!(rects[0].stroke.unwrap().paint, Paint::Color(BLUE));
+    assert_eq!(fill_color(&rects[2]), Some(BLUE));
+    assert!(rects[3].fill.is_none());
 }
 
 /// Inline into a box, the box is the root's viewport: a `100%` rect is

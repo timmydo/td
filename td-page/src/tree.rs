@@ -2436,6 +2436,53 @@ pub(crate) mod tests {
         assert_eq!(read_as(&read, root), was, "{}", out.as_str());
     }
 
+    #[test]
+    fn inserted_html_style_writes_only_direct_text_outside_integration_points() {
+        use td_html::document::mutable::{Fuel, MutableDocument};
+        let memory = Budget::new(4 << 20).unwrap();
+        for tag in ["g", "title", "desc", "foreignObject"] {
+            let markup = format!(
+                r#"<style type="text/css" media="screen">a&lt;&b</style><span>ignored</span><svg><{tag}></{tag}></svg>"#
+            );
+            let doc = td_html::document::parse(&markup).unwrap();
+            let find = |name: &str| {
+                doc.nodes()
+                    .find(|(_, n)| n.element().is_some_and(|e| e.name.as_str() == name))
+                    .unwrap()
+                    .0
+            };
+            let (svg, container, style, span) =
+                (find("svg"), find(tag), find("style"), find("span"));
+            let mut live = MutableDocument::new(doc, Default::default()).unwrap();
+            let mut fuel = Fuel::new(100000);
+            live.append_child(container, style, &mut fuel).unwrap();
+            live.append_child(style, span, &mut fuel).unwrap();
+            let text = live.create_text("<c>", &mut fuel).unwrap();
+            live.append_child(style, text, &mut fuel).unwrap();
+            let tree = Tree::from_snapshot(live.snapshot(&memory).unwrap(), &memory).unwrap();
+            let mut out = BudgetString::new(&memory).unwrap();
+            tree.svg_markup(svg, &mut out, 4096).unwrap();
+            if tag == "g" {
+                assert_eq!(
+                    out.as_str(),
+                    r#"<svg><g><style type="text/css" media="screen">a&amp;lt;&amp;b&lt;c></style></g></svg>"#
+                );
+                // svg, g, style, two text nodes and the skipped span.
+                let needed = out.len() + 6;
+                out.truncate(0);
+                assert_eq!(
+                    tree.svg_markup(svg, &mut out, needed - 1),
+                    Err(MarkupRefused::Past)
+                );
+                assert!(out.is_empty());
+                tree.svg_markup(svg, &mut out, needed).unwrap();
+            } else {
+                assert!(!out.as_str().contains("style"), "{tag}");
+                assert!(!out.as_str().contains("ignored"), "{tag}");
+            }
+        }
+    }
+
     /// What the bound and refusal tests' `out` holds before each call.
     const BEFORE: &str = "held;";
 

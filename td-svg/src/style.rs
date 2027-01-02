@@ -550,36 +550,33 @@ pub(crate) fn declare(
 ) -> Result<Option<Value>, Error> {
     reader.work.charge(value.len().saturating_add(1))?;
     let value = trimmed(value);
-    if let Some(properties) = reader.properties.filter(|_| {
-        matches!(
-            property,
-            Property::Fill | Property::Stroke | Property::Color | Property::StopColor
-        )
-    }) {
-        if matches!(value, [Component::Function { .. }]) {
-            use td_css::variables::Substitution;
-            let mut budget = td_css::variables::Budget::limited(reader.memory, reader.work.left())
-                .map_err(css)?;
-            let result = budget.resolve(properties, value);
-            reader.work.charge(budget.spent())?;
-            match result.map_err(css)? {
-                Substitution::Unchanged => (),
-                Substitution::Invalid => return Ok(None),
-                Substitution::Tokens(tokens) => {
-                    let resolved = trimmed(&tokens);
-                    // The embedding style can supply a color, never a paint server.
-                    let paint = matches!(property, Property::Fill | Property::Stroke);
-                    if paint && keyword(resolved).is_some_and(|s| s.eq_ignore_ascii_case("none")) {
-                        return Ok(Some(Value::Paint(PaintSpec::None)));
-                    }
-                    return Ok(color(resolved)?.map(|c| {
-                        if paint {
-                            Value::Paint(PaintSpec::Color(c))
-                        } else {
-                            Value::Color(c)
-                        }
-                    }));
+    if matches!(
+        property,
+        Property::Fill | Property::Stroke | Property::Color | Property::StopColor
+    ) && matches!(value, [Component::Function { .. }])
+    {
+        use td_css::variables::Substitution;
+        let mut budget =
+            td_css::variables::Budget::limited(reader.memory, reader.work.left()).map_err(css)?;
+        let result = budget.resolve(reader.properties, value);
+        reader.work.charge(budget.spent())?;
+        match result.map_err(css)? {
+            Substitution::Unchanged => (),
+            Substitution::Invalid => return Ok(None),
+            Substitution::Tokens(tokens) => {
+                let resolved = trimmed(&tokens);
+                // The embedding style can supply a color, never a paint server.
+                let paint = matches!(property, Property::Fill | Property::Stroke);
+                if paint && keyword(resolved).is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+                    return Ok(Some(Value::Paint(PaintSpec::None)));
                 }
+                return Ok(color(resolved)?.map(|c| {
+                    if paint {
+                        Value::Paint(PaintSpec::Color(c))
+                    } else {
+                        Value::Color(c)
+                    }
+                }));
             }
         }
     }

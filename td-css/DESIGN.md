@@ -400,7 +400,9 @@ takes its memory and work allowances. `overlay` applies equal-specificity
 custom declarations in importance and source order, reusing the cascade's
 winner selection and cycle resolution. `resolve` expands token references
 in a parsed value, distinguishing unchanged and invalid values from
-substituted tokens. The consumer charges the original syntax and
+substituted tokens. An absent map makes every name missing, so
+references can still use their fallbacks. The consumer charges
+the original syntax and
 supplies the property grammar.
 
 `spent` includes the step that exceeds the allowance. Argument and

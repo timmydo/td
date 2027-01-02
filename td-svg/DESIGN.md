@@ -450,7 +450,8 @@ computed custom properties of the root's page box. An image ignores
 that map. In either case, custom declarations in a plain `:root` rule
 of the drawing's own sheets supply its local palette. They follow
 importance and source order, with cycles and fallbacks resolved by
-td-css. The palette stays in this drawing. No other selector or
+td-css. Even with no palette or page map, references can use their
+fallbacks. The palette stays in this drawing. No other selector or
 individual element sets variables inside a drawing.
 
 `color`, `fill`, `stroke` and `stop-color` may use `var()` alone

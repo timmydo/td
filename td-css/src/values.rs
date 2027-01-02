@@ -1558,7 +1558,7 @@ pub(crate) fn resolve_pending(
     let Specified::Pending(pending) = value else {
         return Ok(None);
     };
-    let Some(tokens) = variables::substitute(&pending.tokens, custom, budget)? else {
+    let Some(tokens) = variables::substitute(&pending.tokens, Some(custom), budget)? else {
         return Ok(Some(Specified::Unset));
     };
     let areas = matches!(
