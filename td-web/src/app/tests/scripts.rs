@@ -133,6 +133,37 @@ fn inline_svg_palettes_mix_colors_without_leaking_into_the_page() {
 }
 
 #[test]
+fn an_svg_image_paints_shapes_without_the_inline_label_face() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        concat!(
+            r#"<body style="margin:0"><img style="display:block" src="data:image/svg+xml,"#,
+            "%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='8'%20height='16'%3E",
+            "%3Crect%20width='8'%20height='16'%20fill='lime'/%3E",
+            "%3Ctext%20font-size='16'%20y='13'%20fill='blue'%3EA%3C/text%3E%3C/svg%3E",
+            r#"">"#,
+        ),
+    );
+    pictured(&mut app);
+    let nodes = picture_nodes(&app);
+    assert_eq!(nodes.len(), 1);
+    let pixels = window_pixels(&mut app);
+    let (x, y) = picture_point(&app, nodes[0]);
+    for row in 0..16 {
+        for column in 0..8 {
+            assert_eq!(
+                pixel(&app, &pixels, (x + column - 4, y + row - 8)),
+                [0, 255, 0, 255],
+                "{column},{row}"
+            );
+        }
+    }
+    assert_eq!(table.urls(), [HERE]);
+}
+
+#[test]
 fn inline_chart_labels_paint_and_update_the_measured_run() {
     let (mut app, table) = visit(
         true,

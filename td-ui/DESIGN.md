@@ -101,7 +101,8 @@ to `PathBuf`, handles file I/O and owns the display connection.
   `pinned_in` takes one reservation policy for hex decoding, indexing
   and bitmap storage. `pinned` allows unlimited attempts. On storage
   refusal the error string is empty. Provenance and licences stay in
-  `td-widgets/assets`. `ASCII_BITMAPS` holds the 95 printable ASCII
+  `td-widgets/assets`.
+- `td_ui::ASCII_BITMAPS` holds the 95 printable ASCII
   glyphs in order as 8 by 16 cells, most significant bit at the left.
   It reads only the pinned PSF2's initial glyphs at compile time. A
   test compares every row with the validated Unicode index.

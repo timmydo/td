@@ -104,7 +104,7 @@ pub(crate) fn paint_inline_into(
         LIMITS,
         paint,
         drawn.and_then(|s| s.properties.as_ref()),
-        Some(&td_ui::ASCII_BITMAPS),
+        drawn.map(|_| &td_ui::ASCII_BITMAPS),
     )
 }
 
