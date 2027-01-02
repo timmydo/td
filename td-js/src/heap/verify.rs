@@ -244,7 +244,7 @@ impl Heap {
             if !object.waiting.empty() {
                 return fail("pending object ephemeron", index);
             }
-            let over = object.overflow.as_ref().map_or(0, |v| v.len());
+            let over = object.overflow().map_or(0, |v| v.len());
             if over != (object.len as usize).saturating_sub(INLINE_SLOTS) {
                 return fail("overflow length", index);
             }
@@ -262,7 +262,7 @@ impl Heap {
             }
             self.verify_class(&object.class, index)?;
             match &object.props {
-                Props::Shaped(s) => {
+                Props::Shaped(s, _) => {
                     self.live_edge(Edge::Shape(*s), "object shape", index)?;
                     let count = self.shapes.get(s.0).map_or(u32::MAX, |s| s.count);
                     if count != object.len {

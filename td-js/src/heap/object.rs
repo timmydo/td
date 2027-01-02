@@ -272,10 +272,11 @@ pub(crate) struct Dict {
     /// entry keeps its slot until the table is rebuilt.
     pub(crate) index: BudgetVec<u32>,
     pub(crate) live: u32,
+    overflow: Option<BudgetVec<Value>>,
 }
 
 pub(crate) enum Props {
-    Shaped(ShapeRef),
+    Shaped(ShapeRef, Option<BudgetVec<Value>>),
     Dict(BudgetBox<Dict>),
 }
 
@@ -289,8 +290,6 @@ pub struct Object {
     /// entries, deleted ones included.
     pub(crate) len: u32,
     pub(crate) inline: [Value; INLINE_SLOTS],
-    /// Slots past the inline ones; its length is `len - INLINE_SLOTS`.
-    pub(crate) overflow: Option<BudgetVec<Value>>,
     /// [[Extensible]] (§10.1.3): whether properties may be added.
     pub(crate) extensible: bool,
     /// An array whose `length` is not writable.
@@ -375,11 +374,26 @@ pub struct Env {
 }
 
 impl Object {
+    /// Slots past the inline ones, moved into the dictionary on conversion.
+    pub(super) fn overflow(&self) -> Option<&BudgetVec<Value>> {
+        match &self.props {
+            Props::Shaped(_, over) => over.as_ref(),
+            Props::Dict(dict) => dict.overflow.as_ref(),
+        }
+    }
+
+    fn overflow_mut(&mut self) -> &mut Option<BudgetVec<Value>> {
+        match &mut self.props {
+            Props::Shaped(_, over) => over,
+            Props::Dict(dict) => &mut dict.overflow,
+        }
+    }
+
     pub(crate) fn slot(&self, index: u32) -> Option<Value> {
         let index = index as usize;
         match index.checked_sub(INLINE_SLOTS) {
             None => self.inline.get(index).copied(),
-            Some(over) => self.overflow.as_ref()?.get(over).copied(),
+            Some(over) => self.overflow()?.get(over).copied(),
         }
     }
 
@@ -387,7 +401,7 @@ impl Object {
         let index = index as usize;
         match index.checked_sub(INLINE_SLOTS) {
             None => self.inline.get_mut(index),
-            Some(over) => self.overflow.as_mut()?.get_mut(over),
+            Some(over) => self.overflow_mut().as_mut()?.get_mut(over),
         }
     }
 
@@ -397,13 +411,13 @@ impl Object {
         let Some(over) = need.checked_sub(INLINE_SLOTS).filter(|&n| n > 0) else {
             return Ok(());
         };
-        match &mut self.overflow {
+        match self.overflow_mut() {
             Some(v) => {
                 if over > v.capacity() {
                     v.try_reserve(over.saturating_sub(v.len()))?;
                 }
             }
-            None => self.overflow = Some(BudgetVec::with_capacity(budget, 4)?),
+            slot @ None => *slot = Some(BudgetVec::with_capacity(budget, 4)?),
         }
         Ok(())
     }
@@ -416,7 +430,7 @@ impl Object {
         if (index as usize) < INLINE_SLOTS {
             *self.inline.get_mut(index as usize).ok_or(Fault::Corrupt)? = value;
         } else {
-            let over = self.overflow.as_mut().ok_or(Fault::Corrupt)?;
+            let over = self.overflow_mut().as_mut().ok_or(Fault::Corrupt)?;
             over.push_within_capacity(value)
                 .map_err(|_| Fault::Corrupt)?;
         }
@@ -525,12 +539,11 @@ impl Heap {
         Object {
             waiting: Default::default(),
             private: None,
-            props: Props::Shaped(self.root_shape),
+            props: Props::Shaped(self.root_shape, None),
             proto,
             class,
             len: 0,
             inline: [Value::UNDEFINED; INLINE_SLOTS],
-            overflow: None,
             extensible: true,
             fixed_length: false,
         }
@@ -762,7 +775,7 @@ impl Heap {
         key: PropertyKey,
     ) -> Result<Option<(u32, Attrs)>, Termination> {
         match &object.props {
-            Props::Shaped(top) => {
+            Props::Shaped(top, _) => {
                 let mut at = *top;
                 // A chain is at most MAX_SHAPE_PROPERTIES long, plus its root.
                 for _ in 0..=MAX_SHAPE_PROPERTIES {
@@ -801,7 +814,7 @@ impl Heap {
             return Ok(None);
         };
         let object = self.obj(r)?;
-        let (Class::Ordinary, Props::Shaped(shape)) = (&object.class, &object.props) else {
+        let (Class::Ordinary, Props::Shaped(shape, _)) = (&object.class, &object.props) else {
             return Ok(None);
         };
         let hash = property_hash(*shape, name.raw().index());
@@ -869,7 +882,7 @@ impl Heap {
     pub fn property_count(&self, r: ObjRef) -> Result<u32, Termination> {
         let object = self.obj(r)?;
         Ok(match &object.props {
-            Props::Shaped(_) => object.len,
+            Props::Shaped(..) => object.len,
             Props::Dict(dict) => dict.live,
         })
     }
@@ -901,7 +914,7 @@ impl Heap {
         let object = self.obj(r)?;
         let base = out.len();
         match &object.props {
-            Props::Shaped(top) => {
+            Props::Shaped(top, _) => {
                 out.try_reserve(object.len as usize)?;
                 let mut at = Some(*top);
                 for _ in 0..=MAX_SHAPE_PROPERTIES {
@@ -992,7 +1005,7 @@ impl Heap {
         }
         let object = self.obj(r)?;
         match object.props {
-            Props::Shaped(_) if object.len < MAX_SHAPE_PROPERTIES => {
+            Props::Shaped(..) if object.len < MAX_SHAPE_PROPERTIES => {
                 self.add_shaped(r, key, value, attrs)
             }
             _ => {
@@ -1013,7 +1026,7 @@ impl Heap {
             let object = h.objects.get_mut(r.0).ok_or(Fault::StaleHandle)?;
             object.reserve_slot(&h.budget)
         })?;
-        let Props::Shaped(parent) = self.obj(r)?.props else {
+        let Props::Shaped(parent, _) = self.obj(r)?.props else {
             return Err(Fault::Corrupt.into());
         };
         // A transition found is used before anything can collect it (it is
@@ -1033,7 +1046,10 @@ impl Heap {
         };
         let object = self.obj_mut(r)?;
         object.add_slot(value)?;
-        object.props = Props::Shaped(child);
+        let Props::Shaped(shape, _) = &mut object.props else {
+            return Err(Fault::Corrupt.into());
+        };
+        *shape = child;
         Ok(())
     }
 
@@ -1116,7 +1132,7 @@ impl Heap {
     /// Gives `r` its own dictionary, its properties in their order.
     fn make_dictionary(&mut self, r: ObjRef) -> Result<(), Termination> {
         let object = self.obj(r)?;
-        let Props::Shaped(top) = object.props else {
+        let Props::Shaped(top, _) = object.props else {
             return Ok(());
         };
         let len = object.len as usize;
@@ -1125,6 +1141,7 @@ impl Heap {
                 entries: BudgetVec::with_capacity(&h.budget, len.saturating_add(1))?,
                 index: BudgetVec::filled(&h.budget, index_size(len.saturating_add(1))?, 0)?,
                 live: 0,
+                overflow: None,
             };
             Ok(BudgetBox::new(&h.budget, dict)?)
         })?;
@@ -1155,7 +1172,9 @@ impl Heap {
         dict.live = u32::try_from(len).map_err(|_| Fault::CounterOverflow)?;
         let hash_key = self.hash_key;
         dict.reindex(|k| Self::key_hash(hash_key, k))?;
-        self.obj_mut(r)?.props = Props::Dict(dict);
+        let object = self.obj_mut(r)?;
+        dict.overflow = object.overflow_mut().take();
+        object.props = Props::Dict(dict);
         Ok(())
     }
 
@@ -1234,7 +1253,7 @@ impl Heap {
         for index in kept..object.len.min(INLINE_SLOTS as u32) {
             *object.slot_mut(index).ok_or(Fault::Corrupt)? = Value::UNDEFINED;
         }
-        if let Some(over) = object.overflow.as_mut() {
+        if let Some(over) = object.overflow_mut().as_mut() {
             over.truncate((kept as usize).saturating_sub(INLINE_SLOTS));
         }
         object.len = kept;
@@ -1479,12 +1498,12 @@ mod tests {
         let r = heap.alloc_object(None).unwrap();
         let object = heap.objects.get_mut(r.0).unwrap();
         object.len = u32::MAX;
-        object.overflow = Some(BudgetVec::with_capacity(&budget, 1).unwrap());
+        *object.overflow_mut() = Some(BudgetVec::with_capacity(&budget, 1).unwrap());
         assert_eq!(
             object.add_slot(Value::TRUE),
             Err(Fault::CounterOverflow.into())
         );
-        assert_eq!(object.overflow.as_ref().map(|o| o.len()), Some(0));
+        assert_eq!(object.overflow().map(|o| o.len()), Some(0));
         assert_eq!(object.len, u32::MAX);
     }
 }

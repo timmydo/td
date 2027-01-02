@@ -69,7 +69,7 @@ pub(crate) fn reachable(heap: &Heap) -> Counts {
             0 => {
                 let o = heap.objects.live_at(index).unwrap();
                 match &o.props {
-                    Props::Shaped(s) => stack.push(Edge::Shape(*s)),
+                    Props::Shaped(s, _) => stack.push(Edge::Shape(*s)),
                     Props::Dict(d) => stack.extend(
                         d.entries
                             .iter()
@@ -472,7 +472,7 @@ fn shapes_are_shared_and_weak() {
         objs.push(o);
     }
     let shape_of = |heap: &Heap, o: ObjRef| match heap.obj(o).unwrap().props {
-        Props::Shaped(s) => s,
+        Props::Shaped(s, _) => s,
         Props::Dict(_) => panic!("dictionary"),
     };
     let s0 = shape_of(&heap, objs[0]);
@@ -607,8 +607,40 @@ fn transitions_are_bounded() {
 }
 
 #[test]
+fn overflow_stays_reachable_across_a_refused_dictionary_then_retry() {
+    let b = budget();
+    let mut heap = heap_with(&b, false);
+    let scope = heap.open_scope().unwrap();
+    let owner = heap.alloc_object(None).unwrap();
+    heap.local(&scope, owner.into()).unwrap();
+    let first = key(&mut heap, "p0");
+    for i in 0..crate::heap::object::INLINE_SLOTS {
+        let k = key(&mut heap, &format!("p{i}"));
+        heap.define_own(owner, k, Value::TRUE, Attrs::DEFAULT)
+            .unwrap();
+    }
+    let extra = key(&mut heap, "extra");
+    let child = heap.alloc_object(None).unwrap();
+    heap.define_own(owner, extra, child.into(), Attrs::DEFAULT)
+        .unwrap();
+    let expected = Ok(Some((child.into(), Attrs::DEFAULT)));
+    heap.collect().unwrap();
+    let pressure = b.charge(b.limit() - b.used()).unwrap();
+    assert_eq!(heap.delete_own(owner, first), Err(Termination::OutOfMemory));
+    drop(pressure);
+    assert!(!heap.is_dictionary(owner).unwrap());
+    assert_exact(&mut heap);
+    assert_eq!(heap.get_own(owner, extra), expected);
+    assert_eq!(heap.delete_own(owner, first), Ok(true));
+    assert!(heap.is_dictionary(owner).unwrap());
+    assert_exact(&mut heap);
+    assert_eq!(heap.get_own(owner, extra), expected);
+    heap.close_scope(&scope).unwrap();
+}
+
+#[test]
 fn ordinary_objects_leave_room_for_their_live_roots() {
-    let b = Budget::new(3 << 20).unwrap();
+    let b = Budget::new(2560 << 10).unwrap();
     let mut heap = heap_with(&b, false);
     let scope = heap.open_scope().unwrap();
     for _ in 0..10_000 {
@@ -1354,7 +1386,7 @@ fn corruption_is_found_not_read_past() {
     heap.root(o.into()).unwrap();
     let k = key(&mut heap, "k");
     heap.define_own(o, k, Value::NULL, Attrs::DEFAULT).unwrap();
-    let Props::Shaped(top) = heap.objects.get(o.0).unwrap().props else {
+    let Props::Shaped(top, _) = heap.objects.get(o.0).unwrap().props else {
         panic!("shaped");
     };
     heap.shapes.get_mut(top.0).unwrap().parent = Some(top);
@@ -1387,7 +1419,7 @@ fn corruption_is_found_not_read_past() {
     heap.root(o.into()).unwrap();
     let k = key(&mut heap, "k");
     heap.define_own(o, k, Value::NULL, Attrs::DEFAULT).unwrap();
-    let Props::Shaped(child) = heap.objects.get(o.0).unwrap().props else {
+    let Props::Shaped(child, _) = heap.objects.get(o.0).unwrap().props else {
         panic!("shaped");
     };
     heap.shapes.get_mut(child.0).unwrap().next_sibling = Some(child);
@@ -1515,7 +1547,7 @@ fn a_known_transition_needs_no_room() {
         Ok(Some((Value::int(2), Attrs::DEFAULT)))
     );
     let shape = |h: &Heap, o: ObjRef| match h.objects.get(o.0).unwrap().props {
-        Props::Shaped(s) => s,
+        Props::Shaped(s, _) => s,
         Props::Dict(_) => panic!("shaped"),
     };
     assert_eq!(shape(&heap, a), shape(&heap, c), "one shared shape");
@@ -1589,7 +1621,7 @@ fn corruption_part_way_is_found() {
     let (ka, kb) = (key(&mut heap, "a"), key(&mut heap, "b"));
     heap.define_own(o, ka, Value::NULL, Attrs::DEFAULT).unwrap();
     heap.define_own(o, kb, Value::NULL, Attrs::DEFAULT).unwrap();
-    let Props::Shaped(top) = heap.objects.get(o.0).unwrap().props else {
+    let Props::Shaped(top, _) = heap.objects.get(o.0).unwrap().props else {
         panic!("shaped");
     };
     let parent = heap.shapes.get(top.0).unwrap().parent.unwrap();
@@ -1809,7 +1841,7 @@ fn named_property_cache_rejects_recycled_shapes() {
     h.push_register(field.value()).unwrap();
     let mut cache = PropertyCache::new();
     let shape = |h: &Heap, o| match h.obj(o).unwrap().props {
-        Props::Shaped(s) => s,
+        Props::Shaped(s, _) => s,
         Props::Dict(_) => panic!("dictionary"),
     };
     let old = h.alloc_object(None).unwrap();

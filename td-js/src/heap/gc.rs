@@ -324,7 +324,7 @@ impl Heap {
         let proto = object.proto;
         let private = object.private;
         let shape = match &object.props {
-            Props::Shaped(s) => Some(*s),
+            Props::Shaped(s, _) => Some(*s),
             Props::Dict(_) => None,
         };
         if let Some(s) = shape {
@@ -343,7 +343,7 @@ impl Heap {
             let value = object.slot(slot).ok_or(Fault::Corrupt)?;
             let key = match &object.props {
                 Props::Dict(dict) => dict.entries.get(slot as usize).and_then(|e| e.key),
-                Props::Shaped(_) => None,
+                Props::Shaped(..) => None,
             };
             self.mark_value(value)?;
             if let Some(key) = key {
