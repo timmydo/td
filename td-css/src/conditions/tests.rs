@@ -212,6 +212,59 @@ mod sizes {
             ..Environment::default()
         }
     }
+    #[test]
+    fn media_math_ranges_use_the_feature_dimension() {
+        let env = viewport(640.0, 360.0);
+        let memory = crate::memory().unwrap();
+        for q in [
+            "(width<=calc(48rem - .02px))",
+            "(calc(20em * 2) <= width < max(40em, 700px))",
+            "(min-height:clamp(1px, calc(50vw + 40px), 30rem))",
+            "(height > calc(1px - 2px))",
+            "(100vw = width)",
+            "(width:calc(80ch))",
+            "(resolution:calc(48dpi + .5x))",
+            "(resolution >= min(2dppx, 96dpi))",
+        ] {
+            assert_eq!(media_matches(q, &env), Ok(true), "{q}");
+            assert_eq!(media_matches_with_budget(q, &env, &memory), Ok(true), "{q}");
+        }
+        for q in [
+            "not (width:calc(0))",
+            "not (width:calc(1px+1px))",
+            "not (resolution < calc(2em))",
+            "not (width:min(30px, 1x))",
+            "not (width:calc(1vw / 0))",
+            "not (width:calc(1px + 2%))",
+            "not (width:var(--breakpoint))",
+            "not (resolution:calc(1x + 1))",
+        ] {
+            assert_eq!(media_matches(q, &env), Ok(false), "{q}");
+        }
+        let sizes = "(max-width:calc(48rem - .02px)) 80vw, 20px";
+        assert_eq!(size(sizes, &env), 512.0);
+        assert_eq!(size(sizes, &viewport(768., 300.)), 20.0);
+        assert_eq!(size("calc(2dpi), 20px", &env), 20.0);
+    }
+    #[test]
+    fn media_math_is_bounded_even_after_a_match() {
+        let env = viewport(600., 400.);
+        let memory = crate::memory().unwrap();
+        let parts = crate::calc::MAX_CALC_PARTS;
+        let tail = " + 1px".repeat((parts - 4) / 4);
+        let at = format!("(width > calc( 1px{tail} ))");
+        let past = format!("(width > calc( (1px){tail} ))");
+        assert_eq!(media_matches(&at, &env), Ok(true));
+        assert_eq!(
+            media_matches(&format!("screen, {past}"), &env),
+            Err(Error::Limit("MAX_CALC_PARTS"))
+        );
+        assert_eq!(
+            source_size(&format!("2px, {past} 3px"), &env, &memory),
+            Err(Error::Limit("MAX_CALC_PARTS"))
+        );
+    }
+
     fn size(input: &str, env: &Environment) -> f64 {
         source_size(input, env, &crate::memory().unwrap()).unwrap()
     }

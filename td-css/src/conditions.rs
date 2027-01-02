@@ -158,7 +158,12 @@ pub fn supports_matches(input: &str) -> Result<bool, Error> {
     )
 }
 
-fn validate(values: &[Component], depth: usize, count: &mut usize) -> Result<bool, Error> {
+fn validate(
+    values: &[Component],
+    depth: usize,
+    count: &mut usize,
+    media: bool,
+) -> Result<bool, Error> {
     let mut valid = true;
     for v in values {
         if *count == MAX_CONDITION_PARTS {
@@ -170,7 +175,12 @@ fn validate(values: &[Component], depth: usize, count: &mut usize) -> Result<boo
                 if depth == MAX_CONDITION_DEPTH {
                     return Err(Error::Limit("MAX_CONDITION_DEPTH"));
                 }
-                valid &= validate(values, depth + 1, count)?;
+                if media && size_function(v) {
+                    crate::calc::validate(core::slice::from_ref(v), 0, &mut 0)?;
+                }
+                // A math function bounds its nested expressions together.
+                let grouped = media && matches!(v, Component::Block { kind: '(', .. });
+                valid &= validate(values, depth + 1, count, grouped)?;
             }
             Component::Token(Token::BadString | Token::BadUrl | Token::Close(_)) => valid = false,
             _ => {}
@@ -222,7 +232,7 @@ pub(crate) fn media(
             }
             count += 1;
         }
-        if validate(member, 0, &mut count)? {
+        if validate(member, 0, &mut count, true)? {
             answer |= media_query(&compact(member, memory)?, env, memory)? == Some(Truth::True);
         }
     }
@@ -263,7 +273,7 @@ fn media_query(
 }
 
 pub(crate) fn supports(values: &[Component], memory: &Budget) -> Result<bool, Error> {
-    if !validate(values, 0, &mut 0)? {
+    if !validate(values, 0, &mut 0, false)? {
         return Ok(false);
     }
     Ok(condition(&compact(values, memory)?, None, true, memory)? == Some(Truth::True))
@@ -416,7 +426,7 @@ fn feature(values: &[Component], p: &[&Component], env: &Environment) -> Truth {
                 (name, Compare::Eq)
             };
             if let Some(actual) = metric(base, env) {
-                return number(value, base)
+                return number(value, base, env)
                     .map(|v| op.apply(actual, v))
                     .unwrap_or(Truth::Unknown);
             }
@@ -489,46 +499,25 @@ fn metric(name: &str, env: &Environment) -> Option<f64> {
         _ => None,
     }
 }
-fn number(value: &Component, name: &str) -> Option<f64> {
-    let (n, unit) = match value {
-        Component::Token(Token::Dimension(n, u)) => (n, u.as_str()),
-        Component::Token(Token::Number(n)) => (n, ""),
-        _ => return None,
-    };
-    let n = n
-        .representation
-        .parse::<f64>()
-        .ok()
-        .filter(|n| n.is_finite())?;
-    let unit = syntax::keyword(
-        unit,
-        &[
-            "dppx", "x", "dpi", "dpcm", "px", "em", "rem", "pt", "pc", "in", "cm", "mm", "q", "",
-        ],
-    )?;
-    let factor = if name.eq_ignore_ascii_case("resolution") {
-        match unit {
-            "dppx" | "x" => 1.0,
-            "dpi" => 1.0 / 96.0,
-            "dpcm" => 2.54 / 96.0,
-            _ => return None,
-        }
+fn number(value: &Component, name: &str, env: &Environment) -> Option<f64> {
+    let units = if name.eq_ignore_ascii_case("resolution") {
+        Units::Resolution
     } else {
-        match unit {
-            "px" => 1.0,
-            "em" | "rem" => 16.0,
-            "pt" => 96.0 / 72.0,
-            "pc" => 16.0,
-            "in" => 96.0,
-            "cm" => 96.0 / 2.54,
-            "mm" => 96.0 / 25.4,
-            "q" => 96.0 / 101.6,
-            "" if n == 0.0 => 1.0,
-            _ => return None,
-        }
+        Units::Length(env)
     };
-    let result = n * factor;
-    result.is_finite().then_some(result)
+    match value {
+        Component::Token(Token::Number(n)) if matches!(units, Units::Length(_)) => {
+            size_number(&n.representation).filter(|n| *n == 0.)
+        }
+        Component::Token(Token::Dimension(n, unit)) => Some(saturate(
+            size_number(&n.representation)? * units.factor(unit)?,
+        )),
+        Component::Function { .. } => match size_math(value, units)? {
+            Quantity::Dimension(v) => Some(v),
+            Quantity::Number(_) => None,
+        },
+        _ => None,
+    }
 }
 fn comparison(p: &[&Component], pos: &mut usize) -> Option<Compare> {
     let token = p.get(*pos)?;
@@ -564,12 +553,12 @@ fn range(p: &[&Component], env: &Environment) -> Option<Truth> {
     pos += 1;
     if let Some(name) = first.ident() {
         let actual = metric(name, env)?;
-        let value = number(second, name)?;
+        let value = number(second, name, env)?;
         return (pos == p.len()).then(|| op.apply(actual, value));
     }
     let name = second.ident()?;
     let actual = metric(name, env)?;
-    let before = number(first, name)?;
+    let before = number(first, name, env)?;
     let mut result = op.apply(before, actual);
     if pos == p.len() {
         return Some(result);
@@ -580,7 +569,7 @@ fn range(p: &[&Component], env: &Environment) -> Option<Truth> {
     }
     let last = p.get(pos)?;
     pos += 1;
-    result = result.and(other.apply(actual, number(last, name)?));
+    result = result.and(other.apply(actual, number(last, name, env)?));
     (pos == p.len()).then_some(result)
 }
 
@@ -597,7 +586,7 @@ fn source_size_entry(
     let rest = syntax::trim(rest);
     // Bound the condition and the value before evaluating either, so a
     // refusal depends on the text alone, never on the environment.
-    let parsed = rest.is_empty() || validate(rest, 0, count)?;
+    let parsed = rest.is_empty() || validate(rest, 0, count, true)?;
     if size_function(last) {
         crate::calc::validate(core::slice::from_ref(last), 0, &mut 0)?;
     }
@@ -617,7 +606,7 @@ fn source_size_entry(
     Ok(matched.then_some(size))
 }
 
-/// The math functions a `<source-size-value>` may be.
+/// Math functions in media features and source sizes.
 const SIZE_FUNCTIONS: &[&str] = &["calc", "min", "max", "clamp"];
 
 fn size_function(value: &Component) -> bool {
@@ -634,8 +623,8 @@ fn source_size_value(value: &Component, env: &Environment) -> Option<f64> {
             .filter(|n| *n >= 0.0)
             .zip(size_unit(unit, env))
             .map(|(n, factor)| saturate(n * factor)),
-        Component::Function { .. } => match size_math(value, env)? {
-            Quantity::Length(px) => Some(px),
+        Component::Function { .. } => match size_math(value, Units::Length(env))? {
+            Quantity::Dimension(px) => Some(px),
             Quantity::Number(_) => None,
         },
         _ => None,
@@ -684,25 +673,48 @@ const SIZE_UNITS: &[&str] = &[
     "dvmax",
 ];
 
-/// A math function's value, every length resolved to px at once.
+/// One calculation admits one dimension, resolved to px or dppx.
+#[derive(Clone, Copy)]
+enum Units<'a> {
+    Length(&'a Environment),
+    Resolution,
+}
+
+impl Units<'_> {
+    fn factor(self, unit: &str) -> Option<f64> {
+        match self {
+            Self::Length(env) => size_unit(unit, env),
+            Self::Resolution => Some(
+                match syntax::keyword(unit, &["dppx", "x", "dpi", "dpcm"])? {
+                    "dppx" | "x" => 1.,
+                    "dpi" => 1. / 96.,
+                    "dpcm" => 2.54 / 96.,
+                    _ => return None,
+                },
+            ),
+        }
+    }
+}
 #[derive(Clone, Copy)]
 enum Quantity {
     Number(f64),
-    Length(f64),
+    Dimension(f64),
 }
 impl Quantity {
     fn add(self, other: Self, sign: f64) -> Option<Self> {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => Some(Self::Number(saturate(a + sign * b))),
-            (Self::Length(a), Self::Length(b)) => Some(Self::Length(saturate(a + sign * b))),
+            (Self::Dimension(a), Self::Dimension(b)) => {
+                Some(Self::Dimension(saturate(a + sign * b)))
+            }
             _ => None,
         }
     }
     fn multiply(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => Some(Self::Number(saturate(a * b))),
-            (Self::Number(n), Self::Length(v)) | (Self::Length(v), Self::Number(n)) => {
-                Some(Self::Length(saturate(v * n)))
+            (Self::Number(n), Self::Dimension(v)) | (Self::Dimension(v), Self::Number(n)) => {
+                Some(Self::Dimension(saturate(v * n)))
             }
             _ => None,
         }
@@ -716,7 +728,7 @@ impl Quantity {
         }
         match self {
             Self::Number(v) => Some(Self::Number(saturate(v / n))),
-            Self::Length(v) => Some(Self::Length(saturate(v / n))),
+            Self::Dimension(v) => Some(Self::Dimension(saturate(v / n))),
         }
     }
     /// The smaller (or larger) of two values of one type.
@@ -724,7 +736,7 @@ impl Quantity {
         let choose = |a: f64, b: f64| if smaller { a.min(b) } else { a.max(b) };
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => Some(Self::Number(choose(a, b))),
-            (Self::Length(a), Self::Length(b)) => Some(Self::Length(choose(a, b))),
+            (Self::Dimension(a), Self::Dimension(b)) => Some(Self::Dimension(choose(a, b))),
             _ => None,
         }
     }
@@ -737,13 +749,13 @@ fn saturate(n: f64) -> f64 {
 
 /// calc(), min(), max() or clamp(). The caller has bounded its parts and
 /// depth with MAX_CALC_PARTS and MAX_CALC_DEPTH, so recursion is bounded.
-fn size_math(value: &Component, env: &Environment) -> Option<Quantity> {
+fn size_math(value: &Component, units: Units<'_>) -> Option<Quantity> {
     let Component::Function { name, values } = value else {
         return None;
     };
     let name = syntax::keyword(name, SIZE_FUNCTIONS)?;
     if name == "calc" {
-        return size_sum(values, env);
+        return size_sum(values, units);
     }
     let smaller = name == "min";
     // clamp(MIN, VAL, MAX) is max(MIN, min(VAL, MAX)).
@@ -751,7 +763,7 @@ fn size_math(value: &Component, env: &Environment) -> Option<Quantity> {
     let mut picked: Option<Quantity> = None;
     let mut arguments = 0usize;
     for argument in values.split(|v| v.delim(',')) {
-        let q = size_sum(argument, env)?;
+        let q = size_sum(argument, units)?;
         if let Some(slot) = clamp.get_mut(arguments) {
             *slot = Some(q);
         }
@@ -769,21 +781,21 @@ fn size_math(value: &Component, env: &Environment) -> Option<Quantity> {
         _ => None,
     }
 }
-fn size_sum(values: &[Component], env: &Environment) -> Option<Quantity> {
+fn size_sum(values: &[Component], units: Units<'_>) -> Option<Quantity> {
     let mut parser = SizeParser {
         values,
         pos: 0,
-        env,
+        units,
     };
     let result = parser.sum()?;
     parser.space();
     (parser.pos == values.len()).then_some(result)
 }
-/// calc.rs's grammar over px: + and - need whitespace on both sides.
+/// As in calc.rs, + and - need whitespace on both sides.
 struct SizeParser<'a> {
     values: &'a [Component],
     pos: usize,
-    env: &'a Environment,
+    units: Units<'a>,
 }
 impl SizeParser<'_> {
     fn space(&mut self) {
@@ -844,10 +856,10 @@ impl SizeParser<'_> {
             }
             Component::Token(Token::Dimension(n, unit)) => {
                 let n = size_number(&n.representation)?;
-                Some(Quantity::Length(saturate(n * size_unit(unit, self.env)?)))
+                Some(Quantity::Dimension(saturate(n * self.units.factor(unit)?)))
             }
-            Component::Block { kind: '(', values } => size_sum(values, self.env),
-            Component::Function { .. } => size_math(c, self.env),
+            Component::Block { kind: '(', values } => size_sum(values, self.units),
+            Component::Function { .. } => size_math(c, self.units),
             _ => None,
         }
     }

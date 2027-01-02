@@ -437,10 +437,17 @@ default: screen, 1280×720 CSS px, 1 dppx, light, no reduced motion.
 Supported features are width, height and resolution (boolean, exact,
 min-/max- prefixes and single or same-direction chained comparisons),
 orientation (portrait includes square), color scheme (light/dark) and
-reduced motion (reduce/no-preference). Length comparisons accept the
-absolute length units in §4 and em/rem at the initial 16px, or bare zero;
-resolution accepts dpi, dpcm, dppx and x. Negative comparison values are
-permitted and compared to nonnegative environment metrics. Other units,
+reduced motion (reduce/no-preference). Length comparisons use the
+same units and initial font as source sizes below and allow bare zero.
+Resolution accepts dpi, dpcm, dppx and x. Both accept `calc()`, `min()`,
+`max()` and `clamp()` with the source size arithmetic below. Each
+calculation admits just its feature's dimension and numbers, and must
+produce a length in px or a resolution in dppx respectively. `calc(0)`
+yields a number and cannot stand for a length. Compare the signed
+value directly to the nonnegative environment metric, without the
+final source size clamp. Check each function against MAX_CALC_PARTS
+and MAX_CALC_DEPTH within the condition bounds before evaluation,
+even after a matching query. Other units,
 features and values are unknown. Range operators <, <=, =, >=, > preserve
 adjacency of the two-token operators; mixing comparison directions is
 invalid. Aspect ratio, interaction capability and other media features
@@ -525,9 +532,8 @@ literal and the same value in calc() agree and an entry's validity
 does not depend on the viewport. Division by a zero number is invalid,
 as in calc(). Not supported, each making its entry invalid: the
 constants `pi`, `e`, `infinity` and `NaN`; `clamp(none, ...)`; the other
-math functions (`abs()`, `round()`, `mod()` and the rest); and math
-functions in a media condition's feature values, which `@media` shares,
-so `(min-width: calc(0)) 1px` is skipped.
+math functions (`abs()`, `round()`, `mod()` and the rest). Media
+conditions in `sizes` have the same grammar as those in `@media`.
 
 Every entry is parsed whatever an earlier one answers, and each entry's
 condition and math function are bounded before either is evaluated, so

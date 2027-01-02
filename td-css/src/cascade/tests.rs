@@ -1677,6 +1677,34 @@ fn index_entry_bound_has_an_exact_admitted_edge() {
 }
 
 #[test]
+fn media_math_moves_narrow_actions_at_the_fractional_breakpoint() {
+    let css = "@media (width<=calc(48rem - .02px)){p{flex-wrap:wrap}}";
+    let nodes = tree();
+    let e = Handle {
+        nodes: &nodes,
+        index: 3,
+    };
+    for (width, wrap) in [
+        (480.0, "wrap"),
+        (767.98, "wrap"),
+        (767.99, "nowrap"),
+        (768.0, "nowrap"),
+    ] {
+        let env = crate::conditions::Environment {
+            width,
+            ..Default::default()
+        };
+        let set = StyleSet::new_with_environment(&[(Origin::Author, css)], &env).unwrap();
+        let style = set.compute(&e, None, 16.0, "").unwrap();
+        assert_eq!(
+            style.get(Property::FlexWrap),
+            Some(&V::Keyword(wrap)),
+            "{width}"
+        );
+    }
+}
+
+#[test]
 fn conditional_rules_keep_nested_order_and_explicit_environment() {
     use crate::conditions::{ColorScheme, Environment, MediaType};
     let css = "p{color:red} @media screen and (width >= 600px) { \

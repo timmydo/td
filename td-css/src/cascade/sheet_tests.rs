@@ -580,6 +580,12 @@ fn a_sheet_media_list_matches_as_an_at_media_block_would() {
             "not all and (min-width: 600px)",
             &[(&narrow, true), (&edge, false)],
         ),
+        ("(min-width: 10vw)", &[(&screen, true)]),
+        ("(width > 100vw)", &[(&screen, false)]),
+        (
+            "(max-width: calc(37.5rem - .02px))",
+            &[(&narrow, true), (&edge, false)],
+        ),
         // Invalid members become not all; valid ones still answer.
         ("screen and", &[(&screen, false)]),
         ("screen,, print", &[(&screen, true), (&print, true)]),
@@ -598,7 +604,7 @@ fn a_sheet_media_list_matches_as_an_at_media_block_would() {
         // Unknown features stay unknown, so false, even negated.
         ("(hover: hover)", &[(&screen, false)]),
         ("not (hover: hover)", &[(&screen, false)]),
-        ("(min-width: 10vw)", &[(&screen, false)]),
+        ("(min-width: 10cqw)", &[(&screen, false)]),
         // An attribute is text, not a decoded sheet: U+FEFF is no BOM.
         ("\u{feff}print", &[(&screen, false), (&print, false)]),
         ("\u{feff}", &[(&screen, false), (&print, false)]),
