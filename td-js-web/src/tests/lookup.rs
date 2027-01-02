@@ -1,6 +1,145 @@
 use super::*;
 
 #[test]
+fn tree_walker_finds_focusable_descendants_in_both_directions() {
+    let mut p = page(
+        "<main id='r'>t<section><div id=prune><button id=bad></button></div>\
+         <button id=one></button><aside><button id=two></button></aside></section>\
+         <section><a id=three><b id=four></b></a></section></main><button id=out></button>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const F=NodeFilter, el=id=>document.getElementById(id), r=el("r");
+        let visited=0;
+        const filter={acceptNode(node){
+            if(this!==filter || node.nodeType!==1 || node.id==="bad")throw 1;
+            visited++;
+            return node.id==="prune"?F.FILTER_REJECT:node.id?F.FILTER_ACCEPT:F.FILTER_SKIP;
+        }};
+        const w=document.createTreeWalker(r,F.SHOW_ELEMENT,filter);
+        if(!(w instanceof TreeWalker) || w.root!==r || w.currentNode!==r ||
+           w.whatToShow!==1 || w.filter!==filter || visited!==0)throw 2;
+        if(w.firstChild()!==el("one") || w.nextSibling()!==el("two") ||
+           w.nextSibling()!==el("three") || w.nextSibling()!==null ||
+           w.currentNode!==el("three"))throw 3;
+        if(w.lastChild()!==el("four") || w.previousSibling()!==null ||
+           w.parentNode()!==el("three") || w.previousSibling()!==el("two") ||
+           w.parentNode()!==r || w.parentNode()!==null)throw 4;
+        const forward=[], reverse=[];
+        for(let x=w.nextNode();x;x=w.nextNode())forward.push(x.id);
+        for(let x=w.previousNode();x;x=w.previousNode())reverse.push(x.id);
+        if(forward.join()!=="one,two,three,four" || reverse.join()!=="three,two,one,r")throw 5;
+        if(w.lastChild()!==el("three") || w.lastChild()!==el("four"))throw 6;
+        w.currentNode=el("one");
+        if(w.previousNode()!==r || w.previousNode()!==null)throw 7;
+    "#,
+    );
+}
+
+#[test]
+fn tree_walkers_do_not_leak_across_fragments_or_inert_documents() {
+    let mut p = page(
+        "<main>live<template id=t><div>inert</div></template></main>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const F=NodeFilter, main=document.querySelector("main");
+        const w=document.createTreeWalker(main,F.SHOW_TEXT);
+        if(w.nextNode().data!=="live" || w.nextNode()!==null)throw 1;
+        const f=document.getElementById("t").content;
+        const sub=document.createTreeWalker(f,F.SHOW_TEXT);
+        if(sub.nextNode().data!=="inert" || sub.nextNode()!==null || sub.parentNode()!==null)throw 2;
+        const other=new DOMParser().parseFromString("<main>other</main>","text/html");
+        const walk=other.createTreeWalker(other,F.SHOW_TEXT);
+        if(walk.nextNode().data!=="other" || walk.currentNode.ownerDocument!==other ||
+           walk.nextNode()!==null)throw 3;
+        let first=true;
+        const filter={acceptNode(n){
+            if(first) {
+                first=false;
+                return {valueOf(){return nested.firstChild()}};
+            }
+            return F.FILTER_ACCEPT;
+        }};
+        const nested=document.createTreeWalker(main,-1,filter);
+        let failed=false;
+        try{nested.firstChild()}catch(e){failed=e.name==="InvalidStateError"}
+        if(!failed || nested.firstChild()!==main.firstChild)throw 4;
+        if(Object.prototype.toString.call(nested)!=="[object TreeWalker]")throw 5;
+    "#,
+    );
+}
+
+#[test]
+fn tree_walker_uses_live_links_and_node_types_even_when_shadowed() {
+    let mut p = page("<main id=r><!--x--><b>one</b><i>two</i></main>", false);
+    run(
+        &mut p,
+        r#"
+        const F=NodeFilter,r=document.getElementById("r");
+        const w=document.createTreeWalker(r);
+        if(w.whatToShow!==4294967295 || w.whatToShow!==F.SHOW_ALL || w.filter!==null)throw 1;
+        const comment=w.nextNode();
+        if(comment.nodeType!==8 || w.nextNode().localName!=="b")throw 2;
+        const first=w.currentNode;
+        Object.defineProperty(first,"nextSibling",{value:null});
+        Object.defineProperty(first,"nodeType",{value:4});
+        if(w.nextSibling().localName!=="i")throw 3;
+        const text=document.createTreeWalker(r,F.SHOW_TEXT|F.SHOW_COMMENT,node=>{
+            if(node===comment)node.remove();
+            return F.FILTER_ACCEPT;
+        });
+        if(text.nextNode()!==comment || text.nextNode()!==null)throw 4;
+        text.currentNode=r;
+        if(text.firstChild().nodeValue!=="one")throw 5;
+        first.appendChild(document.createTextNode("extra"));
+        if(text.nextNode().nodeValue!=="extra" || text.nextNode().nodeValue!=="two")throw 6;
+        const f=document.createDocumentFragment();
+        f.appendChild(first);
+        const fw=document.createTreeWalker(f,F.SHOW_ELEMENT);
+        if(fw.nextNode()!==first || fw.nextNode()!==null || fw.parentNode()!==null)throw 7;
+        const doc=document.createTreeWalker(document,F.SHOW_DOCUMENT|F.SHOW_ELEMENT);
+        if(doc.firstChild()!==document.documentElement || doc.parentNode()!==document)throw 8;
+    "#,
+    );
+}
+
+#[test]
+fn tree_walker_resets_filters_after_exception_and_checks_receivers() {
+    let mut p = page("<main><b></b></main>", false);
+    run(
+        &mut p,
+        r#"
+        const F=NodeFilter,r=document.querySelector("main");
+        let attempts=0;
+        const w=document.createTreeWalker(r,1,function(n) {
+            "use strict";
+            if(this!==undefined)throw 1;
+            if(++attempts===1)return w.nextNode();
+            if(attempts===2)throw 42;
+            return 65537;
+        });
+        let caught=0;
+        try{w.firstChild()}catch(e){if(e instanceof DOMException && e.name==="InvalidStateError")caught++}
+        try{w.firstChild()}catch(e){if(e===42)caught++}
+        if(w.currentNode!==r || w.firstChild()!==r.firstChild || caught!==2)throw 2;
+        for(const act of [()=>new TreeWalker(),()=>document.createTreeWalker(),
+            ()=>document.createTreeWalker({}),()=>document.createTreeWalker(r,1,0),
+            ()=>document.createTreeWalker(r,1,{}).firstChild(),()=>{w.currentNode=null},
+            ()=>w.nextNode.call({}),()=>document.createTreeWalker.call({},r)]) {
+            try{act()}catch(e){if(e instanceof TypeError)caught++}
+        }
+        if(caught!==10 || w.currentNode!==r.firstChild)throw 3;
+        if(document.createTreeWalker(r,0,()=>{throw 4}).nextNode()!==null)throw 5;
+    "#,
+    );
+}
+
+#[test]
 fn dom_walks_do_not_cross_the_binding_per_node() {
     use crate::dom::counted::CALLS;
     let mut p = page(

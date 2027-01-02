@@ -3042,7 +3042,147 @@
         const def=defined && apply(get,registry,[local]);
         return def?upgradeOne(node,def,true):node;
     }
+    const NodeFilter={}, walkers=new WeakMap();
+    constant(NodeFilter,"FILTER_ACCEPT",1);
+    constant(NodeFilter,"FILTER_REJECT",2);
+    constant(NodeFilter,"FILTER_SKIP",3);
+    constant(NodeFilter,"SHOW_ALL",0xffffffff);
+    let showBit=1;
+    for(const name of ["ELEMENT","ATTRIBUTE","TEXT","CDATA_SECTION","ENTITY_REFERENCE","ENTITY",
+                       "PROCESSING_INSTRUCTION","COMMENT","DOCUMENT","DOCUMENT_TYPE","DOCUMENT_FRAGMENT","NOTATION"]) {
+        constant(NodeFilter,"SHOW_"+name,showBit);
+        showBit*=2;
+    }
+    function walker(object) {
+        const w=apply(weakGet,walkers,[object]);
+        if(!w)throw new BadReceiver("Expected a TreeWalker");
+        return w;
+    }
+    // Read links again after each filter call. A filter can move the
+    // node or change the walker's current node.
+    function walkParent(n) {return wrap(native("parent",nodeId(n)));}
+    function walkChild(n,back) {return wrap(native(back?"lastChild":"firstChild",nodeId(n),0));}
+    function walkSibling(n,back) {return wrap(native(back?"previous":"next",nodeId(n),0));}
+    function walkFilter(w,n) {
+        if(w.active)throw new Failure("Active node filter","InvalidStateError");
+        const s=nodeState(n), type=s.kind===Document?9:native("kind",s.id);
+        if(!(w.mask & (1<<(type-1))))return 3;
+        const f=w.filter;
+        if(f===null)return 1;
+        w.active=true;
+        try {
+            return (typeof f==="function"?apply(f,undefined,[n]):f.acceptNode(n))&65535;
+        } finally {w.active=false;}
+    }
+    function childOf(w,back) {
+        let n=walkChild(w.current,back);
+        while(n) {
+            const result=walkFilter(w,n);
+            if(result===1)return w.current=n;
+            const child=result===3 && walkChild(n,back);
+            if(child) {n=child;continue;}
+            for(;;) {
+                const sibling=walkSibling(n,back);
+                if(sibling) {n=sibling;break;}
+                n=walkParent(n);
+                if(!n || n===w.root || n===w.current)return null;
+            }
+        }
+        return null;
+    }
+    function siblingOf(w,back) {
+        let n=w.current;
+        if(n===w.root)return null;
+        for(;;) {
+            let sibling=walkSibling(n,back);
+            while(sibling) {
+                n=sibling;
+                const result=walkFilter(w,n);
+                if(result===1)return w.current=n;
+                sibling=(result!==2 && walkChild(n,back)) || walkSibling(n,back);
+            }
+            n=walkParent(n);
+            if(!n || n===w.root || walkFilter(w,n)===1)return null;
+        }
+    }
+    class TreeWalker {
+        constructor() {throw new BadReceiver("Illegal constructor");}
+        get root() {return walker(this).root;}
+        get whatToShow() {return walker(this).mask;}
+        get filter() {return walker(this).filter;}
+        get currentNode() {return walker(this).current;}
+        set currentNode(value) {
+            const w=walker(this);
+            nodeState(value);
+            w.current=value;
+        }
+        parentNode() {
+            const w=walker(this);
+            let n=w.current;
+            while(n && n!==w.root) {
+                n=walkParent(n);
+                if(n && walkFilter(w,n)===1)return w.current=n;
+            }
+            return null;
+        }
+        firstChild() {return childOf(walker(this),false);}
+        lastChild() {return childOf(walker(this),true);}
+        previousSibling() {return siblingOf(walker(this),true);}
+        nextSibling() {return siblingOf(walker(this),false);}
+        previousNode() {
+            const w=walker(this);
+            let n=w.current;
+            while(n!==w.root) {
+                let sibling=walkSibling(n,true);
+                while(sibling) {
+                    n=sibling;
+                    let result=walkFilter(w,n);
+                    while(result!==2) {
+                        const child=walkChild(n,true);
+                        if(!child)break;
+                        n=child;
+                        result=walkFilter(w,n);
+                    }
+                    if(result===1)return w.current=n;
+                    sibling=walkSibling(n,true);
+                }
+                if(n===w.root)return null;
+                n=walkParent(n);
+                if(!n)return null;
+                if(walkFilter(w,n)===1)return w.current=n;
+            }
+            return null;
+        }
+        nextNode() {
+            const w=walker(this);
+            let n=w.current, result=1;
+            for(;;) {
+                let next=result!==2 && walkChild(n,false);
+                while(!next) {
+                    if(!n || n===w.root)return null;
+                    next=walkSibling(n,false);
+                    if(!next)n=walkParent(n);
+                }
+                n=next;
+                result=walkFilter(w,n);
+                if(result===1)return w.current=n;
+            }
+        }
+    }
+    define(TreeWalker.prototype,Symbol.toStringTag,{value:"TreeWalker",configurable:true});
+    define(window,"TreeWalker",{value:TreeWalker,writable:true,configurable:true});
+    define(window,"NodeFilter",{value:NodeFilter,writable:true,configurable:true});
     class Document extends ParentNode {
+        createTreeWalker(root,whatToShow=0xffffffff,filter=null) {
+            state(this,Document);
+            nodeState(root);
+            const mask=whatToShow>>>0;
+            if(filter!==null && typeof filter!=="object" && typeof filter!=="function")
+                throw new BadReceiver("Expected a node filter");
+            const object=create(TreeWalker.prototype);
+            apply(weakSet,walkers,[object,{root,current:root,mask,filter,active:false}]);
+            return object;
+        }
         get implementation() {
             const s=state(this,Document);
             if(!s.owner) {

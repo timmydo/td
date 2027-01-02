@@ -1675,6 +1675,21 @@ nodeName and nodeValue, edit character data, and read element
 localName, tagName and id, with id writable. Nodes support contains
 and isConnected. A parent also reports childElementCount.
 
+Document.createTreeWalker traverses the same live links. TreeWalker
+exposes root, whatToShow, filter and writable currentNode, parent,
+child and sibling traversal, and nextNode and previousNode in tree
+order (DOM §6.2). NodeFilter supplies the standard mask and result
+constants. Masked or skipped nodes leave their descendants eligible.
+Reject prunes a subtree on descent. Resolve the next link after each
+callback, ignoring script overrides of navigation properties. Apply a
+callable or an object's acceptNode under a per-walker active flag.
+Filtering again on that walker raises InvalidStateError. Restore the
+flag even if the callback or return conversion throws. Traversal is
+iterative, charged to normal script and DOM work. It follows neither
+shadow hosts nor a template's content across fragment boundaries.
+Use the existing Node wrappers, which exclude Attr. NodeIterator is
+outside this subset.
+
 HTMLElement.innerText reads text in light tree order. It observes
 computed display and visibility where available. A missing layout
 box counts as undisplayed. Without a style host it uses hidden and
