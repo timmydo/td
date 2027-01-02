@@ -1480,6 +1480,38 @@ impl Tree {
         html_element(&self.document, id)?.attribute(name)
     }
 
+    /// Count the prefix whose shared source attributes fit a consumer's
+    /// byte allowance. A source may be read anew for each following img,
+    /// both when selecting and when comparing individual requests.
+    pub fn picture_source_prefix(&self, mut bytes: usize) -> usize {
+        let mut walk = self.source_walk();
+        let mut shared = 0usize;
+        for (at, &img) in self.all_pictures().iter().enumerate() {
+            let Some(parent) = picture_of(&self.document, img) else {
+                continue;
+            };
+            if self.listed_drawing(img) {
+                continue;
+            }
+            if walk.picture != Some(parent) {
+                shared = 0;
+            }
+            // A never-passing test consumes just the newly preceding
+            // sources, retaining their total for subsequent siblings.
+            let _ = walk.first(img, |&source| {
+                for key in ["srcset", "sizes", "media", "type"] {
+                    shared = shared.saturating_add(self.attribute(source, key).map_or(0, str::len));
+                }
+                false
+            });
+            let Some(left) = bytes.checked_sub(shared) else {
+                return at;
+            };
+            bytes = left;
+        }
+        self.all_pictures().len()
+    }
+
     /// A walk of the `picture`s' `source`s for `img`s asked in tree order
     /// (`SourceWalk`).
     pub fn source_walk(&self) -> SourceWalk<'_> {
@@ -2590,6 +2622,29 @@ pub(crate) mod tests {
             assert_eq!(first.same_images(&other), same);
             assert_eq!(crate::gather::Sheets::same_sources(&first, &other), same);
         }
+    }
+
+    #[test]
+    fn source_work_counts_each_shared_input_for_each_consumer() {
+        let t = tree(
+            "<picture><source srcset=a sizes=b media=c type=d>\
+            <img src=x><svg></svg><picture><source srcset=ab><img src=x></picture>\
+            <source srcset=y><img src=z><img src=w></picture><img src=q>",
+        );
+        for (bytes, prefix) in [
+            (0, 0),
+            (3, 0),
+            (4, 2),
+            (6, 3),
+            (10, 3),
+            (11, 4),
+            (15, 4),
+            (16, 6),
+        ] {
+            assert_eq!(t.picture_source_prefix(bytes), prefix, "{bytes}");
+        }
+        let ordinary = tree("<img srcset='a 2x'><img src=b><svg></svg>");
+        assert_eq!(ordinary.picture_source_prefix(0), 3);
     }
 
     #[test]

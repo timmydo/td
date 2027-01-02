@@ -47,6 +47,14 @@ impl Pending {
 }
 
 impl Entry {
+    /// Reloading released pixels owes no new event. A replacement
+    /// still does, even if it arrives before those pixels settle.
+    pub(super) fn finish_request(&mut self, success: bool) {
+        if self.size.is_none() {
+            self.finish(success);
+        }
+    }
+
     pub(super) fn finish(&mut self, success: bool) {
         self.event = self
             .pending
@@ -133,11 +141,16 @@ impl Pictures {
                 continue;
             }
             std::mem::swap(entry, prior);
+            if matches!(entry.state, State::Refused(Why::Away)) {
+                self.window.inherit();
+            }
             // This snapshot's first layout omitted all pictures. Lay
             // each inherited image again before reporting its success.
             if let State::Shown { came, .. } = &mut entry.state {
                 self.came = self.came.saturating_add(1);
                 *came = self.came;
+            } else if entry.size.is_some() {
+                self.came = self.came.saturating_add(1);
             }
             if let (Some(new), Some(old)) =
                 (self.choices.get_mut(at), previous.choices.get_mut(was))
@@ -185,12 +198,18 @@ impl Pictures {
         let at = self.event_at()?;
         let entry = self.entries.get_mut(at)?;
         self.event_next = at + 1;
-        Some((entry.node, entry.event.take()?))
+        let event = entry.event.take()?;
+        if event && entry.near != Some(true) {
+            self.window.changed();
+        }
+        Some((entry.node, event))
     }
 
     pub fn discard_events(&mut self) {
         for entry in self.entries.iter_mut() {
-            entry.event = None;
+            if entry.event.take() == Some(true) && entry.near != Some(true) {
+                self.window.changed();
+            }
         }
     }
 }
@@ -234,6 +253,7 @@ mod tests {
     }
 
     fn ask(p: &mut Pictures, at: usize) -> Owed {
+        assert!(p.inbox.rearm(at));
         let mut owed = p.owed(at).unwrap();
         owed.armed = true;
         p.asked(at, false);
@@ -340,6 +360,130 @@ mod tests {
         current.settle(None, drop);
         assert!(current.has_event());
         assert_eq!(current.take_event(), Some((after.pictures()[0], true)));
+        assert!(!current.has_event());
+    }
+
+    fn answer(p: &mut Pictures, replacing: bool) {
+        let body = td_png::encode_rgb8(2, 1, &[1, 2, 3, 4, 5, 6]).unwrap();
+        assert!(p.inbox.rearm(0));
+        let mut owed = p.owed(0).unwrap();
+        owed.armed = true;
+        p.asked(0, replacing);
+        owed.answer(decoded(&body, None, (1., 1.), &p.term, &p.inbox, true));
+        assert!(p.take());
+    }
+
+    fn long_page(markup: &str) -> (Tree, Pictures, BudgetShared<Laid>) {
+        let (tree, pictures) = page()(&format!("{markup}{}", "<img src=b>".repeat(128)));
+        (tree, pictures, crate::made::laid(markup))
+    }
+
+    #[test]
+    fn scrolling_away_keeps_a_load_queued_until_its_settle_and_delivery() {
+        for settled in [false, true] {
+            let (tree, mut p, laid) = long_page("<img src=a>");
+            let node = tree.all_pictures()[0];
+            answer(&mut p, false);
+            if settled {
+                p.settle(None, drop);
+            }
+            p.viewport(&laid, 2000, drop);
+            if !settled {
+                assert_eq!(p.take_event(), None);
+                p.settle(None, drop);
+            }
+            assert_eq!(p.take_event(), Some((node, true)));
+            p.viewport(&laid, 2000, drop);
+            assert_eq!(p.refused(0), Some(Why::Away));
+            p.viewport(&laid, 0, drop);
+            answer(&mut p, false);
+            p.settle(None, drop);
+            assert_eq!(p.take_event(), None);
+        }
+    }
+
+    #[test]
+    fn an_unsized_picture_keeps_its_size_until_restored_pixels_settle() {
+        let (tree, mut p, laid) = long_page("<img src=a>");
+        let node = tree.all_pictures()[0];
+        answer(&mut p, false);
+        p.settle(None, drop);
+        assert_eq!(p.take_event(), Some((node, true)));
+        p.viewport(&laid, 2000, drop);
+        p.viewport(&laid, 0, drop);
+        answer(&mut p, false);
+        let memory = Budget::new(1 << 20).unwrap();
+        let set = p.set(&tree, &Environment::default(), &memory).unwrap();
+        assert!(set.get(node).is_none());
+        assert_eq!(set.intrinsic(node).unwrap().width, Some(128));
+        p.settle(None, drop);
+        assert!(p
+            .set(&tree, &Environment::default(), &memory)
+            .unwrap()
+            .get(node)
+            .is_some());
+        assert!(p.entries[0].size.is_none());
+        assert!(!p.has_event());
+    }
+
+    #[test]
+    fn a_new_density_chosen_during_restoration_has_its_own_event() {
+        for success in [true, false] {
+            let (tree, mut p, laid) = long_page("<img src=a srcset='two 2x'>");
+            let node = tree.all_pictures()[0];
+            answer(&mut p, false);
+            p.settle(None, drop);
+            assert_eq!(p.take_event(), Some((node, true)));
+            p.viewport(&laid, 2000, drop);
+            p.viewport(&laid, 0, drop);
+            let again = ask(&mut p, 0);
+            let env = Environment {
+                resolution_dppx: 2.,
+                ..Environment::default()
+            };
+            p.rechoose(&tree, &env);
+            assert!(p.choices[0].then.is_some());
+            let body = td_png::encode_rgb8(1, 1, &[1, 2, 3]).unwrap();
+            again.answer(decoded(&body, None, (1., 1.), &p.term, &p.inbox, true));
+            assert!(p.take());
+            assert!(p.choices[0].next.is_some());
+            if success {
+                answer(&mut p, true);
+                assert!(!p.has_event());
+            } else {
+                p.refuse_ask(0, true, Why::Failed);
+            }
+            p.settle(None, drop);
+            assert_eq!(p.take_event(), Some((node, success)));
+            assert!(!p.has_event());
+            assert!(p.entries[0].size.is_none());
+        }
+    }
+
+    #[test]
+    fn script_pictures_recover_after_a_shorter_snapshot_without_a_second_load_event() {
+        let make = page();
+        let markup = "<img src=a width=5 height=4>";
+        let (before, mut previous) = make(&format!("{markup}{}", "<img src=b>".repeat(128)));
+        let body = td_png::encode_rgb8(1, 1, &[1, 2, 3]).unwrap();
+        let reply = |p: &mut Pictures| {
+            ask(p, 0).answer(decoded(&body, None, (1., 1.), &p.term, &p.inbox, true));
+            assert!(p.take());
+            p.settle(None, drop);
+        };
+        reply(&mut previous);
+        assert_eq!(
+            previous.take_event(),
+            Some((before.all_pictures()[0], true))
+        );
+        let layout = crate::made::laid(markup);
+        previous.viewport(&layout, 2000, drop);
+        assert_eq!(previous.refused(0), Some(Why::Away));
+        let (after, mut current) = make(markup);
+        current.inherit(&mut previous, &before, &after);
+        current.viewport(&layout, 0, drop);
+        assert!(current.wanted());
+        reply(&mut current);
         assert!(!current.has_event());
     }
 

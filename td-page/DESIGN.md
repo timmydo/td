@@ -207,6 +207,9 @@ The full comparison walks the direct image children of each picture
 together, comparing each preceding source once even across nested
 pictures. It can decline reuse if an image moves between pictures or
 a picture's list of image children changes, even for a blank image.
+A consumer extending the list can bound repeated source reads with
+`picture_source_prefix`. It counts the bytes of the four input values
+of each preceding source once for every image that can use it.
 When the set changes, a host may still keep an individual HTML image
 listed in both trees under the same node ID (including its generation)
 if the page policy, `same_base` and `same_image_inputs` agree. The latter

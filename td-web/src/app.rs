@@ -3762,6 +3762,13 @@ impl App {
         if self.loading.is_some() {
             return;
         }
+        if let Some(base) = self.current.doc.page().and_then(|p| p.laid.as_deref()) {
+            let laid = self.current.inner.over(base);
+            let renderer = &self.renderer;
+            if pictures.viewport(laid, self.current.view.y, |old| renderer.let_go(old)) {
+                self.redraw = true;
+            }
+        }
         let base = if pictures.wanted() {
             self.fetched_base()
         } else {
@@ -8978,6 +8985,9 @@ impl Handler for App {
             self.redraw = true;
         }
         let told = self.told();
+        // The final glide step can bring more pictures into view
+        // without scheduling another frame.
+        self.advance_wheel(now);
         self.pictures();
         for tab in self.tabs.parked_mut() {
             if let Some(pictures) = tab.kept.as_mut().and_then(|k| k.page.pictures.as_mut()) {
@@ -9029,7 +9039,6 @@ impl Handler for App {
         if self.current.relayout.is_some() || self.current.again {
             self.settle_relayout();
         }
-        self.advance_wheel(now);
         self.drag_scroll(now);
         self.serve_control();
         self.take_links();
@@ -19655,7 +19664,7 @@ mod tests {
     fn picture_nodes(app: &App) -> Vec<usize> {
         laid(app)
             .tree()
-            .pictures()
+            .all_pictures()
             .iter()
             .map(|node| node.index())
             .collect()
@@ -19724,7 +19733,7 @@ mod tests {
         let (x, y, width, height) = inline.unwrap_or_else(|| {
             let id = laid
                 .tree()
-                .pictures()
+                .all_pictures()
                 .iter()
                 .find(|id| id.index() == node)
                 .copied()
@@ -24826,7 +24835,212 @@ mod tests {
     }
 
     #[test]
-    fn pictures_past_max_pictures_keep_their_placeholders() {
+    fn scrolling_one_thousand_backgrounds_keeps_shared_and_fixed_pixels() {
+        let mut markup = String::from(
+            "<style>body{margin:0} div{height:24px}</style>\
+             <div style='position:fixed;width:4px;background:url(/f.png)'></div>\
+             <div style='background:url(/shared.png)'></div>",
+        );
+        let image = png(8, 8, [22, 66, 99]);
+        let mut table = Table::default()
+            .picture("https://example.org/f.png", &image)
+            .picture("https://example.org/shared.png", &image);
+        for n in 0..1000 {
+            markup.push_str(&format!("<div style='background:url(/{n}.png)'></div>"));
+            table = table.picture(&format!("https://example.org/{n}.png"), &image);
+        }
+        markup.push_str("<div style='background:url(shared.png)'></div>");
+        let table = Arc::new(table.page("https://example.org/grid", "text/html", &markup));
+        let mut app = app_at(table.clone(), 2);
+        typed(&mut app, "example.org/grid");
+        pictured(&mut app);
+        let times = |name: &str| table.urls().iter().filter(|u| u.ends_with(name)).count();
+        assert_eq!(shown(&app).count(|_| true, |_| true).of, 1002);
+        assert_eq!(times("/0.png"), 1);
+        assert_eq!(times("/999.png"), 0);
+        let last = 24048 - laid(&app).want.height as i64;
+        app.current.view.y = last * 2;
+        app.poll(0);
+        pictured(&mut app);
+        assert_eq!(times("/999.png"), 1);
+        assert_eq!(times("/shared.png"), 1);
+        assert!(shown(&app).count(|_| true, |_| true).not > 900);
+        app.current.view.y = 0;
+        app.poll(0);
+        pictured(&mut app);
+        assert_eq!(times("/f.png"), 1);
+        assert_eq!(times("/shared.png"), 1);
+        assert_eq!(times("/0.png"), 2);
+        slots_free(&app);
+    }
+
+    #[test]
+    fn picture_visibility_tracks_a_scrolling_box_at_page_zoom() {
+        let markup = format!(
+            "<body style='margin:0'><div style='width:100px;height:40px;overflow:auto'>\
+            <a href=/a>first</a><div style='height:2000px'></div><img src=/end.png></div>\
+            <div style='display:none'>{}</div>",
+            "<img src=/hidden.png>".repeat(128)
+        );
+        let table = Arc::new(
+            Table::default()
+                .page("https://example.org/p", "text/html", &markup)
+                .picture("https://example.org/end.png", &png(10, 10, [1, 2, 3])),
+        );
+        let mut app = app_at(table.clone(), 1);
+        typed(&mut app, "example.org/p");
+        pictured(&mut app);
+        key(&mut app, "C-+");
+        relaid(&mut app);
+        assert!(png_asks(&table).is_empty());
+        key(&mut app, "Tab");
+        key(&mut app, "End");
+        app.poll(0);
+        pictured(&mut app);
+        assert_eq!(app.current.view.y, 0);
+        assert_eq!(png_asks(&table), ["https://example.org/end.png"]);
+        assert_eq!(fits(&app).len(), 1);
+        slots_free(&app);
+    }
+
+    #[test]
+    fn a_second_scroll_before_settle_still_revisits_evicted_pictures() {
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/t",
+                    "text/html",
+                    "<img src=/a.png width=8 height=8><div style='height:5000px'></div>",
+                )
+                .picture("https://example.org/a.png", &png(8, 8, [1, 2, 3])),
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/t");
+        pictured(&mut app);
+        let term = shown(&app).term().try_clone().unwrap();
+        let hold = term.charge(term.limit() / 2).unwrap();
+        let demand = |app: &mut App, y| {
+            app.current.view.y = y;
+            let layout = app.current.doc.page().unwrap().laid.as_deref().unwrap();
+            app.current
+                .pictures
+                .as_mut()
+                .unwrap()
+                .viewport(layout, y, |old| app.renderer.let_go(old));
+        };
+        demand(&mut app, 2200);
+        assert_eq!(refused(&app, 0), Some(pictures::Why::Away));
+        drop(hold);
+        assert!(term.used() < term.limit() / 4);
+        demand(&mut app, 2400);
+        pictured(&mut app);
+        assert!(fits(&app).is_empty());
+        demand(&mut app, 0);
+        pictured(&mut app);
+        assert_eq!(fits(&app).len(), 1);
+        assert!(!shown(&app).busy());
+    }
+
+    #[test]
+    fn scrolling_retries_a_picture_that_was_out_of_room() {
+        let table = Arc::new(Table::default()
+            .page("https://example.org/t", "text/html",
+            "<style>body{margin:0} img{display:block}</style><img width=800 height=800 src=/a.png><img width=800 height=800 src=/b.png>")
+            .picture("https://example.org/a.png",&png(800,800,[1,2,3]))
+            .picture("https://example.org/b.png",&png(800,800,[3,2,1])));
+        let mut app = app_at(table, 1);
+        app.picture_slots = 1;
+        app.pictures_term = 6 << 20;
+        typed(&mut app, "example.org/t");
+        pictured(&mut app);
+        let nodes = laid(&app).tree().all_pictures().to_vec();
+        assert_eq!(refused(&app, 1), Some(pictures::Why::Room));
+        assert!(
+            laid(&app).fitted(nodes[0]).is_some(),
+            "{:?} {:?} {}",
+            fits(&app),
+            refused(&app, 0),
+            shown(&app).term().used()
+        );
+        app.current.view.y = 810;
+        app.poll(0);
+        pictured(&mut app);
+        assert!(
+            laid(&app).fitted(nodes[1]).is_some(),
+            "{:?} {:?} {:?} {} {}",
+            fits(&app),
+            refused(&app, 0),
+            refused(&app, 1),
+            shown(&app).term().used(),
+            app.current.view.y
+        );
+    }
+
+    #[test]
+    fn a_thousand_pictures_come_into_view_within_the_same_budget() {
+        let picture = png(9, 9, [1, 1, 1]);
+        let markup = format!(
+            "<style>body{{margin:0}} img{{display:block}}</style><img src=/p.png>{}",
+            "<img width=9 height=9 src=/p.png>".repeat(999)
+        );
+        let table = Arc::new(
+            Table::default()
+                .page("https://example.org/many", "text/html", &markup)
+                .picture("https://example.org/p.png", &picture),
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/many");
+        pictured(&mut app);
+        let nodes = laid(&app).tree().all_pictures().to_vec();
+        assert_eq!(nodes.len(), 1000);
+        app.wheel_scroll(12, 0);
+        app.poll(0);
+        pictured(&mut app);
+        app.poll(200);
+        assert!(app.wait_ms(200) < IDLE_WAIT_MS);
+        pictured(&mut app);
+        let mut seen = vec![false; nodes.len()];
+        let height = laid(&app).want.height as i64;
+        let mut y = 0;
+        while y < 9000 {
+            app.current.view.y = y;
+            app.poll(0);
+            pictured(&mut app);
+            for (at, node) in nodes.iter().enumerate() {
+                let top = (at * 9) as i64;
+                if top + 9 > y && top < y + height {
+                    assert!(laid(&app).fitted(*node).is_some(), "picture {at} at {y}");
+                    seen[at] = true;
+                }
+            }
+            assert!(
+                nodes
+                    .iter()
+                    .filter(|&&n| laid(&app).fitted(n).is_some())
+                    .count()
+                    < 1000
+            );
+            assert!(shown(&app).term().used() <= crate::memory::PICTURES);
+            y += height;
+        }
+        assert!(seen.iter().all(|seen| *seen));
+        assert!(laid(&app).fitted(nodes[0]).is_none());
+        assert_eq!(
+            laid(&app)
+                .replaced_rects()
+                .find(|(n, ..)| *n == nodes[0])
+                .map(|(_, rect, _)| (rect.width, rect.height)),
+            Some((9.0, 9.0))
+        );
+        app.current.view.y = 0;
+        app.poll(0);
+        pictured(&mut app);
+        assert!(laid(&app).fitted(nodes[0]).is_some());
+        slots_free(&app);
+    }
+
+    #[test]
+    fn every_visible_picture_can_load_past_the_eager_count() {
         let count = td_page::inline::MAX_PICTURES + 2;
         let picture = png(1, 1, [1, 1, 1]);
         let mut table = Table::default().page(
@@ -24843,23 +25057,17 @@ mod tests {
         let mut app = app_over(table.clone());
         typed(&mut app, "example.org/many");
         pictured(&mut app);
-        assert_eq!(fits(&app).len(), td_page::inline::MAX_PICTURES);
-        // The first in tree order, each once.
+        assert_eq!(fits(&app).len(), count);
+        // Each URL was asked once.
         let mut asked = table.urls();
         asked.retain(|url| url.ends_with(".png"));
         asked.sort_unstable();
-        let mut first: Vec<_> = (0..td_page::inline::MAX_PICTURES)
+        let mut first: Vec<_> = (0..count)
             .map(|n| format!("https://example.org/p{n}.png"))
             .collect();
         first.sort_unstable();
         assert_eq!(asked, first);
-        assert_eq!(
-            notes(&mut app),
-            format!(
-                "2 of the page's {count} pictures are not shown, 2 too large here; \
-                 a click opens one alone"
-            )
-        );
+        assert_eq!(notes(&mut app), "");
         slots_free(&app);
     }
 

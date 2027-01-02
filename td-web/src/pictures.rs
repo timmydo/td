@@ -1,7 +1,7 @@
 //! A page's inline pictures (DESIGN.md §10, "Subresources" and "Slots"):
 //! each `img` with a `src`, a `srcset` or a `picture`'s `source`, and
 //! each inline drawing, painted from the page's tree with no fetch
-//! ("Inline drawings"), in tree order, at most `MAX_PICTURES`, an
+//! ("Inline drawings"), in tree order, within the pictures term, an
 //! `img`'s candidate chosen for the page's
 //! environment, and again for a relayout at another width, height or
 //! scale, fetched once the page is shown within the window's
@@ -11,10 +11,11 @@
 //! come, at most once every `PICTURE_SETTLE`. A decoded picture's last
 //! drop is the render thread's, as a page's is. Its background pictures
 //! ("Background pictures"), named by its boxes' styles, are fetched,
-//! decoded and laid alike, after its inline pictures, at most
-//! `MAX_BACKGROUNDS`.
+//! decoded and laid alike, after its inline pictures. On long pages
+//! `viewport` keeps decoded rasters near the displayed part.
 
 mod events;
+mod viewport;
 use events::Pending;
 pub(crate) mod icon;
 
@@ -63,12 +64,13 @@ pub const MAX_LARGE_PICTURE: u64 = 16 << 20;
 /// may have fetched a body; past them it asks nothing more, not even
 /// another holder's candidate that would fit.
 pub const MAX_FALLBACKS: u8 = 4;
-/// The most background pictures a page fetches, each URL once whatever
-/// its boxes and sheets name it by; one past it draws nothing.
-pub const MAX_BACKGROUNDS: usize = 64;
-/// The most ways a page's styles name them, a sheet and its text as
-/// written each; one past it draws nothing.
-pub const MAX_BACKGROUND_KEYS: usize = 4 * MAX_BACKGROUNDS;
+/// Above this, even a page of tiny backgrounds loads by proximity.
+const EAGER_BACKGROUNDS: usize = 64;
+/// Limit the shared source text re-read by a gallery to one document's
+/// worth before extending past the eager list.
+const MAX_SHARED_SOURCES: usize = 16 << 20;
+/// Styles' original URL spellings. Resolved URLs have a separate allowance.
+const BACKGROUND_NAMES: usize = 4 << 20;
 /// The longest `data:` background picture's URL: td-css's longest token,
 /// `MAX_TOKEN_BYTES`, which a style's URL is (a test holds them equal).
 pub const MAX_DATA_URL: usize = 16 << 10;
@@ -166,6 +168,8 @@ pub enum Why {
     Failed,
     /// The pictures term had not the room to decode or keep it.
     Room,
+    /// Outside the band's fetch window. A later view can ask again.
+    Away,
     /// Not fetched: a URL td-web does not take, a `data:` URL that does
     /// not decode.
     Skipped,
@@ -563,13 +567,16 @@ fn take_into(
             .get_mut(at)
             .and_then(|choice| choice.then.take().map(|then| (choice, then)))
         else {
-            entry.finish(matches!(entry.state, State::Shown { .. }));
+            entry.finish_request(matches!(entry.state, State::Shown { .. }));
             continue;
         };
         match entry.state {
             State::Shown { .. } => choice.next = Some(then),
             _ => {
                 entry.state = State::Wanted;
+                if entry.size.take().is_some() {
+                    *came = came.saturating_add(1);
+                }
                 choice.is = Some(then);
             }
         }
@@ -735,6 +742,9 @@ enum State {
 
 struct Entry {
     node: NodeId,
+    /// None if the current layout gives the element no box.
+    near: Option<bool>,
+    size: Option<td_page::inline::NaturalSize>,
     /// An inline drawing (`Tree::drawing`), not an `img`.
     drawing: bool,
     state: State,
@@ -756,6 +766,7 @@ impl Entry {
 /// whether it is of the page's site and a foreign sheet named it, which
 /// fetches it as another site's (DESIGN.md §6, "Cookies").
 struct Backdrop {
+    near: bool,
     url: BudgetString,
     foreign: bool,
     state: State,
@@ -763,7 +774,7 @@ struct Backdrop {
 
 /// A way a page's styles name a background picture: the sheet and the
 /// text as written (td-css's `Images::sheet` and `Images::url`), and
-/// the picture's index, none past `MAX_BACKGROUNDS` or for a URL td-web
+/// the picture's index, none past the URL allowance or for a URL td-web
 /// does not fetch; kept in order of the key td-page finds it by
 /// (`url_key`).
 struct Key {
@@ -776,19 +787,50 @@ struct Key {
 /// Whether the styles named a URL before (`Pictures::named`); one not,
 /// with its key.
 enum Named {
-    Before,
+    Before(Option<usize>),
     New(u64),
+}
+
+// The binary expansion of len describes sorted runs, largest first.
+// An append joins only the trailing runs. Keys and URLs stay movable
+// without sorting their entire indices on every insertion.
+fn index_last<T>(items: &mut [T], key: fn(&T) -> u64) {
+    let len = items.len();
+    let run = len.isolate_lowest_one();
+    if let Some(last) = items.get_mut(len - run..) {
+        last.sort_unstable_by_key(key);
+    }
+}
+
+fn matching<T>(mut items: &[T], hash: u64, key: fn(&T) -> u64) -> impl Iterator<Item = &T> {
+    std::iter::from_fn(move || {
+        let size = 1usize.checked_shl(items.len().checked_ilog2()?)?;
+        let (run, rest) = items.split_at_checked(size)?;
+        items = rest;
+        Some(run)
+    })
+    .flat_map(move |run| {
+        let at = run.partition_point(|item| key(item) < hash);
+        run.get(at..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(move |item| key(item) == hash)
+    })
 }
 
 /// The window's pictures of the page it shows.
 pub struct Pictures {
     entries: BudgetVec<Entry>,
+    window: viewport::Window,
     event_next: usize,
     icon_pending: Option<BudgetShared<Pending>>,
     /// Its background pictures, in the order its layouts first named
     /// them, and the ways its styles name them.
     backdrops: BudgetVec<Backdrop>,
     keys: BudgetVec<Key>,
+    resolved: BudgetVec<(u64, usize)>,
+    key_bytes: usize,
+    url_bytes: usize,
     /// The next background picture to ask for.
     backdrop_next: usize,
     /// The `data:` background picture last handed to the render thread.
@@ -822,9 +864,9 @@ pub struct Pictures {
     settled: u32,
     laid_at: Option<u64>,
     /// `img`s with a `src`, a `srcset` or a `picture`'s `source`, and
-    /// drawings, past `MAX_PICTURES`.
+    /// drawings, past the bookkeeping allowance.
     past: Past,
-    /// Background pictures not taken: past `MAX_BACKGROUNDS`, or a URL
+    /// Background pictures not taken: past the URL allowance, or a URL
     /// past its bound. One written two ways can count twice.
     over: usize,
     /// Of the layout last gathered from, one more whose text the term had no
@@ -981,7 +1023,7 @@ impl Pictures {
         backgrounds: bool,
         access: Option<subresource::assets::Access>,
     ) -> Result<Option<Self>, BudgetError> {
-        let nodes = tree.pictures();
+        let nodes = tree.all_pictures();
         let icon = icon::find(tree, url, page, |url| match &access {
             Some(access) => access.asked(url),
             None => url,
@@ -994,11 +1036,46 @@ impl Pictures {
             Some(limit) => limit.picture_term(page, bytes)?,
             None => page.child(bytes)?,
         };
+        let prefix = if nodes.len() > td_page::inline::MAX_PICTURES {
+            tree.picture_source_prefix(MAX_SHARED_SOURCES)
+                .max(td_page::inline::MAX_PICTURES)
+        } else {
+            nodes.len()
+        };
+        let mut walk = tree.source_walk();
+        let any = nodes
+            .iter()
+            .take(prefix)
+            .any(|&node| sources::has_candidates(tree, &mut walk, node));
+        // On exceptionally large trees leave room for pixels and the
+        // other page resources sharing their parent. Include the shared
+        // pending answer and its charge on a scripted page.
+        let each = size_of::<Entry>()
+            + size_of::<Again>()
+            + size_of::<Place>()
+            + usize::from(any) * size_of::<Choice>()
+            + usize::from(access.is_some()) * (size_of::<Pending>() + 64);
+        let count = (term.limit().saturating_sub(term.used()) / 4 / each)
+            .max(td_page::inline::MAX_PICTURES)
+            .min(prefix);
+        let (nodes, excess) = nodes.split_at_checked(count).ok_or(BudgetError::Limit)?;
+        let mut past = Past::default();
+        for &node in excess {
+            if tree.listed_drawing(node) {
+                past.drawings += 1;
+            } else if tree.link(node).is_some() {
+                past.linked += 1;
+            } else {
+                past.images += 1;
+            }
+        }
         let mut entries = td_alloc::BudgetVec::with_capacity(&term, nodes.len())?;
         for &node in nodes {
-            let drawing = tree.drawing(node);
+            let drawing = tree.listed_drawing(node);
             entries.try_push(Entry {
                 node,
+                size: None,
+                near: None,
                 drawing,
                 event: None,
                 pending: (access.is_some() && !drawing)
@@ -1008,10 +1085,6 @@ impl Pictures {
                 look: None,
             })?;
         }
-        let mut walk = tree.source_walk();
-        let any = nodes
-            .iter()
-            .any(|&node| sources::has_candidates(tree, &mut walk, node));
         let mut choices =
             td_alloc::BudgetVec::with_capacity(&term, if any { nodes.len() } else { 0 })?;
         if any {
@@ -1042,6 +1115,7 @@ impl Pictures {
             let origin = BudgetString::copy(&term, url.origin()).ok()?;
             backdrops
                 .try_push(Backdrop {
+                    near: true,
                     url: blocking::page_text(&target, &term).ok()?,
                     foreign: true,
                     state: State::Wanted,
@@ -1060,11 +1134,15 @@ impl Pictures {
         };
         let made = Self {
             entries,
+            window: viewport::Window::default(),
             event_next: 0,
             icon_pending: (inbox.access.is_some() && inbox.icon_origin.is_some())
                 .then(|| BudgetShared::new(&term, Pending::default()))
                 .transpose()?,
+            url_bytes: backdrops.first().map_or(0, |icon| icon.url.len()),
             backdrops,
+            resolved: BudgetVec::new(&term)?,
+            key_bytes: 0,
             keys: BudgetVec::new(&term)?,
             backdrop_next: 0,
             backdrop_data_at: None,
@@ -1079,7 +1157,7 @@ impl Pictures {
             came: 0,
             settled: 0,
             laid_at: None,
-            past: tree.past(),
+            past,
             over: 0,
             unkept: 0,
             data_at: None,
@@ -1162,7 +1240,17 @@ impl Pictures {
                 new.filter(|&new| was.is_none_or(|was| worth(tree, img, was, new, env, term)))
             };
             match entry.state {
-                State::Wanted => choice.is = new,
+                State::Wanted | State::Refused(Why::Away) => {
+                    let same = choice.is.zip(new).is_some_and(|(old, new)| {
+                        old.holder == new.holder
+                            && old.attribute == new.attribute
+                            && old.span == new.span
+                    });
+                    if !same && entry.size.take().is_some() {
+                        self.came = self.came.saturating_add(1);
+                    }
+                    choice.is = new;
+                }
                 State::Asked => choice.then = over(choice.is),
                 // A replacement out or come: chosen again against it, and,
                 // out, against the picture shown should it be refused.
@@ -1180,12 +1268,16 @@ impl Pictures {
                 State::Refused(_) => {
                     if let Some(new) = over(choice.is) {
                         entry.state = State::Wanted;
+                        if entry.size.take().is_some() {
+                            self.came = self.came.saturating_add(1);
+                        }
                         choice.is = Some(new);
                         lowest = lowest.min(at);
                     }
                 }
             }
         }
+        self.window.changed();
         self.next = lowest;
         if whole {
             self.environment = *env;
@@ -1257,6 +1349,9 @@ impl Pictures {
             self.inbox.icon_origin.is_some(),
             self.icon_pending.as_deref(),
         );
+        if pictures || backdrops {
+            self.window.changed();
+        }
         pictures || backdrops
     }
 
@@ -1568,8 +1663,8 @@ impl Pictures {
     /// The background pictures the boxes of `laid`, the layout shown,
     /// name and none named before, each URL resolved against its sheet's
     /// (`sheets`, the page's gathered sheets) or the page's `base`, those
-    /// td-web fetches wanted: an `http` or `https` URL, at most
-    /// `MAX_BACKGROUNDS`, each once, one of the page's site once for each
+    /// td-web fetches wanted: an `http` or `https` URL, each once,
+    /// one of the page's site once for each
     /// way it is named, as its own or as another site's, which a foreign
     /// sheet's is (`Sheets::is_foreign`; DESIGN.md §6, "Cookies"). A box
     /// laid but not shown (`visibility: hidden`), or with no area, names
@@ -1583,6 +1678,7 @@ impl Pictures {
         if self.inbox.gone.load(Ordering::SeqCst) {
             return;
         }
+        self.window.changed();
         self.unkept = 0;
         let mut work = MAX_URL_WORK;
         laid.background_urls(|sheet, from, text| {
@@ -1590,11 +1686,19 @@ impl Pictures {
                 return true;
             };
             let hash = match self.named(sheet, text, &mut work) {
-                Some(Named::Before) => return true,
+                Some(Named::Before(_)) => return true,
                 Some(Named::New(hash)) => hash,
-                None => return false,
+                None => {
+                    self.unkept = 1;
+                    return false;
+                }
             };
-            if self.keys.len() >= MAX_BACKGROUND_KEYS {
+            let bytes = self
+                .key_bytes
+                .saturating_add(text.len())
+                .saturating_add(size_of::<Key>());
+            if bytes > BACKGROUND_NAMES {
+                self.unkept = 1;
                 return false;
             }
             let data = is_data(text);
@@ -1609,6 +1713,7 @@ impl Pictures {
                         .map_or(0, str::len),
                 };
                 if !spend(&mut work, cost) {
+                    self.unkept = 1;
                     return false;
                 }
             }
@@ -1639,7 +1744,7 @@ impl Pictures {
                 })()
             };
             let Ok(at) = at else {
-                self.unkept = usize::from(work != 0);
+                self.unkept = 1;
                 return false;
             };
             if self
@@ -1654,7 +1759,8 @@ impl Pictures {
             {
                 return false;
             }
-            self.keys.sort_unstable_by_key(|key| key.hash);
+            self.key_bytes = bytes;
+            index_last(&mut self.keys, |k| k.hash);
             true
         });
     }
@@ -1669,11 +1775,7 @@ impl Pictures {
             return None;
         }
         let hash = url_key(sheet, text);
-        let from = self.keys.partition_point(|key| key.hash < hash);
-        for key in self.keys.get(from..)?.iter() {
-            if key.hash != hash {
-                break;
-            }
+        for key in matching(&self.keys, hash, |k| k.hash) {
             if !spend(work, 1) {
                 return None;
             }
@@ -1684,7 +1786,7 @@ impl Pictures {
                 return None;
             }
             if key.text.as_str() == text {
-                return Some(Named::Before);
+                return Some(Named::Before(key.at));
             }
         }
         Some(Named::New(hash))
@@ -1692,7 +1794,7 @@ impl Pictures {
 
     /// The background picture fetched from `url`, as another site's when
     /// `foreign`, or decoded from it, a `data:` one, wanted if it is new;
-    /// none past `MAX_BACKGROUNDS`, or a URL past `MAX_URL`, or a `data:`
+    /// none past the URL allowance, or a URL past `MAX_URL`, or a `data:`
     /// one past `MAX_DATA_URL`. Each URL of its length compared is taken
     /// from `work`, refused `Limit` once it is spent.
     fn backdrop_of(
@@ -1701,13 +1803,16 @@ impl Pictures {
         foreign: bool,
         work: &mut usize,
     ) -> Result<Option<usize>, BudgetError> {
-        let mut left = MAX_BACKGROUND_BYTES;
-        for (at, b) in self.backdrops.iter().enumerate() {
-            left = left.saturating_sub(b.url.len());
-            if (at == 0 && self.inbox.icon_origin.is_some())
-                || b.foreign != foreign
-                || b.url.as_str().len() != url.len()
-            {
+        if !spend(work, url.len().saturating_add(URL_READ)) {
+            return Err(BudgetError::Limit);
+        }
+        let hash = url_key(Some(u16::from(foreign)), url);
+        for &(_, at) in matching(&self.resolved, hash, |pair| pair.0) {
+            if !spend(work, 1) {
+                return Err(BudgetError::Limit);
+            }
+            let b = self.backdrops.get(at).ok_or(BudgetError::Limit)?;
+            if b.foreign != foreign || b.url.len() != url.len() {
                 continue;
             }
             if !spend(work, url.len()) {
@@ -1721,19 +1826,27 @@ impl Pictures {
             true => MAX_DATA_URL,
             false => crate::address::MAX_URL,
         };
-        if self.backdrops.len() >= MAX_BACKGROUNDS || url.len() > most.min(left) {
+        let left = MAX_BACKGROUND_BYTES.saturating_sub(self.url_bytes);
+        if url.len() > most.min(left) {
             self.over = self.over.saturating_add(1);
             return Ok(None);
         }
         td_alloc::BudgetVec::try_reserve(&mut self.backdrops, 1)?;
+        td_alloc::BudgetVec::try_reserve(&mut self.resolved, 1)?;
+        let at = self.backdrops.len();
+        let bytes = url.len();
         let url = BudgetString::copy(&self.term, url)?;
         self.inbox.add_background()?;
         self.backdrops.try_push(Backdrop {
+            near: true,
             url,
             foreign,
             state: State::Wanted,
         })?;
-        Ok(Some(self.backdrops.len() - 1))
+        self.url_bytes += bytes;
+        self.resolved.try_push((hash, at))?;
+        index_last(&mut self.resolved, |pair| pair.0);
+        Ok(Some(at))
     }
 
     /// Whether any is still to be asked for, or a replacement.
@@ -1944,7 +2057,7 @@ impl Pictures {
     fn refuse(&mut self, at: usize, why: Why) {
         self.mark(at, State::Refused(why));
         if let Some(entry) = self.entries.get_mut(at) {
-            entry.finish(false);
+            entry.finish_request(false);
         }
     }
 
@@ -2036,6 +2149,14 @@ impl Pictures {
         );
         match below {
             Ok(Some(below)) => {
+                if self
+                    .entries
+                    .get_mut(at)
+                    .and_then(|e| e.size.take())
+                    .is_some()
+                {
+                    self.came = self.came.saturating_add(1);
+                }
                 choice.is = Some(below);
                 true
             }
@@ -2077,6 +2198,7 @@ impl Pictures {
     /// a page's worth takes one place in the render thread's lane; each
     /// alone only if the term refuses their list.
     pub fn settle(&mut self, laid: Option<&Laid>, mut let_go: impl FnMut(Dropped)) {
+        self.window.changed();
         self.settled = self.came;
         self.batch_from = None;
         let replaced = self
@@ -2110,6 +2232,9 @@ impl Pictures {
         // A picture painted again takes its place, the same picture at
         // its box; a replacement come in the same settle takes it after.
         for (entry, again) in self.entries.iter_mut().zip(self.agains.iter_mut()) {
+            if matches!(entry.state, State::Shown { .. }) {
+                entry.size = None;
+            }
             let Some((inline, came)) = again.arrived.take() else {
                 continue;
             };
@@ -2434,6 +2559,7 @@ impl Pictures {
         else {
             return false;
         };
+        self.window.changed();
         self.repaint_at = None;
         // The next is looked for by the next `repaint`.
         self.repaint_wanted = true;
@@ -2488,6 +2614,7 @@ impl Pictures {
     /// Laid at a new width, height or scale, one refused for want of work
     /// is to be asked again once `repaint` gives the work again.
     pub fn looked(&mut self, laid: &Laid) {
+        self.window.laid();
         // A drawing skipped for want of a box, as a media rule hid it, is
         // wanted again once this layout gives it one; stopped, if Escape
         // stopped the pictures meanwhile, its inbox closed to it.
@@ -2525,19 +2652,27 @@ impl Pictures {
     /// in `env` (`sources::density_in`), `tree` the page's.
     pub fn set(&self, tree: &Tree, env: &Environment, memory: &Budget) -> Result<Set, BudgetError> {
         let mut shown = BudgetVec::new(memory)?;
+        let mut sizes = BudgetVec::new(memory)?;
         for (at, entry) in self.entries.iter().enumerate() {
+            let density = || {
+                self.choices
+                    .get(at)
+                    .and_then(|choice| choice.is)
+                    .filter(|is| is.attribute == Attribute::Srcset)
+                    .map(|is| sources::density_in(tree, entry.node, is, env, &self.term))
+            };
             if let State::Shown { inline, came } = &entry.state {
                 if *came <= self.settled {
                     let laid = Shown::new(entry.node, inline.try_clone()?);
-                    let is = self.choices.get(at).and_then(|choice| choice.is);
-                    let laid = match is.filter(|is| is.attribute == Attribute::Srcset) {
-                        Some(is) => {
-                            laid.at(sources::density_in(tree, entry.node, is, env, &self.term))
-                        }
+                    shown.try_push(match density() {
+                        Some(density) => laid.at(density),
                         None => laid,
-                    };
-                    shown.try_push(laid)?;
+                    })?;
+                    continue;
                 }
+            }
+            if let Some(size) = entry.size {
+                sizes.try_push((entry.node, density().map_or(size, |d| size.at(d))))?;
             }
         }
         // Each way the styles name a background picture come by then.
@@ -2554,7 +2689,9 @@ impl Pictures {
                 }
             }
         }
-        Ok(Set::new(shown, &self.term, self.work)?.with_backdrops(backdrops))
+        Ok(Set::new(shown, &self.term, self.work)?
+            .with_sizes(sizes)
+            .with_backdrops(backdrops))
     }
 
     /// Whether a picture, or a replacement, is still to be asked for or
@@ -2576,7 +2713,10 @@ impl Pictures {
     pub fn busy(&self) -> bool {
         let again = (self.repaint_at.is_some() || self.repaint_wanted)
             && !self.inbox.gone.load(Ordering::SeqCst);
-        self.out() || self.came > self.settled || again
+        self.out()
+            || self.came > self.settled
+            || again
+            || (self.window.scan && !self.inbox.stopped())
     }
 
     /// `Escape`: those not come are let go, their fetches asking no
@@ -2584,10 +2724,11 @@ impl Pictures {
     /// come, taken under the same lock, are kept, so none is let go
     /// here. Whether any was still out.
     pub fn stop(&mut self) -> bool {
-        self.discard_events();
         if !self.out() {
             return false;
         }
+        self.discard_events();
+        self.window.cancel();
         let mut places = self
             .inbox
             .places
@@ -2646,7 +2787,7 @@ impl Pictures {
     /// copy was refused. One with no box, `display: none`, counts as
     /// shown, a drawing refused for having none too. `opens` says whether a
     /// click on a node opens its picture alone, and of none, on an unlinked
-    /// `img` past `MAX_PICTURES`, which has no entry here.
+    /// `img` past the bookkeeping allowance, which has no entry here.
     pub fn count(
         &self,
         drawn: impl Fn(NodeId) -> bool,
@@ -2684,6 +2825,7 @@ impl Pictures {
                 // A drawing with no box, as a sprite sheet is, shows
                 // nothing to miss: shown, as a picture with none is.
                 State::Refused(Why::Skipped) if entry.drawing => count.shown += 1,
+                State::Refused(Why::Away) if entry.near.is_none() => count.shown += 1,
                 State::Refused(why) => {
                     count.not += 1;
                     count.stopped |= *why == Why::Stopped;
@@ -4247,16 +4389,15 @@ pub(crate) mod tests {
     }
 
     /// A page's background pictures are wanted from its layout, each URL
-    /// once however its boxes write it, at most `MAX_BACKGROUNDS`, a
-    /// layout shown again naming nothing new; those past it are counted,
-    /// each way it is written; `Escape` stops those out,
+    /// once however its boxes write it, a layout shown again naming
+    /// nothing new, even above the eager count. `Escape` stops those out,
     /// counted not shown.
     #[test]
     fn background_pictures_are_gathered_once_and_stopped() {
         let url = Url::parse("https://bg.example/p").unwrap();
         let page = Budget::new(64 << 20).unwrap();
         let mut markup = String::from("<body>");
-        for n in 0..MAX_BACKGROUNDS + 2 {
+        for n in 0..EAGER_BACKGROUNDS + 2 {
             markup.push_str(&format!(
                 "<div style='height:1px;background:url(/{n}.png)'></div>\
                  <div style='height:1px;background:url(https://bg.example/{n}.png)'></div>"
@@ -4277,11 +4418,11 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         pictures.gather(&laid, None, &url);
-        assert_eq!(pictures.backdrops.len(), MAX_BACKGROUNDS);
-        assert_eq!(pictures.keys.len(), 2 * (MAX_BACKGROUNDS + 2));
+        assert_eq!(pictures.backdrops.len(), EAGER_BACKGROUNDS + 2);
+        assert_eq!(pictures.keys.len(), 2 * (EAGER_BACKGROUNDS + 2));
         assert!(pictures.wanted());
         pictures.gather(&laid, None, &url);
-        assert_eq!(pictures.keys.len(), 2 * (MAX_BACKGROUNDS + 2));
+        assert_eq!(pictures.keys.len(), 2 * (EAGER_BACKGROUNDS + 2));
         // One whose text finds no room to be noted is counted once, however
         // often a layout names it.
         let term = pictures.term.try_clone().unwrap();
@@ -4289,7 +4430,7 @@ pub(crate) mod tests {
         let one = crate::made::laid("<div style='height:1px;background:url(/x.png)'></div>");
         for _ in 0..3 {
             pictures.gather(&one, None, &url);
-            assert_eq!(pictures.count(|_| true, |_| true).large, 5);
+            assert_eq!(pictures.count(|_| true, |_| true).large, 1);
         }
         drop(full);
         pictures.gather(&laid, None, &url);
@@ -4298,7 +4439,7 @@ pub(crate) mod tests {
         assert_eq!(count.alone, 0, "a click opens no background");
         assert_eq!(
             (count.of, count.not, count.large, count.stopped, count.out),
-            (MAX_BACKGROUNDS + 4, MAX_BACKGROUNDS + 4, 4, true, false)
+            (EAGER_BACKGROUNDS + 2, EAGER_BACKGROUNDS + 2, 0, true, false)
         );
         assert!(!pictures.out());
     }
@@ -4317,14 +4458,130 @@ pub(crate) mod tests {
             let within = "<svg width=4 height=4></svg>".repeat(MAX_PICTURES);
             let laid = crate::made::laid(&format!("{within}{beyond}"));
             let env = Environment::default();
-            let pictures = Pictures::new(laid.tree(), &url, &page, 16 << 20, FIT_WORK, &env)
+            let pictures = Pictures::new(laid.tree(), &url, &page, 96 << 10, FIT_WORK, &env)
                 .unwrap()
                 .unwrap();
+            assert_eq!(pictures.entries.len(), MAX_PICTURES);
             let count = pictures.count(|_| true, |_| true);
             assert_eq!((count.of, count.not), (MAX_PICTURES + 1, 1), "{beyond}");
             assert_eq!((count.large, count.alone), (large, alone), "{beyond}");
             assert_eq!(pictures.count(|_| true, |_| false).alone, 0, "{beyond}");
         }
+    }
+
+    fn windowed(laid: &Laid) -> Pictures {
+        Pictures::new(
+            laid.tree(),
+            &Url::parse("https://example.org/t").unwrap(),
+            &Budget::new(64 << 20).unwrap(),
+            12 << 20,
+            FIT_WORK,
+            &Environment::default(),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn extended_galleries_bound_repeated_source_input() {
+        let laid = crate::made::laid(&format!(
+            "<picture><source srcset=x sizes='{}'>{}</picture>",
+            "s".repeat((MAX_SHARED_SOURCES / 256) - 1),
+            "<img src=y>".repeat(280)
+        ));
+        let pictures = windowed(&laid);
+        assert_eq!(pictures.entries.len(), 256);
+        assert_eq!(pictures.past.images, 24);
+    }
+
+    #[test]
+    fn picture_eviction_batches_the_lane_and_a_refused_layout_goes_idle() {
+        let laid = crate::made::laid(&format!(
+            "<style>img{{width:2px;height:2px}}</style>{}<div style='height:5000px'></div>",
+            "<img src=/x>".repeat(140)
+        ));
+        let mut pictures = windowed(&laid);
+        let body = png(2, 2);
+        for entry in pictures.entries.iter_mut() {
+            let Outcome::Shown(inline) =
+                decoded(&body, None, (1., 1.), &pictures.term, &pictures.inbox, true)
+            else {
+                panic!("small PNG");
+            };
+            entry.state = State::Shown { inline, came: 0 };
+        }
+        let mut released = Vec::new();
+        pictures.viewport(&laid, 2000, |old| released.push(old));
+        assert_eq!(released.len(), 1);
+        assert!(matches!(released.first(),Some(Dropped::Inlines(list)) if list.len() == 140));
+        assert!(pictures.busy());
+        pictures.settle(Some(&laid), drop);
+        assert!(!pictures.stop());
+        assert!(pictures.busy());
+        // The old layout stays on screen when its successor is refused.
+        pictures.viewport(&laid, 2000, drop);
+        assert!(!pictures.busy());
+        assert!(!pictures.stop());
+        assert!(!pictures.busy());
+    }
+
+    #[test]
+    fn a_picture_size_follows_sizes_until_a_different_source_is_chosen() {
+        let laid = crate::made::laid("<img sizes='50vw' srcset='a.png 640w, b.png 1600w'>");
+        let mut pictures = windowed(&laid);
+        let node = laid.tree().all_pictures()[0];
+        let body = png(100, 50);
+        let Outcome::Shown(inline) =
+            decoded(&body, None, (1., 1.), &pictures.term, &pictures.inbox, true)
+        else {
+            panic!("small PNG");
+        };
+        pictures.entries[0].state = State::Shown { inline, came: 0 };
+        let term = pictures.term.try_clone().unwrap();
+        let hold = term.charge(term.limit() / 2).unwrap();
+        pictures.viewport(&laid, 2000, drop);
+        drop(hold);
+        let page = Budget::new(1 << 20).unwrap();
+        for (width, natural) in [(1280., 100), (640., 50)] {
+            let env = Environment {
+                width,
+                ..Environment::default()
+            };
+            pictures.rechoose(laid.tree(), &env);
+            let set = pictures.set(laid.tree(), &env, &page).unwrap();
+            assert!(set.get(node).is_none());
+            assert_eq!(set.intrinsic(node).unwrap().width, Some(natural * 64));
+        }
+        let env = Environment {
+            width: 1600.,
+            ..Environment::default()
+        };
+        pictures.rechoose(laid.tree(), &env);
+        let set = pictures.set(laid.tree(), &env, &page).unwrap();
+        assert!(set.intrinsic(node).is_none());
+    }
+
+    #[test]
+    fn after_a_relayout_a_scroll_resumes_lookahead_and_hidden_images_count_as_shown() {
+        let laid = crate::made::laid(&format!(
+            "<style>body{{margin:0}} img{{display:block}}</style><div style='height:530px'></div>\
+             <img src=y><div style='display:none'>{}</div>",
+            "<img src=x>".repeat(MAX_PICTURES)
+        ));
+        let mut p = windowed(&laid);
+        let term = p.term.try_clone().unwrap();
+        let hold = term.charge(term.limit() / 2).unwrap();
+        p.viewport(&laid, 1, drop);
+        let count = p.count(|_| true, |_| true);
+        assert_eq!(
+            (count.shown, count.not, count.large, count.out),
+            (MAX_PICTURES, 1, 0, false)
+        );
+        drop(hold);
+        p.looked(&laid);
+        p.viewport(&laid, 2, drop);
+        assert!(matches!(p.entries[0].state, State::Wanted));
+        assert!(p.wanted());
     }
 
     /// A drawing in the page that found no room is not said to be too large
@@ -4375,7 +4632,7 @@ pub(crate) mod tests {
         .unwrap();
         let long = "z".repeat(16 << 10);
         // Keys sharing its long prefix and length, its own among them.
-        for n in 0..MAX_BACKGROUND_KEYS {
+        for n in 0..256 {
             let text = format!("{}{n:03}", &long[3..]);
             let hash = url_key(None, &text);
             pictures
@@ -4393,7 +4650,7 @@ pub(crate) mod tests {
         let mut work = MAX_URL_WORK;
         assert!(matches!(
             pictures.named(None, &held, &mut work),
-            Some(Named::Before)
+            Some(Named::Before(_))
         ));
         assert_eq!(MAX_URL_WORK - work, 2 * held.len() + URL_READ + 1);
         let mut work = MAX_URL_WORK;

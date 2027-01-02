@@ -4217,9 +4217,9 @@ boxes, or to background tiles, that are not a whole multiple of that,
 the working peak of the one being decoded, charged before it
 begins and returned once it is kept, and their bookkeeping (each
 picture's entry, its inbox with one slot per admitted picture,
-each background picture's URL and the ways
-its styles name it, some 5 MiB at most by their bounds
-("Subresources", "Background pictures"), a fetch's URL, the URL of a
+each background picture's URL and the ways its styles name it,
+their indices and reserved capacity ("Subresources", "Background
+pictures"), a fetch's URL, the URL of a
 `data:` picture being decoded, and, on a page with candidates, each
 picture's choice). The set a layout lays its pictures from is on the
 page's budget beside it, and copies the text of each way a style
@@ -4552,9 +4552,20 @@ Inline pictures are each `img` whose `src`, ASCII white
 space trimmed, is not blank, or with a `srcset` not blank and within
 `MAX_SRCSET_BYTES` (64 KiB, a longer one counted absent), or whose
 parent `<picture>` has such a `srcset` on a `<source>` before it, and
-each inline drawing (below, "Inline drawings"), in tree order, at most
-`MAX_PICTURES` (128) a page, those past it keeping their placeholders
-(a drawing's being none). Each is one candidate (td-page's `sources`),
+each inline drawing (below, "Inline drawings"), in tree order.
+Use td-page's `all_pictures` index. Admit entries, inbox slots, repaint
+records and any choices and scripted pending answers against a quarter
+of the free pictures term, always attempting the first `MAX_PICTURES`
+(128) when present. The estimate includes 64 bytes of shared allocation
+overhead per pending answer. The term itself charges the actual storage.
+For the extended list also bound repeated source inputs. Count the
+bytes of `srcset`, `sizes`, `media` and `type` on preceding sources
+for each img that can consult them. The prefix through
+`MAX_SHARED_SOURCES` (16 MiB), or the first 128 if more, bounds both
+candidate selection and comparisons for carrying individual requests.
+Images outside a picture spend none of it. Keep placeholders past
+either allowance and count the excess by kind of link and drawing.
+Each entry has a candidate (td-page's `sources`),
 chosen as the page's pictures are made, for the environment the page
 is laid for, and again for another (below, "Choosing again"). HTML's
 "parse a srcset attribute" reads the
@@ -4664,8 +4675,8 @@ each picture is chosen again for that environment: a height too, as a
 `sizes` or `media` in `vh`, `height` or `orientation` follows it. The
 relayout's own coalescing is the debounce: a step of a resize another
 overtook, though its layout came, chooses nothing, so each settled
-relayout at a new size, scheme or scale chooses once, `select` for each of at
-most `MAX_PICTURES` pictures, a picture's sources walked once. A page
+relayout at a new size, scheme or scale chooses once for each admitted
+picture, a picture's sources walked once. A page
 with no candidates chooses nothing and asks nothing. A `sizes` or
 `media` td-css is refused the term's memory for, the state a page
 that fills the term is in, answers nothing: the layout keeps the
@@ -4848,8 +4859,8 @@ each fetch thread, navigations' and pictures', so a handoff never waits
 behind another's. Its worst case: a page whose pictures' origin never
 answers holds six slots, and six of the service's workers, for
 `PICTURE_WAIT` (30 s) after each ask, plus a name lookup, and asks
-no other once it is left: shown, a page of `MAX_PICTURES` such
-pictures holds them six at a time for up to 11 minutes. The next
+no other once it is left. For example, 128 such pictures hold the
+slots six at a time for up to 11 minutes. The next
 page's sheets are fetched two at a time meanwhile
 (`a_page_of_tarpit_pictures_holds_back_no_navigation_or_sheet`, its
 pictures waiting 20 s, the next page styled within 10 s and no picture
@@ -4936,8 +4947,8 @@ td-html's
 decoded, a longer `src` dropping the page to its text (rung 3), so
 `MAX_PICTURE_BODY` does not bind it. td-web keeps no cache: each `img`
 is its own fetch, the same `src` twice fetched twice (in the corpus at
-most five of a page's 81), and one its layout lays no box for,
-`display: none`, is fetched all the same, the layout not consulted.
+most five of a page's 81). On a small page even an image with no box
+is fetched. On a windowed page the layout determines demand as below.
 Each picture is fetched on a thread of its own, which hands a `2xx`
 reply's body to the render thread; a `data:` picture is decoded by the
 render thread from the page's tree, with no request and no slot, one on
@@ -5037,10 +5048,43 @@ is laid for no other cause meanwhile. One that let the layout go first
 runs on, so the page is never left unlaid while the navigation is out.
 A relayout asked during a navigation when none was running at its
 start runs ahead of the navigation's page on the render thread, as
-before. A page of `MAX_PICTURES` 1x8192 pictures laid 8192x1
+before. A page of 128 1x8192 pictures laid 8192x1
 is laid in a few ms, and a navigation from it is shown in 26 ms
 (`a_navigation_cancels_the_relayout_of_the_page_shown`, release
 build).
+
+**Pictures near the viewport.** Above 128 admitted inline pictures or
+`EAGER_BACKGROUNDS` (64) distinct backgrounds, excluding the tab icon,
+ask for pictures in the viewport and one viewport above and below it.
+Use the same window on a smaller page once scrolled under pressure.
+Above half the pictures term use only the viewport. Restore lookahead
+on a scroll below a quarter. Track scroll separately from the last
+scan so layout and answer changes do not lose the pressure transition.
+
+Use the displayed layout in CSS pixels, including the movement of
+inner boxes and the page's zoom. Always include fixed boxes and the
+canvas. A background is wanted if any box in range uses it. Recheck
+after a scroll, layout, new choice, answer or replacement. Do not
+cancel a fetch in flight. A picture outside the band waits without
+holding a slot or keeping the window busy. An element without a box
+counts as shown. Revisit it when a layout gives it one. Carry deferred
+entries through compatible scripted snapshots even on a shorter page.
+
+When a raster leaves the band, keep its natural size and density and
+send its decoded pixels to the render thread. Batch a scroll's releases
+into one lane item. If the list will not fit, release one and reconsider
+the rest after settling. Relayout drops the old fitted copies. A size
+without pixels follows `sizes` as the shown picture would, and goes away
+when the candidate changes. On return ask through the same policy,
+slots and decoder again. Keep the size through the settle that
+publishes the restored pixels. Wait for a queued load event before
+evicting its picture. Restoring the same picture issues no second
+DOM load event. A replacement chosen during restoration still gets
+its own event. Retry a visible room refusal once after a layout has
+released old copies. An absent successor does not keep polling alive.
+A painted SVG stays resident once admitted so scrolling cannot spend
+the page's lifetime reading and painting allowances on the same image
+again. Pending replacements and repaints finish before eviction.
 
 `Escape` stops a navigation out first, then the page's pictures still
 to come (§8): those not come are let go, their fetches asking no
@@ -5049,7 +5093,7 @@ stay. The status row says `pictures stopped`, then `N of the page's M
 pictures are not shown; Ctrl+R asks again`, and a reload, a navigation
 like any, asks for them anew. While pictures come it says `loading
 pictures, K of M shown`, and once all are settled `N of the page's M
-pictures are not shown` for those past `MAX_PICTURES`, refused or
+pictures are not shown` for deferred pictures, those past memory, refused or
 failed, or whose copy the layout shown refused (`the page's picture is
 not shown` when it names one); one with no box counts as shown. A page
 let go, overtaken, reloaded or stepped down to rung 3 lets its pictures
@@ -5111,8 +5155,13 @@ and a URL named before is found by a hash of its sheet and text
 read for is held to `MAX_URL_WORK` (4 MiB), each URL its bytes and
 `URL_READ` (64) more, a unit for each entry of its hash walked past
 and its bytes again for each text compared. Resolving a new key also
-counts the bytes of its base URL. Once the work is spent, later boxes
-name none. Each layout is read from its first box, so on a page
+counts its base URL and the same hash and comparison costs for the
+resolved URL. Both indices use sorted runs of power-of-two lengths,
+joining the trailing runs on insertion. Lookups check equality within
+each run's matching hashes. A viewport scan gets its own
+`MAX_URL_WORK` allowance for names in range. An incomplete scan leaves
+background demand unchanged. Once gathering spends its work, later
+boxes name none. Each layout is read from its first box, so on a page
 whose layouts name the same values in the same order those boxes stay
 unnamed, their pictures undrawn. A `data:` URL
 is its own whatever its base, never joined. Another is joined as CSS
@@ -5131,17 +5180,15 @@ draws nothing. A `data:` picture waiting for the lane holds back no
 `Sheets::is_foreign`: had from another site, by any of its redirect
 hops, or imported at any depth by one that was); a `style` element's
 or attribute's is not, and a gathered sheet's with no gathered sheets
-at hand is. Each URL is fetched once whatever names it, but one of the
+at hand is. Each URL has one entry whatever names it, but one of the
 page's site once for each way it is named, as its own or as another
 site's, so a foreign
 sheet's box never shows a picture fetched with the page's cookies nor
 holds back the page's own sheet's from them; a `data:` one, asking
-nothing, is kept once by its URL alone. They are at most
-`MAX_BACKGROUNDS` (64) a page, and the ways a page's styles name
-them, a sheet and a text each, at most `MAX_BACKGROUND_KEYS` (256);
-one past the first is counted not shown, one past the second draws
-nothing. Their texts are the pictures term's
-bookkeeping ("Memory"). Each network address can use up to the
+nothing, is kept once by its URL alone. The ways a page's styles
+name them, a sheet and text each, use at most `BACKGROUND_NAMES`
+(4 MiB) of keys and text together, charged to the pictures term
+("Memory"). Each network address can use up to the
 browser's 64 KiB after joining, each `data:` URL up to `MAX_DATA_URL`.
 Together the stored background URLs, including a tab icon, hold at
 most 1 MiB. A new one that does not fit is counted not shown.
@@ -5149,8 +5196,10 @@ Reserve its name, request and inbox slot together before scheduling
 it. If admission fails, count the first unrecorded name once and
 try again when gathering the next layout.
 The text of each way a URL was written uses at most td-css's longest
-token. With the URL of the `data:` picture being decoded this comes
-to about 5 MiB in all. A layout's set copies the text of each way
+token. The two allowances bound the stored URLs and names together
+to 5 MiB. Background entries, sorted indices, inbox slots and excess
+capacity also charge the pictures term. A layout's set copies the
+text of each way
 whose picture has come, at most 4 MiB, into the page's budget. A page
 whose `style` elements, gathered sheets and `style` attributes hold
 no `url(` or `src(` (td-page's `sheets::names_url`) makes no
@@ -5198,7 +5247,7 @@ what td-html reads of the rest. The painting is bounded four ways:
   as its page is left, reloaded or stopped, so a page gone ends its
   painting within the painter's 64 rows.
 - **Reading.** td-svg bounds each picture's reading by its own work
-  (`MAX_WORK`), not by the paint work, so a page's 128 pictures could
+  (`MAX_WORK`), not by the paint work, so even 128 pictures could
   each spend it: 128 bodies of 4.7 KiB, a group of 1100 empty comments
   used 24 by 24 by 24 times, each child stepped over a unit, took about
   7 s to read, measured on this host. A page's SVG pictures, fetched and
@@ -5269,7 +5318,7 @@ and lower, before one is refused; on the host, 1.4 to 2.3 ns a unit
 | a 1920x1080 gradient ground              | 49.4 Mi: 2, then 9 lower     | 198 Mi: 6 lower             |
 | 1024 translucent 2048 px squares         | 1030 Mi: none                | 4110 Mi: none               |
 
-128 is `MAX_PICTURES`. What degrades is what passes an attempt's 64 Mi
+The table uses 128 pictures. What degrades is what passes an attempt's 64 Mi
 at the window's scale, a large gradient at scale 2 above all, painted
 at 1 or lower and drawn scaled; a picture drawn in many ops that passes
 64 Mi there and costs 32 to 64 Mi at half of it; and what a nearly
@@ -7299,7 +7348,7 @@ synthesis); an inline box's background picture and
 `background-attachment: fixed` (below, "Background pictures"), and
 leaving out the pictures of a box of `opacity: 0`, which paints
 nothing but whose pictures are still named, fetched and laid, counted
-against `MAX_BACKGROUNDS` and `MAX_TILES`; and transforms, which
+against the background URL allowance and `MAX_TILES`; and transforms, which
 td-css does not compute; SVG and MathML, outside td-dom's projection;
 frames, `object`, `embed`, `video` and `audio`; and `:visited`, which
 td-css never matches.
