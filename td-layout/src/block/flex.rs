@@ -1921,13 +1921,12 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                 self.retain = self.retain.checked_add(1).ok_or(Error::Invalid)?;
                 retained = true;
             }
-            // Laid again only where a flex container or the column's
-            // height is definite, an item holding percentages then is and
-            // is the last marked (`laid_again`).
+            // In a definite column an item holding percentages is
+            // always laid again and is the last marked (`laid_again`).
             let pending = match self.flex.get(at).ok_or(Error::Invalid)?.source {
                 Source::Element(c) if marking && !settled => {
                     let c = self.styled.box_node(c).ok_or(Error::Invalid)?;
-                    let again = place.definite.is_some() || self.flex_container(c)?;
+                    let again = place.definite.is_some() || self.needs_column_height(c)?;
                     again.then(|| self.mark(at)).flatten()
                 }
                 _ => None,
@@ -2023,10 +2022,15 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         }
         Ok(Some(first))
     }
+    /// Even an indefinite used height can place lines or items.
+    fn needs_column_height(&self, b: &BoxNode) -> Result<bool, Error> {
+        let style = self.styled.style(b.style).ok_or(Error::Invalid)?;
+        Ok(flex_container(style, b.kind) || Self::block_center(style, b.kind).is_some())
+    }
     /// Whether the column item `item` is laid again at its used size: in
     /// a column of `definite` height where its content holds percentages
-    /// of it or it is resized, else where it is resized and a flex
-    /// container.
+    /// of it or it is resized, else where it is resized and can place
+    /// content within that height.
     fn laid_again(&self, item: &FlexItem, definite: bool) -> Result<bool, Error> {
         if definite && item.wants() & PERCENT != 0 {
             return Ok(true);
@@ -2038,14 +2042,13 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         if !resized || definite {
             return Ok(resized);
         }
-        // In a column of least height its used height is no definite one
-        // for percentages: a flex container in it is laid at it, as its
-        // own content's, and nothing else.
+        // In a column of least height its used height stays indefinite
+        // for percentages.
         let Source::Element(child) = item.source else {
             return Ok(false);
         };
         let c = self.styled.box_node(child).ok_or(Error::Invalid)?;
-        self.flex_container(c)
+        self.needs_column_height(c)
     }
     /// Lays the column items `start..end` again at their main offsets, as
     /// resolved and placed, each marked by `resized` at its main size, the

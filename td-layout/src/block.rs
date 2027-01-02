@@ -560,6 +560,16 @@ impl Events {
         Ok(())
     }
 }
+/// Output laid together, moved once the block's height is known.
+struct BlockAlignment {
+    center: bool,
+    lines: usize,
+    boxes: usize,
+    markers: usize,
+    outer: (f64, f64, f64, f64),
+    baseline: Option<f64>,
+}
+
 #[derive(Clone, Copy)]
 struct Dimensions {
     width: f64,
@@ -1076,12 +1086,85 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         }
         Ok(())
     }
+    fn block_center(style: &ComputedStyle, kind: BoxKind) -> Option<bool> {
+        let center = match keyword(style, Property::AlignContent) {
+            "center" | "space-around" | "space-evenly" => true,
+            "end" | "flex-end" | "last baseline" => false,
+            _ => return None,
+        };
+        (!crate::grid_container(style, kind)).then_some(center)
+    }
+    fn block_alignment(
+        &mut self,
+        b: &BoxNode,
+        dims: &Dimensions,
+    ) -> Result<Option<BlockAlignment>, Error> {
+        let style = self.styled.style(b.style).ok_or(Error::Invalid)?;
+        let Some(center) = Self::block_center(style, b.kind) else {
+            return Ok(None);
+        };
+        // A flex or grid item may still be stretched after this pass.
+        self.flex_wants |= flex::HEIGHT;
+        if dims.height.unwrap_or(0.0).max(dims.min_height) <= 0.0 {
+            return Ok(None);
+        }
+        let lines = self.lines.len();
+        let markers = self.markers.len();
+        if self.retain == 0 {
+            self.filtered = (lines, markers);
+        }
+        self.retain = self.retain.checked_add(1).ok_or(Error::Invalid)?;
+        let outer = (self.left, self.top, self.right, self.bottom);
+        (self.left, self.top, self.right, self.bottom) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        Ok(Some(BlockAlignment {
+            center,
+            lines,
+            boxes: self.boxes.len(),
+            markers,
+            outer,
+            baseline: self.last_baseline.take(),
+        }))
+    }
+    fn align_block(&mut self, a: BlockAlignment, free: f64) -> Result<(), Error> {
+        let delta = if a.center { free / 2. } else { free };
+        let shift = units(delta.max(0.0)) / 64.0;
+        if shift > 0. {
+            self.move_down(
+                (
+                    (a.lines, self.lines.len()),
+                    (a.boxes, self.boxes.len()),
+                    (a.markers, self.markers.len()),
+                ),
+                shift,
+            )?;
+        }
+        self.last_baseline = self.last_baseline.map(|y| y + shift).or(a.baseline);
+        let (l, t, r, b) = (self.left, self.top, self.right, self.bottom);
+        (self.left, self.top, self.right, self.bottom) = a.outer;
+        if l <= r {
+            self.bounds(Rect {
+                x: l,
+                y: t + shift,
+                width: r - l,
+                height: b - t,
+            })?;
+        }
+        self.retain = self.retain.checked_sub(1).ok_or(Error::Invalid)?;
+        if self.retain == 0 {
+            self.keep_window()?;
+        }
+        Ok(())
+    }
     /// Whether `b` roots a block formatting context of its own, whose
     /// floats its lines alone see and its auto height holds: the root, a
     /// float, an inline-block, a caption, a flex or grid container or
-    /// item, or a
-    /// block whose overflow is neither visible nor clip (a table cell is
-    /// one too, which its table opens).
+    /// item, a block aligning its content or one whose overflow is
+    /// neither visible nor clip. A table opens one for each cell.
     fn opens_context(&self, b: &BoxNode) -> Result<bool, Error> {
         let style = self.styled.style(b.style).ok_or(Error::Invalid)?;
         Ok(b.kind == BoxKind::Block
@@ -1094,6 +1177,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
                 )
                 || !matches!(keyword(style, Property::OverflowX), "visible" | "clip")
                 || !matches!(keyword(style, Property::OverflowY), "visible" | "clip")
+                || keyword(style, Property::AlignContent) != "normal"
                 || (self.styled.lays_apart() && self.apart(b)?)))
     }
     /// Whether `b` is a flex or grid container or item.
@@ -1758,6 +1842,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
         };
         let natural_wanted = wants.is_some() && core::mem::take(&mut self.flex_natural);
         let mut content = None;
+        let mut alignment = None;
         let mut natural = if b.kind == BoxKind::Image {
             content = dims.auto_height;
             dims.height.unwrap_or(0.0)
@@ -1772,6 +1857,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             content = Some(own);
             used
         } else {
+            alignment = self.block_alignment(&b, &dims)?;
             let place = Place {
                 container: Rect {
                     x: content_x,
@@ -1827,6 +1913,9 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             .unwrap_or(natural)
             .min(dims.max_height)
             .max(dims.min_height);
+        if let Some(alignment) = alignment {
+            self.align_block(alignment, height - natural)?;
+        }
         if frame {
             let content = (content_x + offset.0, content_y + offset.1);
             self.frame_laid(id, &b, &dims, height, content, depth)?;
@@ -2877,6 +2966,173 @@ mod tests {
             (40.0, 20.0)
         );
     }
+    fn aligned(
+        html: &str,
+        css: &str,
+        window: Option<Range<f64>>,
+    ) -> (td_html::document::Document, Layout) {
+        let doc = td_html::document::parse(html).unwrap();
+        let mut request = Request::new(500., 300.);
+        request.window = window;
+        let out = {
+            let styled =
+                StyledDocument::new(&doc, &sheets(css), html.len(), Limits::default()).unwrap();
+            layout(&styled, &mut Metrics, &request).unwrap()
+        };
+        (doc, out)
+    }
+
+    #[test]
+    fn block_alignment_carries_baselines_and_visual_overflow() {
+        let (_, out) = aligned(
+            "<p>a<span>b</span>",
+            "span{display:inline-block;height:60px;align-content:center}",
+            None,
+        );
+        assert_eq!((out.lines[0].height, out.lines[0].baseline), (60., 35.));
+        assert_eq!(out.lines[1].y, 20.);
+        let (doc, out) = aligned(
+            "<div><p id=child>x</p></div>",
+            "div{height:70px;align-content:end}p{position:relative;top:25px}",
+            None,
+        );
+        assert_eq!(find(&doc, &out, "child").border.y, 75.);
+        assert_eq!(out.lines[0].y, 75.);
+        assert_eq!(out.height, 95.);
+        // In a column item the resolved size can differ from both its
+        // natural height and the original basis.
+        let (_, out) = aligned(
+            "<div><p>text</p></div>",
+            "div{display:flex;flex-direction:column;height:70px}p{flex:auto;align-content:center}",
+            None,
+        );
+        assert_eq!(out.lines[0].y, 25.);
+    }
+
+    #[test]
+    fn block_alignment_includes_settled_absolute_overflow() {
+        for positioned in ["div", "section"] {
+            for bottom in [0, 100] {
+                let css = format!("{positioned}{{position:relative}}div{{min-height:100px;align-content:end}} p{{position:absolute;bottom:{bottom}px;height:20px}} span{{display:block;height:50px}}");
+                let (doc, out) = aligned(
+                    "<section><div>flow<p><span id=child></span></p></div></section>",
+                    &css,
+                    None,
+                );
+                let inner = find(&doc, &out, "child").border;
+                assert_eq!(out.overflow.y, 0.);
+                assert_eq!(out.height, (inner.y + inner.height).max(100.));
+                assert!(out.overflow.y + out.overflow.height >= inner.y + inner.height);
+            }
+        }
+    }
+
+    #[test]
+    fn block_alignment_in_a_grown_column_item_leaves_percentages_auto() {
+        let (doc, out) = aligned(
+            "<div><p id=item><span id=child>text</span></p></div>",
+            "div{display:flex;flex-direction:column;min-height:70px}p{flex:auto;align-content:center}span{display:block;height:50%}",
+            None,
+        );
+        assert_eq!(find(&doc, &out, "item").content.height, 70.);
+        assert_eq!(find(&doc, &out, "child").content.height, 20.);
+        assert_eq!(out.lines[0].y, 25.);
+    }
+
+    #[test]
+    fn block_alignment_in_a_stretched_item_centres_the_avatar() {
+        let html = "<div><p id=pic><a><img width=40 height=40></a></p><p id=name>Name</p></div>";
+        for display in ["flex", "grid"] {
+            let css=format!("div{{display:{display};grid-template-columns:40px 1fr}} #pic{{align-content:center}} img{{vertical-align:top}} #name{{height:58px}}");
+            let (doc, out) = aligned(html, &css, None);
+            let pic = find(&doc, &out, "pic").content;
+            assert_eq!((pic.y, pic.height), (0., 58.), "{display}");
+            let image = out.lines.iter().find_map(|l| l.replaced.first()).unwrap();
+            assert_eq!((image.y, image.height), (9., 40.), "{display}");
+            assert_eq!(find(&doc, &out, "name").border.y, 0.);
+        }
+    }
+
+    #[test]
+    fn block_alignment_uses_the_content_box_and_safe_fallbacks() {
+        for (position, shift) in [
+            ("normal", 0.),
+            ("start", 0.),
+            ("flex-start", 0.),
+            ("baseline", 0.),
+            ("stretch", 0.),
+            ("last baseline", 40.),
+            ("space-between", 0.),
+            ("center", 20.),
+            ("space-around", 20.),
+            ("space-evenly", 20.),
+            ("end", 40.),
+            ("flex-end", 40.),
+        ] {
+            let css=format!("div{{padding:5px;min-height:80px;align-content:{position}}} p{{height:10px;margin:5px 0}}");
+            let (doc, out) = aligned(
+                "<div id=box>text<p id=child></p></div><hr id=next>",
+                &css,
+                None,
+            );
+            assert_eq!(find(&doc, &out, "box").content.y, 5.);
+            assert_eq!(out.lines[0].y, 5. + shift, "{position}");
+            assert_eq!(
+                find(&doc, &out, "child").border.y,
+                30. + shift,
+                "{position}"
+            );
+            assert_eq!(find(&doc, &out, "next").border.y, 90.);
+        }
+        let (_, out) = aligned(
+            "<div>one<br>two</div>",
+            "div{height:10px;align-content:center}",
+            None,
+        );
+        assert_eq!(out.lines[0].y, 0.);
+    }
+
+    #[test]
+    fn block_alignment_retains_moved_markers_and_lines_in_a_window() {
+        let html = "<div><ul><li>one</li><li>two</li></ul></div><p>next";
+        let css="div{height:160px;align-content:center} ul{height:80px;align-content:end;padding-left:24px}";
+        let (_, out) = aligned(html, css, None);
+        assert_eq!(
+            (out.lines[0].y, out.lines[1].y, out.lines[2].y),
+            (80., 100., 160.)
+        );
+        assert_eq!(out.markers.len(), 2);
+        assert_eq!(
+            out.markers[0].baseline,
+            out.lines[0].baseline + out.lines[0].y
+        );
+        let (_, part) = aligned(html, css, Some(84.0..98.0));
+        assert_eq!(part.lines.len(), 1);
+        assert_eq!(part.lines[0], out.lines[0]);
+        assert_eq!(part.markers.len(), 1);
+        assert_eq!(part.markers[0], out.markers[0]);
+        assert_eq!(part.boxes, out.boxes);
+        assert_eq!(part.height, out.height);
+    }
+
+    #[test]
+    fn block_alignment_contains_floats_without_moving_its_neighbours() {
+        let html = "<div id=wrap><p id=pic></p></div><p id=next>text";
+        for (css, y, h) in [
+            ("align-content:start", 0., 30.),
+            ("height:70px;align-content:end", 40., 70.),
+        ] {
+            let (doc, out) = aligned(
+                html,
+                &format!("#wrap{{{css}}} #pic{{float:left;width:15px;height:30px}}"),
+                None,
+            );
+            assert_eq!(find(&doc, &out, "wrap").content.height, h);
+            assert_eq!(find(&doc, &out, "pic").border.y, y);
+            assert_eq!(find(&doc, &out, "next").border.y, h);
+        }
+    }
+
     #[test]
     fn inline_images_have_attribute_placeholders_and_source_ids() {
         for (attributes, css, w, h) in [

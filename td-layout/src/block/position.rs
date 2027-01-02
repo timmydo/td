@@ -752,8 +752,9 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             }
             let border = g.border;
             if let Some(rect) = waiting.bounds {
+                // An ancestor can also have moved the box while it waited.
                 self.bounds(Rect {
-                    y: rect.y + dy,
+                    y: rect.y + (border.y - waiting.top),
                     ..rect
                 })?;
             }

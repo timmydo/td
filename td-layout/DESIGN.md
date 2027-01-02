@@ -682,6 +682,26 @@ flow (below, "Positioning"), and a `sticky` one where a static one would
 be. Layout reports overflow and scroll ranges (below, "Scroll ranges").
 The consumer owns clips, positions within ranges and stacking contexts.
 
+**Block alignment.** Following [Box Alignment 3 §5.1.1][align-block],
+a normal-flow block with `align-content` other than `normal` opens a
+formatting context. Its content moves as one within its content box,
+after floats and markers have contributed to its natural height.
+`center`, `space-around` and `space-evenly` take half the positive
+free height. `end`, `flex-end` and the `last baseline` fallback
+take all of it. Other values start at the top. Use safe alignment
+even for a scroll container or explicit `unsafe` (td-css drops the
+overflow position). Table cells keep their vertical alignment below.
+The positioning limits below apply to moved contents.
+
+A block that may move its content keeps the lines and markers above
+the window as a table does, until the outermost such move is final.
+As with flex items, each moved line, box and marker costs one unit.
+Move the overflow bounds and last in-flow baseline too. A flex or
+grid item that aligns this way can need layout again at its used
+height (below, "Flex" and "Grid").
+
+[align-block]: https://www.w3.org/TR/css-align-3/#distribution-block
+
 Tables are laid as grids (below, "Tables"). Inline-blocks are laid
 whole in their lines (below, "Inline-blocks"). Flex containers lay
 their items in rows, wrapping or not, or in a column (below, "Flex").
@@ -1205,8 +1225,9 @@ their box is in, and a context's floats shorten only the lines of
 blocks in it, not those in a context nested in it. Contexts are rooted
 by the root, each float, each table cell and caption, each flex
 container and flex item (below, "Flex"), and each block whose
-`overflow-x` or `overflow-y` is neither `visible` nor `clip`;
-td-css has no `flow-root`. A root's auto height reaches its floats' bottom margin
+`align-content` is not `normal` or whose `overflow-x` or `overflow-y`
+is neither `visible` nor `clip`. td-css has no `flow-root`.
+A root's auto height reaches its floats' bottom margin
 edges (§10.6.7); an ordinary block's does not, and its floats hang out
 of it, shortening lines after it.
 
@@ -1629,7 +1650,8 @@ moved by the difference, its boxes by their range, its lines and the
 markers on them by the box subtree their block lies in, among the
 block's lines, a marker of an item in it that laid no line by its
 item's box among those moved, and its own box made as tall as its
-insets make it. Its content is not laid again: a percentage height
+insets make it. Its overflow follows the whole vertical move, including
+any movement of an ancestor while it waited. Its content is not laid again: a percentage height
 within a box stretched so stays auto. A dropdown, `top: 100%` in a
 relative parent of auto height, so hangs below the parent wherever its
 lines end. A re-lay of a flex item drops what of it waited.
@@ -1640,11 +1662,11 @@ absolutely positioned boxes keeps every line until it is laid whole,
 then keeps the window's (§6): its output equals the filtered whole
 layout's, and its work and peak charge are the whole layout's.
 
-**Departures.** Boxes are moved, not laid again, wherever a float, an
-inline-block, a table cell, a flex item or an absolutely positioned
-box they lie in is moved: an absolute box in one whose containing block
-lies outside it, and a fixed box in any, moves with it, where CSS
-places it by its containing block alone. The static position does not
+**Departures.** Moving a float, an inline-block, a table cell's or
+block's contents, a flex item or an absolutely positioned box moves
+all its descendants. This includes fixed boxes and absolute boxes
+whose containing blocks stay in place. CSS positions those boxes by
+their containing blocks alone. The static position does not
 follow text-align, and is on the line where the box was met whatever
 its display before td-css blockified it: an originally block-level box
 met after inline content (`<li><a>Menu</a><ul style="position:
@@ -2153,7 +2175,8 @@ where a box in it, laid as its child or its item, has a percentage
 `height`, `min-height` or `max-height`, a relatively positioned one a
 percentage `top` or `bottom`, or a picture in its lines a percentage
 height, which also resolves against a height that does not change, once
-it is definite; where it is a flex container its height would move or
+it is definite, where block alignment can move its contents or
+where it is a flex container its height would move or
 stretch: a row that does not wrap holding an element item stretched,
 centred, at the end or with an auto vertical margin, or an anonymous
 item centred or at the end, a wrapping row whose `align-content` is not
@@ -2163,8 +2186,9 @@ whose `justify-content` is not a start or `row-gap` a percentage; or
 where it is a column an item of which holds percentages of its height,
 which is definite once the column's is (§9.8). A box of auto height
 passes none of its content's wants on: a percentage of it stays auto at
-any height of its parent. So text, inline content and plain blocks never
-want, and a nest of stretched blocks holding them is never laid again.
+any height of its parent. Text, inline content and unaligned plain
+blocks never want, and a nest of stretched blocks holding them is
+never laid again.
 Once a line is laid and its cross size known, the first of its stretched
 items whose content holds percentages of its height, or wants its height
 and is stretched from the height it laid, and every item after it in the
@@ -2175,8 +2199,9 @@ height is other than it laid, or whose content holds percentages of it
 in a column of definite height, and every item after it, are laid again
 at their resolved offsets, each such one at its used height and the rest
 as before, so that nothing then moves. A column of least height gives no
-definite height (§9.8): there only an item that is a flex container is
-laid again, of auto height at its used height as its least and greatest,
+definite height (§9.8). There only a flex container or a block that
+aligns content within its height is laid again. For auto height use
+its used height as both the least and greatest height,
 so its own lines or items are laid within it and percentages of it stay
 auto, as a percentage in any item there does, as browsers have it; a
 stretched item of a row there is definite once its line's height is
