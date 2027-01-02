@@ -84,6 +84,16 @@ impl Pictures {
         }
     }
 
+    /// The entries are in their own tree's order. Check the generation
+    /// too, since the other snapshot can reuse a slot.
+    pub(super) fn picture_index(&self, tree: &Tree, node: NodeId) -> Option<usize> {
+        let at = self
+            .entries
+            .binary_search_by_key(&tree.rank(node), |e| tree.rank(e.node))
+            .ok()?;
+        (self.entries.get(at)?.node == node).then_some(at)
+    }
+
     /// Move, never copy, a request between successive snapshots. Leaving
     /// the retired list cancels only requests which did not move.
     pub fn inherit(&mut self, previous: &mut Self, before: &Tree, after: &Tree) {
@@ -113,12 +123,10 @@ impl Pictures {
             if entry.drawing {
                 continue;
             }
-            let Some((was, prior)) = previous
-                .entries
-                .iter_mut()
-                .enumerate()
-                .find(|(_, old)| old.node == entry.node && !old.drawing)
-            else {
+            let Some(was) = previous.picture_index(before, entry.node) else {
+                continue;
+            };
+            let Some(prior) = previous.entries.get_mut(was).filter(|old| !old.drawing) else {
                 continue;
             };
             if !before.same_image_inputs(after, entry.node) {
@@ -196,14 +204,22 @@ mod tests {
 
     fn page() -> impl Fn(&str) -> (Tree, Pictures) {
         let page = Budget::new(64 << 20).unwrap();
+        let make = on_page(page.try_clone().unwrap());
+        move |markup| {
+            let tree = Tree::parse(markup, td_page::tree::Source::Markup, &page).unwrap();
+            let pictures = make(&tree);
+            (tree, pictures)
+        }
+    }
+
+    fn on_page(page: Budget) -> impl Fn(&Tree) -> Pictures {
         let url = Url::parse("https://example.org/").unwrap();
         let resources = Resources::of(&page, &url, std::iter::empty()).unwrap();
         let resources = BudgetShared::new(&page, resources).unwrap();
         let access = Limit::new(&url, &page, (&resources, Resource::Image), false).unwrap();
-        move |markup: &str| {
-            let tree = Tree::parse(markup, td_page::tree::Source::Markup, &page).unwrap();
-            let pictures = Pictures::new_with(
-                &tree,
+        move |tree| {
+            Pictures::new_with(
+                tree,
                 &url,
                 &page,
                 16 << 20,
@@ -213,8 +229,7 @@ mod tests {
                 Limit::revision(&access),
             )
             .unwrap()
-            .unwrap();
-            (tree, pictures)
+            .unwrap()
         }
     }
 
@@ -223,6 +238,50 @@ mod tests {
         owed.armed = true;
         p.asked(at, false);
         owed
+    }
+
+    #[test]
+    fn requests_follow_reordered_images_but_not_recycled_slots() {
+        use td_html::document::mutable::{Fuel, MutableDocument};
+        use td_html::document::{parse, Namespace};
+        let page = Budget::new(64 << 20).unwrap();
+        let make = on_page(page.try_clone().unwrap());
+        let doc = parse("<img src=a><img src=b><img src=c>").unwrap();
+        let mut live = MutableDocument::new(doc, Default::default()).unwrap();
+        let mut fuel = Fuel::new(100000);
+        let before = Tree::from_snapshot(live.snapshot(&page).unwrap(), &page).unwrap();
+        let mut previous = make(&before);
+        let (a, b, c) = (
+            before.pictures()[0],
+            before.pictures()[1],
+            before.pictures()[2],
+        );
+        let parent = before.document().node(a).unwrap().parent().unwrap();
+        previous.refuse(0, Why::Failed);
+        previous.refuse(2, Why::Failed);
+        live.append_child(parent, a, &mut fuel).unwrap();
+        live.remove_child(parent, c, &mut fuel).unwrap();
+        live.free(c).unwrap();
+        let fresh = live
+            .create_element("img", Namespace::Html, &mut fuel)
+            .unwrap();
+        assert_eq!(c.index(), fresh.index());
+        assert_ne!(c, fresh);
+        live.set_attribute(fresh, "src", "c", &mut fuel).unwrap();
+        live.append_child(parent, fresh, &mut fuel).unwrap();
+        let after = Tree::from_snapshot(live.snapshot(&page).unwrap(), &page).unwrap();
+        assert_eq!(after.pictures(), &[b, a, fresh]);
+        let mut current = make(&after);
+        assert_eq!(previous.picture_index(&before, fresh), None);
+        current.inherit(&mut previous, &before, &after);
+        assert!(matches!(current.entries[0].state, State::Wanted));
+        assert!(matches!(
+            current.entries[1].state,
+            State::Refused(Why::Failed)
+        ));
+        assert!(matches!(current.entries[2].state, State::Wanted));
+        assert_eq!(current.take_event(), Some((a, false)));
+        assert_eq!(current.take_event(), None);
     }
 
     #[test]

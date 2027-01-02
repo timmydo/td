@@ -33,8 +33,7 @@ use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
 use td_page::gather::Sheets;
 use td_page::inline::{
-    spend, url_key, Backdrop as Laying, Inline, Set, Shown, Witness, MAX_PICTURES, MAX_URL_WORK,
-    URL_READ,
+    spend, url_key, Backdrop as Laying, Inline, Set, Shown, Witness, MAX_URL_WORK, URL_READ,
 };
 use td_page::page::Laid;
 use td_page::sources::{self, Attribute, Chosen, Environment};
@@ -76,9 +75,6 @@ pub const MAX_DATA_URL: usize = 16 << 10;
 /// Shared by the resolved network URLs, data and any tab icon. A long
 /// base must not raise what a page can retain.
 const MAX_BACKGROUND_BYTES: usize = 1 << 20;
-/// An inbox's places: each inline picture's, then each background
-/// picture's.
-const MAX_PLACES: usize = MAX_PICTURES + MAX_BACKGROUNDS;
 
 // A `data:` URL is an attribute, so its bytes never pass a body: no
 // `data:` candidate is refused for its size, to fall from.
@@ -213,13 +209,31 @@ enum Place {
     Taken,
 }
 
+// Closing the page detaches all answers before dropping their pixels.
+struct Places(Option<BudgetVec<Place>>);
+
+impl std::ops::Deref for Places {
+    type Target = [Place];
+    fn deref(&self) -> &[Place] {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+
+impl std::ops::DerefMut for Places {
+    fn deref_mut(&mut self) -> &mut [Place] {
+        self.0.as_deref_mut().unwrap_or_default()
+    }
+}
+
 /// Where a page's picture fetches and decodings answer, and whether the
 /// page has gone, which each reads before each hop and before it puts.
 pub struct Inbox {
     /// Present only when the first background slot belongs to the tab.
     icon_origin: Option<BudgetString>,
     access: Option<subresource::assets::Access>,
-    places: Mutex<[Place; MAX_PLACES]>,
+    places: Mutex<Places>,
+    /// The background places follow the inline ones.
+    inline: usize,
     gone: AtomicBool,
     /// What is left of `PAGE_PAINT_WORK` for its SVG pictures, spent on
     /// the render thread.
@@ -255,7 +269,7 @@ impl Inbox {
     fn icon_origin(&self, at: usize) -> Option<&str> {
         self.icon_origin
             .as_ref()
-            .filter(|_| at == MAX_PICTURES)
+            .filter(|_| at == self.inline)
             .map(|s| s.as_str())
     }
 
@@ -265,10 +279,21 @@ impl Inbox {
     }
 
     /// An empty inbox, its pictures' bodies kept in `bodies`.
-    fn new(bodies: Budget) -> Self {
-        Self {
+    fn new(
+        bodies: Budget,
+        term: &Budget,
+        inline: usize,
+        extra: usize,
+    ) -> Result<Self, BudgetError> {
+        let total = inline.checked_add(extra).ok_or(BudgetError::Overflow)?;
+        let mut places = td_alloc::BudgetVec::with_capacity(term, total)?;
+        for _ in 0..total {
+            places.try_push(Place::Empty)?;
+        }
+        Ok(Self {
             icon_origin: None,
-            places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
+            inline,
+            places: Mutex::new(Places(Some(places))),
             access: None,
             gone: AtomicBool::new(false),
             paint: AtomicU64::new(PAGE_PAINT_WORK),
@@ -287,7 +312,16 @@ impl Inbox {
             told: None,
             #[cfg(test)]
             witness: None,
-        }
+        })
+    }
+
+    fn add_background(&self) -> Result<(), BudgetError> {
+        let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        places
+            .0
+            .as_mut()
+            .ok_or(BudgetError::Limit)?
+            .try_push(Place::Empty)
     }
 
     /// `repainted` put for the window, given back when the page has gone,
@@ -362,7 +396,7 @@ impl Inbox {
     fn clear(&self) {
         let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
         self.gone.store(true, Ordering::SeqCst);
-        let left = std::mem::replace(&mut *places, std::array::from_fn(|_| Place::Taken));
+        let left = places.0.take();
         drop(places);
         drop(left);
         let repainted = self
@@ -556,7 +590,7 @@ fn take_backdrops(
     pending: Option<&Pending>,
 ) -> bool {
     let mut any = false;
-    let places = places.get_mut(MAX_PICTURES..).unwrap_or_default();
+
     if let (Some(icon), Some(place)) = (pending, places.first_mut()) {
         icon.transfer(place);
     }
@@ -1022,7 +1056,7 @@ impl Pictures {
             told: tests::named(url),
             #[cfg(test)]
             witness: tests::witness(url),
-            ..Inbox::new(bodies)
+            ..Inbox::new(bodies, &term, entries.len(), backdrops.len())?
         };
         let made = Self {
             entries,
@@ -1186,7 +1220,7 @@ impl Pictures {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         take_backdrops(
-            places.as_mut_slice(),
+            places.get_mut(self.inbox.inline..).unwrap_or_default(),
             std::slice::from_mut(icon),
             &mut self.came,
             true,
@@ -1210,14 +1244,14 @@ impl Pictures {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let pictures = take_into(
-            places.as_mut_slice(),
+            &mut places,
             &mut self.entries,
             &mut self.choices,
             &mut self.came,
             &mut self.next,
         );
         let backdrops = take_backdrops(
-            places.as_mut_slice(),
+            places.get_mut(self.inbox.inline..).unwrap_or_default(),
             &mut self.backdrops,
             &mut self.came,
             self.inbox.icon_origin.is_some(),
@@ -1415,7 +1449,7 @@ impl Pictures {
             if asker.slots.out() >= asker.most {
                 continue;
             }
-            let place = MAX_PICTURES + at;
+            let place = self.inbox.inline + at;
             if !self.inbox.rearm(place) {
                 self.mark_backdrop(at, State::Refused(Why::Failed));
                 continue;
@@ -1489,7 +1523,7 @@ impl Pictures {
     /// decode from its URL; left wanted when the lane is full, to be
     /// handed again.
     fn backdrop_data(&mut self, asker: &Asker<'_>, at: usize) {
-        let place = MAX_PICTURES + at;
+        let place = self.inbox.inline + at;
         if !self.inbox.rearm(place) {
             self.mark_backdrop(at, State::Refused(Why::Failed));
             return;
@@ -1563,12 +1597,8 @@ impl Pictures {
             if self.keys.len() >= MAX_BACKGROUND_KEYS {
                 return false;
             }
-            let over = self.over;
-            // A `data:` URL is its own, whatever its base, not joined,
-            // and asks nothing.
-            let at = if is_data(text) {
-                self.backdrop_of(text, false, &mut work)
-            } else {
+            let data = is_data(text);
+            if !data {
                 // A short CSS token may repeatedly copy a very long base.
                 let cost = match from {
                     td_page::sheets::SheetBase::Document => {
@@ -1581,6 +1611,19 @@ impl Pictures {
                 if !spend(&mut work, cost) {
                     return false;
                 }
+            }
+            // Secure the name before adding a request and its reply slot.
+            let record = td_alloc::BudgetVec::try_reserve(&mut self.keys, 1)
+                .and_then(|_| BudgetString::copy(&self.term, text));
+            let Ok(record) = record else {
+                self.unkept = 1;
+                return false;
+            };
+            // A `data:` URL is its own, whatever its base, not joined,
+            // and asks nothing.
+            let at = if data {
+                self.backdrop_of(text, false, &mut work)
+            } else {
                 let foreign = subresource::sheet_foreign(from, sheets);
                 (|| {
                     let joined_against = subresource::sheet_url(from, sheets, base, &self.term)?;
@@ -1595,21 +1638,24 @@ impl Pictures {
                     self.backdrop_of(&text, foreign, &mut work)
                 })()
             };
-            let no_room = at.is_err() && work != 0;
-            let key = at.and_then(|at| {
-                Ok(Key {
+            let Ok(at) = at else {
+                self.unkept = usize::from(work != 0);
+                return false;
+            };
+            if self
+                .keys
+                .push_within_capacity(Key {
                     sheet,
-                    text: BudgetString::copy(&self.term, text)?,
+                    text: record,
                     at,
                     hash,
                 })
-            });
-            let kept = key.and_then(|key| self.keys.try_push(key)).is_ok();
-            if !kept && (no_room || self.over > over) {
-                (self.over, self.unkept) = (over, 1);
+                .is_err()
+            {
+                return false;
             }
             self.keys.sort_unstable_by_key(|key| key.hash);
-            kept
+            true
         });
     }
 
@@ -1679,8 +1725,11 @@ impl Pictures {
             self.over = self.over.saturating_add(1);
             return Ok(None);
         }
+        td_alloc::BudgetVec::try_reserve(&mut self.backdrops, 1)?;
+        let url = BudgetString::copy(&self.term, url)?;
+        self.inbox.add_background()?;
         self.backdrops.try_push(Backdrop {
-            url: BudgetString::copy(&self.term, url)?,
+            url,
             foreign,
             state: State::Wanted,
         })?;
@@ -2547,14 +2596,14 @@ impl Pictures {
         self.inbox.gone.store(true, Ordering::SeqCst);
         self.close_pending(false);
         take_into(
-            places.as_mut_slice(),
+            &mut places,
             &mut self.entries,
             &mut self.choices,
             &mut self.came,
             &mut self.next,
         );
         take_backdrops(
-            places.as_mut_slice(),
+            places.get_mut(self.inbox.inline..).unwrap_or_default(),
             &mut self.backdrops,
             &mut self.came,
             self.inbox.icon_origin.is_some(),
@@ -3613,6 +3662,7 @@ pub(crate) fn repaint(job: Repaint) {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 pub(crate) mod tests {
     use super::*;
+    use td_page::inline::MAX_PICTURES;
 
     #[test]
     fn icon_storage_failure_does_not_choose_the_next_link() {
@@ -3822,7 +3872,13 @@ pub(crate) mod tests {
         viewBox='0 0 2 1'><rect width='1' height='1' fill='red'/></svg>";
 
     fn empty_inbox() -> Inbox {
-        Inbox::new(Budget::new(REPAINT_BODIES).unwrap())
+        Inbox::new(
+            Budget::new(REPAINT_BODIES).unwrap(),
+            &Budget::new(1 << 20).unwrap(),
+            MAX_PICTURES,
+            0,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -4124,6 +4180,70 @@ pub(crate) mod tests {
         assert_eq!(repaint_least((20, 10), (22, 12)), 1.0);
         assert_eq!(repaint_least((800, 200), (500, 125)), 1.0);
         assert_eq!(repaint_least((usize::MAX, 1), (0, 0)), 1.0);
+    }
+
+    #[test]
+    fn admitting_a_background_never_leaves_a_request_without_a_key() {
+        let url = Url::parse("https://bg.example/p").unwrap();
+        let page = Budget::new(64 << 20).unwrap();
+        let laid = crate::made::laid(
+            "<div style='height:12px;background:url(data:image/png;base64,eA==)'></div>",
+        );
+        let mut admitted = false;
+        for free in (0..2048).step_by(16) {
+            let mut pictures = Pictures::new_with(
+                laid.tree(),
+                &url,
+                &page,
+                1 << 20,
+                FIT_WORK,
+                &Environment::default(),
+                true,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let term = pictures.term.try_clone().unwrap();
+            let _held = term.charge(term.limit() - term.used() - free).unwrap();
+            pictures.gather(&laid, None, &url);
+            assert_eq!(pictures.backdrops.len(), pictures.keys.len(), "{free}");
+            assert_eq!(
+                pictures.inbox.places.lock().unwrap().len(),
+                pictures.inbox.inline + pictures.backdrops.len(),
+                "{free}"
+            );
+            if !pictures.keys.is_empty() {
+                admitted = true;
+                break;
+            }
+            assert!(!pictures.wanted());
+            assert_eq!(pictures.count(|_| true, |_| false).not, 1);
+        }
+        assert!(admitted);
+    }
+
+    #[test]
+    fn inline_and_appended_slots_keep_their_answers_through_growth() {
+        let term = Budget::new(1 << 20).unwrap();
+        let inbox = Inbox::new(term.child(1 << 16).unwrap(), &term, 3, 0).unwrap();
+        assert!(inbox.put(2, Outcome::Refused(Why::Failed)).is_none());
+        assert!(inbox.put(3, Outcome::Refused(Why::Failed)).is_some());
+        for at in 3..1003 {
+            inbox.add_background().unwrap();
+            assert!(inbox.put(at, Outcome::Refused(Why::Room)).is_none());
+        }
+        let slots = inbox.places.lock().unwrap();
+        assert_eq!(slots.len(), 1003);
+        assert!(matches!(
+            slots[2],
+            Place::Ready(Outcome::Refused(Why::Failed), _)
+        ));
+        assert!(slots[3..]
+            .iter()
+            .all(|p| matches!(p, Place::Ready(Outcome::Refused(Why::Room), _))));
+        drop(slots);
+        inbox.clear();
+        assert!(inbox.add_background().is_err());
     }
 
     /// A page's background pictures are wanted from its layout, each URL
@@ -5780,11 +5900,13 @@ pub(crate) mod tests {
             assert!(inbox.put(at, Outcome::Refused(Why::Failed)).is_none());
         }
         assert!(inbox.put(3, Outcome::Refused(Why::Room)).is_some());
-        assert!(inbox.put(MAX_PLACES, Outcome::Refused(Why::Room)).is_some());
+        assert!(inbox
+            .put(MAX_PICTURES, Outcome::Refused(Why::Room))
+            .is_some());
         inbox.clear();
         assert!(inbox.gone.load(Ordering::SeqCst));
         let places = inbox.places.lock().unwrap();
-        assert!(places.iter().all(|place| matches!(place, Place::Taken)));
+        assert!(places.0.is_none());
         drop(places);
         assert!(inbox.put(0, Outcome::Refused(Why::Failed)).is_some());
     }

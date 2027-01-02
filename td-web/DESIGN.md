@@ -4216,8 +4216,8 @@ decoded size, background pictures' among them, the copies fitted to
 boxes, or to background tiles, that are not a whole multiple of that,
 the working peak of the one being decoded, charged before it
 begins and returned once it is kept, and their bookkeeping (each
-picture's entry, its inbox, at most `MAX_PICTURES` places and
-`MAX_BACKGROUNDS` more, each background picture's URL and the ways
+picture's entry, its inbox with one slot per admitted picture,
+each background picture's URL and the ways
 its styles name it, some 5 MiB at most by their bounds
 ("Subresources", "Background pictures"), a fetch's URL, the URL of a
 `data:` picture being decoded, and, on a page with candidates, each
@@ -5145,6 +5145,9 @@ bookkeeping ("Memory"). Each network address can use up to the
 browser's 64 KiB after joining, each `data:` URL up to `MAX_DATA_URL`.
 Together the stored background URLs, including a tab icon, hold at
 most 1 MiB. A new one that does not fit is counted not shown.
+Reserve its name, request and inbox slot together before scheduling
+it. If admission fails, count the first unrecorded name once and
+try again when gathering the next layout.
 The text of each way a URL was written uses at most td-css's longest
 token. With the URL of the `data:` picture being decoded this comes
 to about 5 MiB in all. A layout's set copies the text of each way
