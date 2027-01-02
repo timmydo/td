@@ -1282,8 +1282,9 @@ the final bytes of reachable transfers and detach all listed sources,
 including unreferenced ones. Transfers preserve observable ownership
 by copying within the ordinary allocation and execution limits.
 
-Functions, proxies, registered DOM nodes, other unsupported classes,
-invalid transfer entries and excess visits raise DataCloneError.
+Functions, proxies, registered DOM nodes and tree walkers, other
+unsupported classes, invalid transfer entries and excess visits raise
+DataCloneError.
 An ordinary wrapper from another installer whose prototype
 was replaced with Object.prototype or null may copy as a record.
 Only enumerable fields copy, never its private state. Dropping
@@ -1680,8 +1681,10 @@ and isConnected. A parent also reports childElementCount.
 Document.createTreeWalker traverses the same live links. TreeWalker
 exposes root, whatToShow, filter and writable currentNode, parent,
 child and sibling traversal, and nextNode and previousNode in tree
-order (DOM §6.2). NodeFilter supplies the standard mask and result
-constants. Masked or skipped nodes leave their descendants eligible.
+order (DOM §6.2). NodeFilter is a Web IDL legacy callback interface
+object. It exposes the standard mask and result constants on a
+function that throws TypeError when called or constructed. Masked
+or skipped nodes leave their descendants eligible.
 Reject prunes a subtree on descent. Resolve the next link after each
 callback, ignoring script overrides of navigation properties. Apply a
 callable or an object's acceptNode under a per-walker active flag.

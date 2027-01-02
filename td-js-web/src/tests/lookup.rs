@@ -39,6 +39,32 @@ fn tree_walker_finds_focusable_descendants_in_both_directions() {
 }
 
 #[test]
+fn node_filter_and_walkers_are_not_data_records() {
+    let mut p = page("<main>live</main>", false);
+    run(
+        &mut p,
+        r#"
+        const F=NodeFilter;
+        if(typeof F!=="function" || F.name!=="NodeFilter" || F.length!==0 || "prototype" in F)throw 1;
+        for(const action of [()=>F(),()=>new F()]){
+            let failed=false;
+            try{action()}catch(e){failed=e instanceof TypeError}
+            if(!failed)throw 2;
+        }
+        const d=Object.getOwnPropertyDescriptor(F,"FILTER_REJECT");
+        if(!d.enumerable || d.configurable || d.writable || d.value!==2)throw 3;
+        const walk=()=>document.createTreeWalker(document,F.SHOW_TEXT);
+        for(const value of [F,walk(),Object.setPrototypeOf(walk(),null),
+                           Object.setPrototypeOf(walk(),Object.prototype)]){
+            let failed=false;
+            try{structuredClone(value)}catch(e){failed=e.name==="DataCloneError"}
+            if(!failed)throw 4;
+        }
+    "#,
+    );
+}
+
+#[test]
 fn tree_walkers_do_not_leak_across_fragments_or_inert_documents() {
     let mut p = page(
         "<main>live<template id=t><div>inert</div></template></main>",
@@ -48,8 +74,15 @@ fn tree_walkers_do_not_leak_across_fragments_or_inert_documents() {
         &mut p,
         r#"
         const F=NodeFilter, main=document.querySelector("main");
+        const shadow=main.attachShadow({mode:"open"});
+        shadow.innerHTML="<div>shadow</div>";
         const w=document.createTreeWalker(main,F.SHOW_TEXT);
         if(w.nextNode().data!=="live" || w.nextNode()!==null)throw 1;
+        const own=document.createTreeWalker(shadow,F.SHOW_TEXT);
+        if(own.nextNode().data!=="shadow" || own.nextNode()!==null)throw 6;
+        const up=document.createTreeWalker(shadow);
+        if(up.firstChild()!==shadow.firstChild || up.parentNode()!==shadow ||
+           up.parentNode()!==null || up.nextSibling()!==null)throw 7;
         const f=document.getElementById("t").content;
         const sub=document.createTreeWalker(f,F.SHOW_TEXT);
         if(sub.nextNode().data!=="inert" || sub.nextNode()!==null || sub.parentNode()!==null)throw 2;

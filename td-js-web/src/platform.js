@@ -3057,7 +3057,8 @@
         const def=defined && apply(get,registry,[local]);
         return def?upgradeOne(node,def,true):node;
     }
-    const NodeFilter={}, walkers=new WeakMap();
+    const NodeFilter=()=>{throw new BadReceiver("Illegal invocation")};
+    const walkers=new WeakMap();
     constant(NodeFilter,"FILTER_ACCEPT",1);
     constant(NodeFilter,"FILTER_REJECT",2);
     constant(NodeFilter,"FILTER_SKIP",3);
@@ -3371,7 +3372,8 @@
     }
 
     function dataRecord(x) {
-        return x!==performance && !apply(weakGet,states,[x]) && !apply(weakGet,events,[x]) &&
+        return x!==performance && !apply(weakGet,walkers,[x]) &&
+               !apply(weakGet,states,[x]) && !apply(weakGet,events,[x]) &&
                !apply(weakGet,observerStates,[x]) && !apply(weakGet,boxes,[x]) &&
                !apply(weakGet,mapStates,[x]) && !apply(weakGet,attrStates,[x]) &&
                !apply(weakGet,tagLists,[x]) && apply(weakGet,listLengths,[x])===undefined;
