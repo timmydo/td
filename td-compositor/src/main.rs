@@ -4486,7 +4486,9 @@ pub struct MappedRegion {
             seen,
             "self.backend.paint_clipped(",
             "self.backend.paint(",
-            "submission.inspect_err(|_| self.display.unclip())?;",
+            "submission.inspect_err(|_| {\n            self.display.unclip();",
+            "self.take_cursor_fault();",
+            "self.pointer_handed_back = false;\n        })?;",
             "self.resume_frames.submitted(seen);",
         ];
         for pair in order.windows(2) {

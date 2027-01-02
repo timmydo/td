@@ -3749,7 +3749,15 @@ impl Runtime {
             None => self.backend.paint(&self.scene, damage),
         };
         // A paint that failed may have left its target half drawn.
-        let submission = submission.inspect_err(|_| self.display.unclip())?;
+        let submission = submission.inspect_err(|_| {
+            self.display.unclip();
+            // A failed primary-only retry can follow a permanent cursor
+            // refusal. Take it now, even if no more input arrives.
+            self.take_cursor_fault();
+            // This paint already stays owed. Only a presented paint needs
+            // to ask for an immediate second one to draw the pointer.
+            self.pointer_handed_back = false;
+        })?;
         self.resume_frames.submitted(seen);
         #[cfg(test)]
         if clip.is_some() {
@@ -3787,9 +3795,7 @@ impl Runtime {
         }
         // A cursor change the frame's commit could not carry gives the
         // pointer back to the frame, which then owes a paint.
-        if let Some(fault) = self.backend.take_cursor_fault() {
-            self.cursor_plane_refused(fault);
-        }
+        self.take_cursor_fault();
         // A paint on glass at once may have let the plane show again; its
         // image goes alone. A cursor refusal met on the way owes the paint
         // that draws the pointer instead, which nothing in flight holds
@@ -4270,9 +4276,7 @@ impl Runtime {
     /// completion asks again. A refusal gives the pointer back to the frame
     /// for good.
     fn sync_cursor_plane(&mut self) {
-        if let Some(fault) = self.backend.take_cursor_fault() {
-            self.cursor_plane_refused(fault);
-        }
+        self.take_cursor_fault();
         if self.scene.cursor_plane().is_none() {
             return;
         }
@@ -4324,7 +4328,7 @@ impl Runtime {
                             self.frame_clock
                                 .stage_move(self.clock_now(), self.backend.refresh_period());
                         }
-                        _ => self.frame_clock.cancel_move(),
+                        _ => self.cancel_cursor_timing(),
                     }
                 }
                 self.plane_shows = shows;
@@ -4360,8 +4364,7 @@ impl Runtime {
         }
         match self.backend.staged_cursor() {
             StagedCursor::Nothing => {
-                self.frame_clock.cancel_move();
-                self.schedule_cursor(None);
+                self.cancel_cursor_timing();
                 return;
             }
             StagedCursor::Image => {
@@ -4375,11 +4378,16 @@ impl Runtime {
                     self.schedule_cursor(Some(deadline));
                     return;
                 }
+                self.schedule_cursor(None);
             }
-            StagedCursor::Clear => self.frame_clock.cancel_move(),
+            StagedCursor::Clear => self.cancel_cursor_timing(),
         }
-        self.schedule_cursor(None);
         self.commit_cursor_now();
+    }
+
+    fn cancel_cursor_timing(&mut self) {
+        self.frame_clock.cancel_move();
+        self.schedule_cursor(None);
     }
 
     /// The frame clock's deadline for a staged cursor change came: the
@@ -4439,12 +4447,18 @@ impl Runtime {
         }
     }
 
+    fn take_cursor_fault(&mut self) {
+        if let Some(fault) = self.backend.take_cursor_fault() {
+            self.cursor_plane_refused(fault);
+        }
+    }
+
     /// The cursor plane refused a request: clear it if it will, and draw the
     /// pointer into the frame from the next paint on, which carries that
     /// clear.
     fn cursor_plane_refused(&mut self, fault: CursorFault) {
         eprintln!("td-compositor: cursor plane refused ({fault}); drawing the pointer instead");
-        self.frame_clock.cancel_move();
+        self.cancel_cursor_timing();
         self.backend.hide_cursor();
         self.plane_shows = None;
         self.pointer_free_since = None;
@@ -17983,6 +17997,84 @@ mod tests {
             .unwrap());
         assert!(cursor_report(&mut runtime)
             .contains("cursor_deadlines=1,0,0,0,0 cursor_max_us=0 cursor_moves=0 cursor_late=0"));
+    }
+
+    #[test]
+    fn a_refused_plane_leaves_no_deadline_while_the_fallback_paint_waits() {
+        for changed in [true, false] {
+            let (mut runtime, log, mut vsync) = clocked_plane_runtime();
+            runtime
+                .pointer_frame(1, 30, 20, &[], PointerScroll::default())
+                .unwrap();
+            let deadline = runtime.cursor_deadline.unwrap();
+            log.lock().unwrap().fail_next_cursor = true;
+            log.lock().unwrap().refuse_frames = true;
+            let paints = runtime.paints;
+            if changed {
+                // The changed primary retries without the cursor and fails.
+                runtime
+                    .commit(
+                        SurfaceKey {
+                            client: 1,
+                            object: 1,
+                        },
+                        surface([4, 5, 6, 0]),
+                    )
+                    .unwrap();
+                assert_eq!(runtime.paints, paints);
+            } else {
+                // With identical pixels the commit only asks for the move.
+                runtime.repaint();
+                assert_eq!(runtime.paints, paints + 1);
+                runtime
+                    .pointer_frame(1, 1, 1, &[], PointerScroll::default())
+                    .unwrap();
+                runtime.flush_paint();
+            }
+            assert!(runtime.paint_pending());
+            runtime.frame_clock_tick(deadline + Duration::from_millis(4));
+            let report = cursor_report(&mut runtime);
+            assert!(
+                report.contains(
+                    "cursor_deadlines=0,0,0,0,0 cursor_max_us=0 cursor_moves=0 cursor_late=0"
+                ),
+                "changed={changed}: {report}"
+            );
+            assert_eq!(runtime.scene.cursor_plane(), None);
+            assert!(!runtime.pointer_handed_back);
+            assert!(runtime.paint_pending());
+            log.lock().unwrap().refuse_frames = false;
+            runtime.flush_paint();
+            assert_eq!(vsync.land(&mut runtime), 1);
+            assert_eq!(cursor_calls(&log).last(), Some(&None));
+        }
+    }
+
+    #[test]
+    fn a_refused_clear_cancels_the_move_deadline_even_if_the_plane_survives() {
+        for busy in [true, false] {
+            let (mut runtime, log, mut vsync) = clocked_plane_runtime();
+            runtime
+                .pointer_frame(1, 30, 20, &[], PointerScroll::default())
+                .unwrap();
+            let deadline = runtime.cursor_deadline.unwrap();
+            log.lock().unwrap().busy_next_cursor = busy;
+            log.lock().unwrap().fail_next_cursor = !busy;
+            runtime.set_cursor(1, None).unwrap();
+            assert!(runtime.paint_pending());
+            assert_eq!(runtime.scene.cursor_plane().is_some(), busy);
+            assert!(!runtime.pointer_handed_back);
+            runtime.frame_clock_tick(deadline + Duration::from_millis(4));
+            let report = cursor_report(&mut runtime);
+            assert!(
+                report.contains("cursor_deadlines=0,0,0,0,0 cursor_max_us=0"),
+                "busy={busy}: {report}"
+            );
+            assert!(runtime.paint_pending());
+            runtime.flush_paint();
+            assert_eq!(vsync.land(&mut runtime), 1);
+            assert_eq!(cursor_calls(&log).last(), Some(&None));
+        }
     }
 
     #[test]

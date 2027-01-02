@@ -6314,7 +6314,9 @@ pitch, since one frame is rendered at it and copied into either.
       `Runtime::frame_clock_tick` takes an owed paint, which carries the
       change, or commits the change alone; a commit in flight or a dark
       CRTC leaves it to the completion or the wake. A frame queued with
-      the change clears the deadline. The watchdog's idle
+      the change clears the deadline. Replacing a move with an image
+      or clear, or abandoning the plane, cancels its prediction and
+      deadline even if the repaint fails. The watchdog's idle
       `flush_cursor` backs every case within a tick. The wake's mutex is
       a leaf, never held while the runtime's is taken.
     - The [layout report](#the-report) counts the watchdog's delay
@@ -6351,7 +6353,8 @@ pitch, since one frame is rendered at it and copied into either.
     leaves the change staged for the next commit. Any other answer, an
     unexpected one included, abandons the plane: the pointer goes back to
     the frame for the rest of the backend's life, and one more commit
-    tries to clear the plane.
+    tries to clear the plane. The runtime takes that fault even when
+    the primary-only retry fails. The paint then stays owed.
   - A refused frame that carried an image or a move is retried at once
     without it, so the plane never holds a frame back. A refused frame
     that carried a clear is not: no frame goes out without the clear
