@@ -6317,9 +6317,9 @@ pitch, since one frame is rendered at it and copied into either.
       the change clears the deadline. The watchdog's idle
       `flush_cursor` backs every case within a tick. The wake's mutex is
       a leaf, never held while the runtime's is taken.
-    - Nothing reports a missed deadline yet. A panel where 3 ms is too
-      little would run motion alone at half refresh, which the hardware
-      checklist looks for.
+    - The [layout report](#the-report) counts the watchdog's delay
+      after taking the runtime lock and compares the sequence of a
+      displayed move with the prediction made when it was staged.
   - An image is written at the top left of a buffer neither on glass nor
     in flight, the rest transparent, and staged at the pointer less its
     hotspot. With one buffer on glass and the other in flight there is
@@ -7863,6 +7863,28 @@ press would pick, which it reads here rather than off the screen's pixels,
 and reading it starts no wait. `td-ctl` requires it in its place after the
 `workspace` line, as it requires that one: a report cut before it says
 nothing of the card, and is not read as one without a card.
+
+Read the first line of `td-ctl --socket /run/td-compositor/1000/td-control layout`
+twice while moving the pointer under load. Subtract the counts on the
+same compositor process. They saturate and survive display sleep and
+clock resets. The maximum covers the whole run.
+
+- `cursor_deadlines` gives five comma-separated counts of watchdog
+  ticks that took a due cursor deadline, in disjoint ranges of delay
+  from that deadline. In microseconds the ranges are 0–499, 500–999,
+  1000–1999, 2000–2999 and 3000 or more. `cursor_max_us` is the largest
+  delay in whole microseconds. The tick includes time waiting for the
+  runtime lock. A frame that took the change before the tick, or an
+  immediate commit, gives no tick sample.
+- `cursor_moves` counts hardware cursor moves with a prediction and
+  a valid flip completion reporting a nonzero sequence. `cursor_late`
+  counts how many of those completed one or more vblanks after the
+  predicted one, allowing for counter wrap. Coalesced motion keeps
+  only the last staged move. Its prediction stays with it even if
+  another flip is in flight, the commit must retry, or a client frame
+  carries it. A late move alone does not identify a late watchdog.
+  A driver reporting sequence zero has no phase and gives neither
+  tick nor move samples.
 
 The `output` line carries `windows=<n>`, the number of `window` records below
 it. That closes the truncation limit the first increment named and left

@@ -3765,8 +3765,8 @@ impl Runtime {
             None if damage == Damage::StatusBar || clip.is_some() => None,
             None => Some(epoch),
         };
-        // The frame's commit carries whatever cursor change was staged.
         if matches!(submission, Submission::Queued(_)) {
+            self.frame_clock.queued(self.backend.queued_cursor_change());
             self.schedule_cursor(None);
         }
         self.display.taken(submission, epoch);
@@ -4184,6 +4184,7 @@ impl Runtime {
                 // The wake is a modeset onto a new phase.
                 if asleep {
                     self.frame_clock.reset();
+                    self.schedule_cursor(None);
                 }
             }
             Err(error) => {
@@ -4317,6 +4318,15 @@ impl Runtime {
         };
         match result {
             Ok(shows) => {
+                if shows != shown {
+                    match (shown, shows) {
+                        (Some(old), Some(new)) if old.identity == new.identity => {
+                            self.frame_clock
+                                .stage_move(self.clock_now(), self.backend.refresh_period());
+                        }
+                        _ => self.frame_clock.cancel_move(),
+                    }
+                }
                 self.plane_shows = shows;
                 if owner_changed {
                     // A hand-over to the frame is shown by a paint not yet
@@ -4350,6 +4360,7 @@ impl Runtime {
         }
         match self.backend.staged_cursor() {
             StagedCursor::Nothing => {
+                self.frame_clock.cancel_move();
                 self.schedule_cursor(None);
                 return;
             }
@@ -4365,7 +4376,7 @@ impl Runtime {
                     return;
                 }
             }
-            StagedCursor::Clear => {}
+            StagedCursor::Clear => self.frame_clock.cancel_move(),
         }
         self.schedule_cursor(None);
         self.commit_cursor_now();
@@ -4375,9 +4386,12 @@ impl Runtime {
     /// change goes with a paint owed by then, else alone. Called by the
     /// thread that waits for it.
     pub(crate) fn frame_clock_tick(&mut self, now: Instant) {
-        if self.cursor_deadline.is_none_or(|deadline| deadline > now) {
+        let Some(deadline) = self.cursor_deadline.filter(|deadline| *deadline <= now) else {
             return;
-        }
+        };
+        self.frame_clock
+            .cursor
+            .tick(now.saturating_duration_since(deadline));
         self.schedule_cursor(None);
         // The completion, or the wake, asks again. A compound commit settles
         // under the one lock hold that began it, so none is seen here; and
@@ -4414,6 +4428,7 @@ impl Runtime {
 
     fn commit_cursor_now(&mut self) {
         if let Some(frame) = self.backend.commit_cursor() {
+            self.frame_clock.queued(self.backend.queued_cursor_change());
             self.display.fly(frame, self.paints);
         }
         if let Some(fault) = self.backend.take_cursor_fault() {
@@ -4429,6 +4444,7 @@ impl Runtime {
     /// clear.
     fn cursor_plane_refused(&mut self, fault: CursorFault) {
         eprintln!("td-compositor: cursor plane refused ({fault}); drawing the pointer instead");
+        self.frame_clock.cancel_move();
         self.backend.hide_cursor();
         self.plane_shows = None;
         self.pointer_free_since = None;
@@ -9156,6 +9172,7 @@ impl Runtime {
         // The card, which no window record shows, with whether it would take
         // a key now: an oracle presses only once it says so.
         snapshot.open_with = self.scene.open_with_report(Instant::now());
+        snapshot.cursor = self.frame_clock.cursor;
         Ok(snapshot)
     }
 
@@ -17880,6 +17897,110 @@ mod tests {
         log.lock().unwrap().calls[from..].to_vec()
     }
 
+    fn cursor_report(runtime: &mut Runtime) -> String {
+        use crate::control::{apply, Answer, Request};
+        let Answer::Report(report) = apply(runtime, Request::Layout).unwrap() else {
+            panic!("layout must include the output");
+        };
+        report.lines().next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn layout_counts_due_ticks_and_the_vblank_of_the_move_they_commit() {
+        let (mut runtime, _, mut vsync) = clocked_plane_runtime();
+        let initial = cursor_report(&mut runtime);
+        for late in [0, 499, 500, 999, 1_000, 1_999, 2_000, 2_999, 3_000, 4_250] {
+            runtime
+                .pointer_frame(1, 1, 1, &[], PointerScroll::default())
+                .unwrap();
+            let deadline = runtime.cursor_deadline.unwrap();
+            runtime.frame_clock_tick(deadline - Duration::from_nanos(1));
+            let now = deadline + Duration::from_micros(late);
+            runtime.test_now = Some(now);
+            runtime.frame_clock_tick(now);
+            runtime.frame_clock_tick(now);
+            if late >= 3_000 {
+                vsync.sequence += 1;
+                vsync.micros += 16_667;
+            }
+            assert_eq!(vsync.land(&mut runtime), 1);
+        }
+        assert!(initial.contains("cursor_deadlines=0,0,0,0,0"), "{initial}");
+        let report = cursor_report(&mut runtime);
+        assert!(
+            report.contains(
+                "cursor_deadlines=2,2,2,2,2 cursor_max_us=4250 cursor_moves=10 cursor_late=2"
+            ),
+            "{report}"
+        );
+        assert_eq!(cursor_report(&mut runtime), report);
+    }
+
+    #[test]
+    fn a_primary_retry_without_the_cursor_does_not_claim_the_move() {
+        let (mut runtime, log, mut vsync) = clocked_plane_runtime();
+        runtime
+            .pointer_frame(1, 30, 20, &[], PointerScroll::default())
+            .unwrap();
+        log.lock().unwrap().busy_next_cursor = true;
+        runtime
+            .commit(
+                SurfaceKey {
+                    client: 1,
+                    object: 1,
+                },
+                surface([4, 5, 6, 0]),
+            )
+            .unwrap();
+        assert_eq!(vsync.land(&mut runtime), 1);
+        assert!(cursor_report(&mut runtime).contains("cursor_moves=0 cursor_late=0"));
+        let deadline = runtime.cursor_deadline.unwrap();
+        runtime.frame_clock_tick(deadline);
+        assert_eq!(vsync.land(&mut runtime), 1);
+        assert!(cursor_report(&mut runtime).contains("cursor_moves=1 cursor_late=1"));
+    }
+
+    #[test]
+    fn a_recovered_move_and_its_late_event_give_no_sequence_evidence() {
+        let (mut runtime, _, vsync) = clocked_plane_runtime();
+        runtime
+            .pointer_frame(1, 30, 20, &[], PointerScroll::default())
+            .unwrap();
+        runtime.frame_clock_tick(runtime.cursor_deadline.unwrap());
+        let frame = runtime.frame_in_flight().unwrap();
+        runtime
+            .output_watchdog(Instant::now() + FLIP_DEADLINE)
+            .unwrap();
+        let stamp = crate::frame_clock::VblankStamp {
+            micros: 7_000_000 + vsync.micros + 33_334,
+            sequence: vsync.sequence + 2,
+        };
+        assert!(!runtime
+            .output_event_at(
+                OutputEvent::Presented(frame),
+                Some((stamp, vsync.last() + VSYNC_PERIOD * 2))
+            )
+            .unwrap());
+        assert!(cursor_report(&mut runtime)
+            .contains("cursor_deadlines=1,0,0,0,0 cursor_max_us=0 cursor_moves=0 cursor_late=0"));
+    }
+
+    #[test]
+    fn a_clear_cancels_the_deadline_and_move_even_on_a_later_vblank() {
+        let (mut runtime, _, mut vsync) = clocked_plane_runtime();
+        runtime
+            .pointer_frame(1, 30, 20, &[], PointerScroll::default())
+            .unwrap();
+        let deadline = runtime.cursor_deadline.unwrap();
+        runtime.set_cursor(1, None).unwrap();
+        runtime.frame_clock_tick(deadline);
+        vsync.sequence += 1;
+        vsync.micros += 16_667;
+        assert_eq!(vsync.land(&mut runtime), 1);
+        assert!(cursor_report(&mut runtime)
+            .contains("cursor_deadlines=0,0,0,0,0 cursor_max_us=0 cursor_moves=0 cursor_late=0"));
+    }
+
     /// Motion and a client frame within one refresh interval are ONE commit:
     /// the move waits for the deadline before the next vblank, and the
     /// frame owed first carries it.
@@ -17923,6 +18044,8 @@ mod tests {
         runtime.frame_clock_tick(deadline);
         assert_eq!(vsync.land(&mut runtime), 1);
         assert_eq!(calls_since(&log, from).len(), 1);
+        assert!(cursor_report(&mut runtime)
+            .contains("cursor_deadlines=0,0,0,0,0 cursor_max_us=0 cursor_moves=1 cursor_late=0"));
     }
 
     /// Motion alone is at most one commit per vblank, each at the deadline
@@ -17976,13 +18099,16 @@ mod tests {
             }
         )));
         assert_eq!(runtime.paints, painted, "motion rendered a frame");
+        assert_eq!(vsync.land(&mut runtime), 1);
+        // The second move was staged before the first flip completed.
+        assert!(cursor_report(&mut runtime).contains("cursor_moves=2 cursor_late=1"));
     }
 
     /// A move inside the margin before the vblank goes at once: waiting
     /// would only make the vblank after.
     #[test]
     fn motion_inside_the_margin_commits_at_once() {
-        let (mut runtime, log, vsync) = clocked_plane_runtime();
+        let (mut runtime, log, mut vsync) = clocked_plane_runtime();
         runtime.test_now = Some(vsync.last() + VSYNC_PERIOD - Duration::from_millis(1));
         runtime
             .pointer_frame(1, 30, 20, &[], PointerScroll::default())
@@ -17990,6 +18116,9 @@ mod tests {
         runtime.try_flush_paint().unwrap();
         assert_eq!(cursor_calls(&log)[1..], [Some((24, 14))]);
         assert_eq!(runtime.cursor_deadline, None);
+        assert_eq!(vsync.land(&mut runtime), 1);
+        assert!(cursor_report(&mut runtime)
+            .contains("cursor_deadlines=0,0,0,0,0 cursor_max_us=0 cursor_moves=1 cursor_late=0"));
     }
 
     /// A clear is never put off for the frame clock, even with a move's

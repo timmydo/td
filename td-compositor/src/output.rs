@@ -431,6 +431,11 @@ pub trait OutputBackend {
         StagedCursor::Nothing
     }
 
+    /// Did the accepted flip actually carry the staged cursor change?
+    fn queued_cursor_change(&self) -> bool {
+        false
+    }
+
     /// How often the output's vblank comes, when the mode says simply; the
     /// frame clock's period. None leaves cursor changes committed at once.
     fn refresh_period(&self) -> Option<std::time::Duration> {

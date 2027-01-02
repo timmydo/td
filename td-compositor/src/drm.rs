@@ -3421,6 +3421,11 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         }
     }
 
+    fn queued_cursor_change(&self) -> bool {
+        self.queued
+            .is_some_and(|queued| queued.cursor != self.cursor_glass())
+    }
+
     fn refresh_period(&self) -> Option<Duration> {
         self.period
     }

@@ -1158,6 +1158,7 @@ pub struct ControlWindow<T> {
 pub struct ControlSnapshot<T> {
     pub width: usize,
     pub height: usize,
+    pub cursor: crate::frame_clock::CursorStats,
     pub active_workspace: u8,
     pub occupied: Vec<u8>,
     pub windows: Vec<ControlWindow<T>>,
@@ -1221,9 +1222,10 @@ impl<T: AsRef<str>> std::fmt::Display for ControlSnapshot<T> {
         // stops mid-record, and this refuses one that stops between records.
         write!(
             out,
-            "output width={} height={} windows={}\nworkspace active={} occupied=",
+            "output width={} height={} {} windows={}\nworkspace active={} occupied=",
             self.width,
             self.height,
+            self.cursor,
             self.windows.len(),
             self.active_workspace
         )?;
@@ -4200,6 +4202,7 @@ mod tests {
         let snapshot = ControlSnapshot {
             width: 100,
             height: 50,
+            cursor: Default::default(),
             active_workspace: 1,
             occupied: vec![1],
             windows: vec![ControlWindow {
@@ -4259,6 +4262,7 @@ mod tests {
         let snapshot = ControlSnapshot {
             width: 800,
             height: 600,
+            cursor: Default::default(),
             active_workspace: 2,
             occupied: vec![1, 2],
             windows: vec![
@@ -4309,7 +4313,8 @@ mod tests {
         };
         assert_eq!(
             report(&snapshot),
-            "output width=800 height=600 windows=2\n\
+            "output width=800 height=600 cursor_deadlines=0,0,0,0,0 \
+             cursor_max_us=0 cursor_moves=0 cursor_late=0 windows=2\n\
              workspace active=2 occupied=1,2\n\
              open-with shown=no rows= settled=no\n\
              window id=@11 object=1:5 workspace=1 x=0 y=24 width=800 \
@@ -4328,6 +4333,7 @@ mod tests {
         let mut snapshot = ControlSnapshot {
             width: 800,
             height: 600,
+            cursor: Default::default(),
             active_workspace: 1,
             occupied: vec![1],
             windows: Vec::new(),
@@ -4338,7 +4344,8 @@ mod tests {
         };
         assert_eq!(
             report(&snapshot),
-            "output width=800 height=600 windows=0\n\
+            "output width=800 height=600 cursor_deadlines=0,0,0,0,0 \
+             cursor_max_us=0 cursor_moves=0 cursor_late=0 windows=0\n\
              workspace active=1 occupied=1\n\
              open-with shown=yes rows=pdf,firefox settled=no\n"
         );
@@ -5581,7 +5588,8 @@ mod tests {
                 _ => panic!("layout did not answer with a report"),
             };
         assert!(
-            report.starts_with("output width=240 height=600 windows=2\n"),
+            report.starts_with("output width=240 height=600 cursor_deadlines=")
+                && report.contains(" windows=2\n"),
             "the count does not lead the report:\n{report}"
         );
         assert_eq!(

@@ -48,6 +48,53 @@ pub(crate) struct VblankStamp {
     pub sequence: u32,
 }
 
+/// Cumulative across changes of phase. One bin per kept deadline.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CursorStats {
+    deadlines: [u64; 5],
+    max_us: u64,
+    moves: u64,
+    late: u64,
+}
+
+impl CursorStats {
+    pub(crate) fn tick(&mut self, delay: Duration) {
+        let micros = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX);
+        self.max_us = self.max_us.max(micros);
+        let [a, b, c, d, e] = &mut self.deadlines;
+        let bin = match micros {
+            0..500 => a,
+            500..1_000 => b,
+            1_000..2_000 => c,
+            2_000..3_000 => d,
+            _ => e,
+        };
+        *bin = bin.saturating_add(1);
+    }
+
+    fn presented(&mut self, predicted: u32, actual: u32) {
+        if actual == 0 {
+            return;
+        }
+        self.moves = self.moves.saturating_add(1);
+        // The CRTC counter wraps. An early completion is not a miss.
+        if actual.wrapping_sub(predicted).cast_signed() > 0 {
+            self.late = self.late.saturating_add(1);
+        }
+    }
+}
+
+impl std::fmt::Display for CursorStats {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [a, b, c, d, e] = self.deadlines;
+        write!(
+            out,
+            "cursor_deadlines={a},{b},{c},{d},{e} cursor_max_us={} cursor_moves={} cursor_late={}",
+            self.max_us, self.moves, self.late
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Sample {
     stamp: VblankStamp,
@@ -62,6 +109,10 @@ pub(crate) struct FrameClock {
     offsets: [i128; OFFSETS],
     filled: usize,
     next: usize,
+    /// Motion can replace the staged move while another is in flight.
+    staged_move: Option<u32>,
+    queued_move: Option<u32>,
+    pub(crate) cursor: CursorStats,
 }
 
 impl FrameClock {
@@ -73,11 +124,17 @@ impl FrameClock {
             offsets: [0; OFFSETS],
             filled: 0,
             next: 0,
+            staged_move: None,
+            queued_move: None,
+            cursor: CursorStats::default(),
         }
     }
 
     /// A completion stamped `stamp` was read at `read_at`.
     pub(crate) fn observe(&mut self, stamp: VblankStamp, read_at: Instant) {
+        if let Some(predicted) = self.queued_move.take() {
+            self.cursor.presented(predicted, stamp.sequence);
+        }
         let read = i128::try_from(read_at.saturating_duration_since(self.base).as_micros())
             .unwrap_or(i128::MAX);
         let offset = read.saturating_sub(i128::from(stamp.micros));
@@ -94,6 +151,25 @@ impl FrameClock {
     pub(crate) fn reset(&mut self) {
         self.last = None;
         self.previous = None;
+        self.staged_move = None;
+        self.queued_move = None;
+    }
+
+    pub(crate) fn stage_move(&mut self, now: Instant, period: Option<Duration>) {
+        self.staged_move = self.next_vblank(now, period).map(|(_, sequence)| sequence);
+    }
+
+    pub(crate) fn cancel_move(&mut self) {
+        self.staged_move = None;
+    }
+
+    /// A primary flip retried without the cursor leaves the move staged.
+    pub(crate) fn queued(&mut self, carries_cursor: bool) {
+        self.queued_move = if carries_cursor {
+            self.staged_move.take()
+        } else {
+            None
+        };
     }
 
     /// When to commit a cursor change for the next vblank after `now`, on
@@ -106,6 +182,11 @@ impl FrameClock {
         period: Option<Duration>,
         margin: Duration,
     ) -> Option<Instant> {
+        let (vblank, _) = self.next_vblank(now, period)?;
+        Some(vblank.checked_sub(margin).unwrap_or(now).max(now))
+    }
+
+    fn next_vblank(&self, now: Instant, period: Option<Duration>) -> Option<(Instant, u32)> {
         let period = i128::try_from(period?.as_micros())
             .ok()
             .filter(|period| *period > 0)?;
@@ -137,13 +218,14 @@ impl FrameClock {
         let behind = now_micros.checked_sub(vblank)?;
         let periods = behind.div_euclid(period).checked_add(1)?;
         let next = vblank.checked_add(periods.checked_mul(period)?)?;
-        let margin = i128::try_from(margin.as_micros()).ok()?;
-        let deadline = next.checked_sub(margin)?;
-        if deadline <= now_micros {
-            return Some(now);
-        }
-        let deadline = u64::try_from(deadline).ok()?;
-        self.base.checked_add(Duration::from_micros(deadline))
+        let at = self
+            .base
+            .checked_add(Duration::from_micros(u64::try_from(next).ok()?))?;
+        let sequence = last
+            .stamp
+            .sequence
+            .wrapping_add(u32::try_from(periods).ok()?);
+        Some((at, sequence))
     }
 }
 
@@ -264,6 +346,47 @@ mod tests {
         // Inside the margin: at once.
         let now = vblank + PERIOD - Duration::from_millis(1);
         assert_eq!(clock.commit_deadline(now, Some(PERIOD), margin), Some(now));
+    }
+
+    #[test]
+    fn the_predicted_counter_advances_across_idle_periods_and_wraps() {
+        let base = Instant::now();
+        let mut clock = locked(base);
+        let now = base + Duration::from_secs(1) + PERIOD * 3 + PERIOD / 2;
+        assert_eq!(clock.next_vblank(now, Some(PERIOD)).unwrap().1, 105);
+        clock.previous.as_mut().unwrap().stamp.sequence = u32::MAX - 3;
+        clock.last.as_mut().unwrap().stamp.sequence = u32::MAX - 2;
+        assert_eq!(clock.next_vblank(now, Some(PERIOD)).unwrap().1, 1);
+        let mut stats = CursorStats::default();
+        stats.presented(u32::MAX, 0);
+        assert_eq!(stats, CursorStats::default());
+        stats.presented(u32::MAX, 1);
+        stats.presented(1, u32::MAX);
+        stats.presented(1, 1);
+        assert_eq!((stats.moves, stats.late), (3, 1));
+    }
+
+    #[test]
+    fn losing_phase_forgets_both_predictions_but_keeps_saturating_counts() {
+        let base = Instant::now();
+        let mut clock = locked(base);
+        let now = base + Duration::from_secs(1);
+        clock.stage_move(now, Some(PERIOD));
+        clock.queued(true);
+        clock.stage_move(now, Some(PERIOD));
+        assert!(clock.staged_move.is_some() && clock.queued_move.is_some());
+        clock.cursor.tick(Duration::MAX);
+        clock.reset();
+        assert!(clock.staged_move.is_none() && clock.queued_move.is_none());
+        assert_eq!(clock.cursor.max_us, u64::MAX);
+        assert_eq!(clock.cursor.deadlines, [0, 0, 0, 0, 1]);
+        clock.cursor.deadlines = [u64::MAX; 5];
+        clock.cursor.moves = u64::MAX;
+        clock.cursor.late = u64::MAX;
+        let full = clock.cursor;
+        clock.cursor.tick(Duration::ZERO);
+        clock.cursor.presented(1, 2);
+        assert_eq!(clock.cursor, full);
     }
 
     #[test]

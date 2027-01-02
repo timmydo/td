@@ -3170,6 +3170,7 @@ impl Scene {
         Ok(ControlSnapshot {
             width,
             height,
+            cursor: Default::default(),
             active_workspace: self.layout.active_workspace(),
             occupied,
             windows,
