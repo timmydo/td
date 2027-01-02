@@ -118,6 +118,232 @@ const FINE: Fineness = Fineness {
     chords: 256,
 };
 
+#[test]
+fn inline_hits_follow_transforms_layers_clips_and_paint_order() {
+    let markup = svg(
+        20,
+        12,
+        "<defs><clipPath id='c'><circle cx='5' cy='5' r='4'/></clipPath></defs>\
+         <rect width='18' height='10'/>\
+         <g transform='translate(4 1)' opacity='.6'>\
+         <rect width='10' height='10' fill='red' clip-path='url(#c)'/>\
+         <rect width='10' height='10' fill='blue' pointer-events='none'/></g>\
+         <path d='M 1 3 H 12' stroke='green' stroke-width='2'/>",
+    );
+    let drawing = read(&markup);
+    let budget = Budget::new(32 << 20).unwrap();
+    let mut work = WORK;
+    let (picture, hits) = td_svg_paint::paint_onto_with_hits(
+        &drawing,
+        (40, 24),
+        (20.0, 12.0),
+        &budget,
+        &mut work,
+        &AtomicBool::new(false),
+        Some(&budget),
+    )
+    .unwrap();
+    assert_eq!(picture.bgra, drawn(&drawing, 40, 24).bgra);
+    let hits = hits.unwrap();
+    let at = |x, y| hits.at(x, y).map(core::num::NonZeroU16::get);
+    assert_eq!(hits.target_count(), 9);
+    assert_eq!(at(18, 12), Some(7));
+    assert_eq!(at(9, 3), Some(5));
+    assert_eq!(at(12, 6), Some(9));
+    assert_eq!(at(38, 12), None);
+    assert_eq!(at(40, 0), None);
+    assert_eq!(at(0, usize::MAX), None);
+}
+
+#[test]
+fn gradient_hits_follow_the_actual_outline_and_use() {
+    let drawing = read(&svg(
+        16,
+        16,
+        "<defs><linearGradient id='g'><stop stop-color='red'/>\
+         <stop offset='1' stop-color='blue'/></linearGradient>\
+         <path id='p' d='M0 0H12L0 12Z' fill='url(#g)'/></defs>\
+         <use href='#p' x='2' y='2'/>",
+    ));
+    let budget = Budget::new(32 << 20).unwrap();
+    let mut work = WORK;
+    let (_, hits) = td_svg_paint::paint_onto_with_hits(
+        &drawing,
+        (16, 16),
+        (16.0, 16.0),
+        &budget,
+        &mut work,
+        &AtomicBool::new(false),
+        Some(&budget),
+    )
+    .unwrap();
+    let hits = hits.unwrap();
+    assert_eq!(hits.at(4, 4).unwrap().get(), 7);
+    assert_eq!(hits.at(12, 12), None);
+    assert_eq!(hits.at(0, 0), None);
+}
+
+#[test]
+fn hits_charge_the_clear_and_each_recorded_cell() {
+    let drawing = read(&svg(
+        16,
+        10,
+        "<rect width='16' height='10'/><rect width='16' height='10' pointer-events='none'/>",
+    ));
+    let budget = Budget::new(32 << 20).unwrap();
+    let measure = |maps| {
+        let mut left = WORK;
+        let (_, hits) = td_svg_paint::paint_onto_with_hits(
+            &drawing,
+            (16, 10),
+            (16., 10.),
+            &budget,
+            &mut left,
+            &AtomicBool::new(false),
+            maps,
+        )
+        .unwrap();
+        (WORK - left, hits)
+    };
+    let (paint, no_hits) = measure(None);
+    assert!(no_hits.is_none());
+    let (both, hits) = measure(Some(&budget));
+    assert_eq!(hits.unwrap().at(15, 9).unwrap().get(), 2);
+    assert_eq!(both - paint, 2 * 16 * 10);
+}
+
+#[test]
+fn a_large_hidpi_chart_keeps_exact_pointer_targets_within_its_budget() {
+    let drawing = read(&svg(
+        800,
+        400,
+        "<rect width='800' height='400'/><rect x='400' width='400' height='400' fill='blue'/>",
+    ));
+    let term = Budget::new(64 << 20).unwrap();
+    let maps = Budget::new(4 << 20).unwrap();
+    let mut work = WORK;
+    let (_, hits) = td_svg_paint::paint_onto_with_hits(
+        &drawing,
+        (1600, 800),
+        (800., 400.),
+        &term,
+        &mut work,
+        &AtomicBool::new(false),
+        Some(&maps),
+    )
+    .unwrap();
+    let hits = hits.unwrap();
+    assert_eq!(hits.at(799, 799).unwrap().get(), 2);
+    assert_eq!(hits.at(800, 799).unwrap().get(), 3);
+}
+
+#[test]
+fn transparent_layers_keep_the_target_below_and_restore_hits_on_pop() {
+    let drawing = read(&svg(
+        16,
+        10,
+        "<rect width='16' height='10'/>\
+         <rect width='16' height='10' opacity='0'/>\
+         <g opacity='0.001'><g opacity='.5'><rect width='8' height='10'/></g>\
+         <rect x='8' width='8' height='10'/></g>\
+         <rect width='16' height='10' opacity='0.001' fill='blue' stroke='red'/>\
+         <rect x='14' width='2' height='10' fill='blue'/>",
+    ));
+    let budget = Budget::new(32 << 20).unwrap();
+    let mut work = WORK;
+    let (picture, hits) = td_svg_paint::paint_onto_with_hits(
+        &drawing,
+        (16, 10),
+        (16., 10.),
+        &budget,
+        &mut work,
+        &AtomicBool::new(false),
+        Some(&budget),
+    )
+    .unwrap();
+    assert_eq!(picture.bgra, drawn(&drawing, 16, 10).bgra);
+    let hits = hits.unwrap();
+    for x in [3, 10] {
+        assert_eq!(hits.at(x, 5).unwrap().get(), 2);
+    }
+    assert_eq!(
+        usize::from(hits.at(15, 5).unwrap().get()),
+        hits.target_count()
+    );
+}
+
+#[test]
+fn empty_drawings_and_short_clear_budgets_skip_the_map() {
+    let budget = Budget::new(32 << 20).unwrap();
+    let paint = |body: &str, mut work| {
+        let drawing = read(&svg(128, 128, body));
+        let (painted, hits) = td_svg_paint::paint_onto_with_hits(
+            &drawing,
+            (128, 128),
+            (128., 128.),
+            &budget,
+            &mut work,
+            &AtomicBool::new(false),
+            Some(&budget),
+        )
+        .unwrap();
+        assert_eq!(painted.bgra, drawn(&drawing, 128, 128).bgra);
+        assert!(hits.is_none());
+    };
+    paint("<rect width='2' height='2'/>", 128 * 128 + 4096);
+    paint("", WORK);
+}
+
+#[test]
+fn hit_storage_is_optional_bounded_and_released_on_failure() {
+    let markup = svg(32, 32, "<rect width='32' height='32'/>");
+    let drawing = read(&markup);
+    let term = Budget::new(64 << 20).unwrap();
+    let small = Budget::new(1024).unwrap();
+    let budget = Budget::new(4 << 20).unwrap();
+    let start = budget.used();
+    let run = |drawing, side: usize, maps: &Budget, mut work, cancel| {
+        td_svg_paint::paint_onto_with_hits(
+            drawing,
+            (side, side),
+            (32., 32.),
+            &term,
+            &mut work,
+            &AtomicBool::new(cancel),
+            Some(maps),
+        )
+    };
+    assert!(run(&drawing, 32, &small, WORK, false).unwrap().1.is_none());
+    assert!(run(&drawing, 1500, &budget, WORK, false)
+        .unwrap()
+        .1
+        .is_none());
+    let image = td_svg::parse(
+        &markup,
+        &term,
+        Options {
+            image: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert!(run(&image, 32, &budget, WORK, false).unwrap().1.is_none());
+    assert!(matches!(
+        run(&drawing, 32, &budget, WORK, true),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        run(&drawing, 32, &budget, 2048, false),
+        Err(Error::Work)
+    ));
+    assert_eq!(budget.used(), start);
+    let (_, hits) = run(&drawing, 32, &budget, WORK, false).unwrap();
+    assert!(hits.is_some());
+    assert!(budget.used() >= start + 2 * 32 * 32);
+    drop(hits);
+    assert_eq!(budget.used(), start);
+}
+
 /// A path's subpaths flattened to polygons in device space, each curve
 /// in `chords` chords, its points kept in `CURVES`.
 fn polygons(drawing: &Drawing, span: td_svg::Span, m: &Affine, chords: u32) -> Vec<Vec<P>> {

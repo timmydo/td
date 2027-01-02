@@ -677,6 +677,24 @@ td-ui's bounds under its map), `Cancelled` or `Layers`. A
 refusal is the whole picture's: nothing partly drawn is returned, and
 every charge is returned with it.
 
+**Pointer targets.** `paint_onto_with_hits` takes an optional map budget.
+For inline drawings with painting operations it can return a `HitMap`
+alongside the same picture, within the picture limits and the caller's
+map budget. Each device pixel has a two-byte element number
+(`td-svg/DESIGN.md` §5), initially zero.
+The last targeting fill or stroke with a nonzero rounded coverage
+factor wins, using the same clip, mask and device coordinates as the
+ink, even inside a layer. A shape without a target leaves earlier
+numbers untouched. Text hits follow the glyph ink. Skipped paints,
+including shapes or enclosing layers whose opacity rounds to zero,
+supply no targets. This is a painted subset of SVG pointer events.
+
+The map clear costs one additional unit per pixel. Each cell reported
+for a targeting paint with a map costs one more, reserved and settled
+with its color. An absent budget, a size or storage refusal, or too
+little work for the map clear leaves the ordinary painting path. A
+failed paint returns no map and releases its storage.
+
 **Paint.** The picture starts transparent, and the drawing's root is
 mapped onto it by `Drawing::fit(width, height)`; with no fit it stays
 transparent. The ops are drawn in order. A shape's map is the fit after

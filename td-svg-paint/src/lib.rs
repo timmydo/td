@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroU16;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use td_alloc::{Budget, BudgetVec, Resident};
@@ -107,6 +108,61 @@ impl From<td_alloc::BudgetError> for Error {
     }
 }
 
+/// The topmost pointer target at each device pixel, in the SVG element
+/// order of the drawing. Zero in the buffer is an uncovered pixel.
+pub struct HitMap {
+    width: usize,
+    count: usize,
+    cells: BudgetVec<u16>,
+}
+
+impl HitMap {
+    fn new(
+        drawing: &Drawing,
+        width: usize,
+        pixels: usize,
+        budget: &Budget,
+        work: &mut u64,
+    ) -> Option<Self> {
+        if drawing.target_count() == 0 || drawing.ops().is_empty() {
+            return None;
+        }
+        let left = work.checked_sub(pixels as u64)?;
+        let cells = BudgetVec::filled(budget, pixels, 0).ok()?;
+        *work = left;
+        Some(Self {
+            width,
+            count: drawing.target_count(),
+            cells,
+        })
+    }
+
+    /// How many SVG elements the source had, including its root.
+    pub fn target_count(&self) -> usize {
+        self.count
+    }
+
+    /// The one-based SVG element number at a device pixel.
+    pub fn at(&self, x: usize, y: usize) -> Option<NonZeroU16> {
+        if x >= self.width {
+            return None;
+        }
+        let index = y.checked_mul(self.width)?.checked_add(x)?;
+        NonZeroU16::new(*self.cells.get(index)?)
+    }
+
+    // The rasterizer reports device coordinates even for a layer.
+    fn span(&mut self, y: i32, x: i32, len: usize) -> Option<&mut [u16]> {
+        let x = usize::try_from(x).ok()?;
+        let y = usize::try_from(y).ok()?;
+        if x.checked_add(len)? > self.width {
+            return None;
+        }
+        let start = y.checked_mul(self.width)?.checked_add(x)?;
+        self.cells.get_mut(start..start.checked_add(len)?)
+    }
+}
+
 /// `drawing` painted into `width` by `height` device pixels, its viewBox
 /// fitted by `Drawing::fit`, charged to `term` and held under it: every
 /// buffer charged before it is had, and `work` spent as each op is drawn.
@@ -139,6 +195,22 @@ pub fn paint_onto(
     work: &mut u64,
     cancel: &AtomicBool,
 ) -> Result<Resident<Fitted>, Error> {
+    paint_onto_with_hits(drawing, (width, height), onto, term, work, cancel, None)
+        .map(|(picture, _)| picture)
+}
+
+/// Also record the topmost target of each painted cell under `maps`.
+/// A drawing past the map's size or memory limit is painted without it.
+pub fn paint_onto_with_hits(
+    drawing: &Drawing,
+    (width, height): (usize, usize),
+    onto: (f32, f32),
+    term: &Budget,
+    work: &mut u64,
+    cancel: &AtomicBool,
+    maps: Option<&Budget>,
+) -> Result<(Resident<Fitted>, Option<HitMap>), Error> {
+    let mut hits = None;
     let pixels = width.checked_mul(height).ok_or(Error::Size)?;
     if width == 0
         || height == 0
@@ -169,10 +241,13 @@ pub fn paint_onto(
         };
         let map = then(stretch, affine(fit));
         let mut painter = Painter::new(drawing, term, work, cancel, map, width)?;
+        painter.hits =
+            maps.and_then(|memory| HitMap::new(drawing, width, pixels, memory, painter.work));
         painter.ops(&mut picture.bgra, device)?;
+        hits = painter.hits;
     }
     let retained = picture.bgra.capacity();
-    Ok(Resident::new(picture, charge, retained)?)
+    Ok((Resident::new(picture, charge, retained)?, hits))
 }
 
 fn spend(work: &mut u64, units: u64) -> Result<(), Error> {
@@ -524,6 +599,7 @@ enum Source<'a> {
 /// target, times the clip's mask there and the opacity, of the paint,
 /// over what the target holds; the cells counted for their work.
 struct Sink<'a> {
+    hits: Option<(&'a mut HitMap, NonZeroU16)>,
     pixels: &'a mut [u8],
     rect: Region,
     mask: Option<(&'a [u8], Region)>,
@@ -554,6 +630,7 @@ impl<'a> Sink<'a> {
             mask,
             source,
             opacity,
+            hits: None,
             visited: 0,
             cancel,
             row: i32::MIN,
@@ -605,6 +682,11 @@ impl<'a> Sink<'a> {
             Source::Gradient(shader) => shader.at(x, y),
         };
         if let Some(dst) = self.pixels.get_mut(at..at + 4) {
+            if let Some((map, target)) = &mut self.hits {
+                if let Some(cell) = map.span(y, x, 1) {
+                    cell.fill(target.get());
+                }
+            }
             over(dst, color.map(|c| div255(c * k)));
         }
     }
@@ -643,9 +725,19 @@ impl Sink<'_> {
         };
         let cells = run.as_chunks_mut::<4>().0;
         let opacity = self.opacity;
-        let paint = |dst: &mut [u8; 4], cover: u8, mask: u8| {
+        let (hits, target) = match &mut self.hits {
+            Some((map, target)) => (
+                map.span(y, from, cells.len()).unwrap_or_default(),
+                target.get(),
+            ),
+            None => (<&mut [u16]>::default(), 0),
+        };
+        let mut paint = |i: usize, dst: &mut [u8; 4], cover: u8, mask: u8| {
             let k = (u32::from(cover) * u32::from(mask) * opacity + 32_512) / 65_025;
             if k != 0 {
+                if let Some(cell) = hits.get_mut(i) {
+                    *cell = target;
+                }
                 over(dst, color.map(|c| div255(c * k)));
             }
         };
@@ -656,13 +748,14 @@ impl Sink<'_> {
                     return;
                 }
                 let src = color.map(|c| div255(c * k));
+                hits.fill(target);
                 for dst in cells {
                     over(dst, src);
                 }
             }
             (Cover::Even(cover), true) => {
-                for (dst, &m) in cells.iter_mut().zip(mask) {
-                    paint(dst, cover, m);
+                for (i, (dst, &m)) in cells.iter_mut().zip(mask).enumerate() {
+                    paint(i, dst, cover, m);
                 }
             }
             (Cover::Each(each), masked) => {
@@ -675,7 +768,7 @@ impl Sink<'_> {
                     } else {
                         255
                     };
-                    paint(dst, cover, m);
+                    paint(i, dst, cover, m);
                 }
             }
         }
@@ -781,6 +874,7 @@ struct Painter<'a> {
     fit: Affine,
     rasterizer: Rasterizer,
     mask: Option<Mask>,
+    hits: Option<HitMap>,
     /// The rasterizer's scratch, charged for the painting.
     _scratch: td_alloc::Charge,
 }
@@ -804,6 +898,7 @@ impl<'a> Painter<'a> {
             fit,
             rasterizer,
             mask: None,
+            hits: None,
             _scratch: scratch,
         })
     }
@@ -817,6 +912,7 @@ impl<'a> Painter<'a> {
     fn ops(&mut self, device: &mut [u8], whole: Region) -> Result<(), Error> {
         let mut layers: [Option<Layer>; td_svg::MAX_LAYERS] = [None, None];
         let mut open = 0usize;
+        let mut hidden_hits = None;
         for op in self.drawing.ops() {
             self.cancelled()?;
             spend(self.work, OP_WORK)?;
@@ -834,6 +930,11 @@ impl<'a> Painter<'a> {
                         pixels: BudgetVec::filled(self.term, pixels * 4, 0)?,
                         opacity: level(*opacity),
                     };
+                    // Only the outermost layer that rounds to transparent
+                    // suspends hits. Keep drawing its ordinary pixels.
+                    if layer.opacity == 0 && hidden_hits.is_none() {
+                        hidden_hits = self.hits.take().map(|hits| (open, hits));
+                    }
                     let slot = layers.get_mut(open).ok_or(Error::Layers)?;
                     *slot = Some(layer);
                     open += 1;
@@ -845,6 +946,12 @@ impl<'a> Painter<'a> {
                         .and_then(Option::take)
                         .ok_or(Error::Layers)?;
                     open = index;
+                    if hidden_hits
+                        .as_ref()
+                        .is_some_and(|(depth, _)| *depth == index)
+                    {
+                        self.hits = hidden_hits.take().map(|(_, hits)| hits);
+                    }
                     match index.checked_sub(1).and_then(|i| layers.get_mut(i)) {
                         Some(Some(parent)) => {
                             composite(&mut parent.pixels, parent.rect, &layer, self.cancel)?
@@ -902,7 +1009,8 @@ impl<'a> Painter<'a> {
         let segments = self.drawing.segments(shape.path);
         if let Some(fill) = fill {
             if let Some(source) = self.source(fill.paint, shape, &map) {
-                let cell_cost = cell_work(&source);
+                let cell_cost =
+                    cell_work(&source) + u64::from(self.hits.is_some() && shape.target.is_some());
                 let reserved = area(region) as u64 * cell_cost;
                 spend(self.work, reserved)?;
                 let (mask, clip) = match (&self.mask, clipped) {
@@ -913,6 +1021,7 @@ impl<'a> Painter<'a> {
                 };
                 let opacity = level(fill.opacity * shape.opacity);
                 let mut sink = Sink::new(&mut *pixels, rect, mask, &source, opacity, self.cancel);
+                sink.hits = self.hits.as_mut().zip(shape.target);
                 let budget = (*self.work).min(DEFAULT_FILL_WORK);
                 let mut work = Work::new(budget);
                 let filled = self.rasterizer.fill_within(
@@ -954,7 +1063,8 @@ impl<'a> Painter<'a> {
         let Some(source) = self.source(stroke.paint, shape, map) else {
             return Ok(());
         };
-        let cell_cost = cell_work(&source);
+        let cell_cost =
+            cell_work(&source) + u64::from(self.hits.is_some() && shape.target.is_some());
         let reserved = area(region) as u64 * cell_cost;
         spend(self.work, reserved)?;
         let pen = Stroke {
@@ -979,6 +1089,7 @@ impl<'a> Painter<'a> {
         };
         let opacity = level(stroke.opacity * shape.opacity);
         let mut sink = Sink::new(pixels, rect, mask, &source, opacity, self.cancel);
+        sink.hits = self.hits.as_mut().zip(shape.target);
         let budget = (*self.work).min(DEFAULT_FILL_WORK);
         let mut work = Work::new(budget);
         let segments = self.drawing.segments(shape.path);
