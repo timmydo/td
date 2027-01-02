@@ -54,6 +54,7 @@ pub(crate) struct Style {
     pub(crate) dash_offset: Spec,
     pub(crate) color: Rgba,
     pub(crate) visible: bool,
+    pub(crate) pointer: bool,
     pub(crate) clip_rule: FillRule,
     // Not inherited.
     pub(crate) opacity: f32,
@@ -85,6 +86,7 @@ impl Style {
             dash_offset: Spec::user(0.0),
             color,
             visible: true,
+            pointer: true,
             clip_rule: FillRule::NonZero,
             opacity: 1.0,
             display: true,
@@ -168,6 +170,7 @@ pub(crate) enum Property {
     DashOffset,
     Color,
     Visibility,
+    PointerEvents,
     ClipRule,
     Opacity,
     Display,
@@ -178,7 +181,7 @@ pub(crate) enum Property {
 }
 
 /// How many `Property` has: `Dense` is read by position.
-const COUNT: usize = 20;
+const COUNT: usize = 21;
 
 const PROPERTIES: &[(&str, Property)] = &[
     ("fill", Property::Fill),
@@ -194,6 +197,7 @@ const PROPERTIES: &[(&str, Property)] = &[
     ("stroke-dashoffset", Property::DashOffset),
     ("color", Property::Color),
     ("visibility", Property::Visibility),
+    ("pointer-events", Property::PointerEvents),
     ("clip-rule", Property::ClipRule),
     ("opacity", Property::Opacity),
     ("display", Property::Display),
@@ -248,8 +252,7 @@ pub(crate) enum Value {
     Join(Join),
     Cap(Cap),
     Color(Color),
-    /// `visibility` visible, `display` other than none, or `overflow`
-    /// that clips.
+    /// Visible, a pointer target, displayed, or clipping overflow.
     Flag(bool),
     /// A dash array in the dash pool, already even; empty is none.
     Dashes(Span),
@@ -658,6 +661,15 @@ pub(crate) fn declare(
             }
         }
         Property::Color | Property::StopColor => color(value)?.map(Value::Color),
+        Property::PointerEvents => {
+            if is("auto") || is("visiblePainted") {
+                Some(Value::Flag(true))
+            } else if is("none") {
+                Some(Value::Flag(false))
+            } else {
+                None
+            }
+        }
         Property::Visibility => {
             if is("visible") {
                 Some(Value::Flag(true))
@@ -717,6 +729,7 @@ fn copy(style: &mut Style, from: &Style, property: Property) {
         Property::DashOffset => style.dash_offset = from.dash_offset,
         Property::Color => style.color = from.color,
         Property::Visibility => style.visible = from.visible,
+        Property::PointerEvents => style.pointer = from.pointer,
         Property::ClipRule => style.clip_rule = from.clip_rule,
         Property::Opacity => style.opacity = from.opacity,
         Property::Display => style.display = from.display,
@@ -770,6 +783,7 @@ pub(crate) fn cascade(parent: &Style, initial: &Style, entries: &[(Property, Val
             },
             Value::Flag(flag) => match property {
                 Property::Display => style.display = flag,
+                Property::PointerEvents => style.pointer = flag,
                 Property::Overflow => style.clips = flag,
                 _ => style.visible = flag,
             },

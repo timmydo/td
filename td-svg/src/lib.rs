@@ -379,13 +379,13 @@ fn read(
     let palette = style::palette(&sheets, properties, memory, work)?;
     let page_properties = properties;
     let properties = palette.as_ref().or(properties);
-    let ids = build::ids(&document, memory, work)?;
+    let sources = build::sources(&document, memory, work, !options.image)?;
     let mut pool = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
     let mut dashes = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
     let mut reader = style::Reader {
         properties,
         memory,
-        ids: &ids,
+        ids: &sources.ids,
         work,
         dashes: &mut dashes,
     };
@@ -395,7 +395,7 @@ fn read(
         memory,
         options,
         work,
-        &ids,
+        sources,
         &read,
         pool,
         dashes,

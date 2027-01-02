@@ -232,8 +232,9 @@ drawing's attributes by it, before the drawing is read.
   - an optional `Fill`: paint, rule and opacity;
   - an optional `Stroke`: paint, width, join, cap, miter limit, a `Span`
     of `dashes`, dash offset and opacity;
-  - its opacity;
-  - `clip`, a `Span` of `clip_uses`.
+  - its opacity,
+  - `clip`, a `Span` of `clip_uses`,
+  - `target`, the inline pointer target described below.
 - `Push { opacity, bounds }` starts a layer, which the following ops draw
   into. `bounds` holds everything drawn in it, strokes included, in the
   root's user space: each shape's bounds, grown by half its stroke width
@@ -425,13 +426,23 @@ a degenerate transform are left out.
 
 ## 5. Styles
 
+**Pointer targets.** The pass that indexes IDs also numbers the SVG
+elements of inline markup from one, in allocation order, the root
+included. Text and comments take no number. `Drawing::target_count`
+is the number of those elements. Each shape names its element by that
+number, or its outermost `use` when drawing a reference. A shape with
+`pointer-events: none` has no target. An image numbers no elements and
+has no targets. This information never changes the ink.
+
 **Properties.** These are read: fill, fill-opacity, fill-rule, stroke,
 stroke-width, stroke-opacity, stroke-linejoin, stroke-linecap,
 stroke-miterlimit, stroke-dasharray, stroke-dashoffset, color,
-visibility, clip-rule, opacity, display, overflow, stop-color,
+visibility, pointer-events, clip-rule, opacity, display, overflow, stop-color,
 stop-opacity and clip-path. Their initial values and inheritance are SVG
 2's; opacity, display, overflow, the stop properties and clip-path are
-not inherited. `overflow` is read only by an `svg` or `symbol`. CSS
+not inherited. `pointer-events` supports `auto`, `visiblePainted` and
+`none` on the shapes drawn. `overflow` is read only by an `svg` or
+`symbol`. CSS
 `transform` in a `style` is not read; the `transform` attribute is.
 
 A percentage `stroke-width`, `stroke-dashoffset` or `stroke-dasharray`

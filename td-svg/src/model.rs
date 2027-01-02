@@ -395,6 +395,8 @@ pub struct ClipUse {
 /// space (the viewBox's), filled and then stroked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shape {
+    /// One-based SVG element number in inline markup for pointer events.
+    pub target: Option<core::num::NonZeroU16>,
     pub path: Span,
     pub transform: Transform,
     /// The path's geometric bounding box in its user units; an
@@ -545,6 +547,7 @@ pub struct Drawing {
     pub(crate) clip_shapes: BudgetVec<ClipShape>,
     pub(crate) clip_uses: BudgetVec<ClipUse>,
     pub(crate) work: u64,
+    pub(crate) target_count: u16,
     /// Read as an image (`Options::image`).
     pub(crate) image: bool,
     /// The size of the viewBox an image with none is fitted as if it had
@@ -597,6 +600,11 @@ impl Drawing {
             height,
             ratio,
         }
+    }
+
+    /// SVG elements numbered for pointer events, zero for an image.
+    pub fn target_count(&self) -> usize {
+        usize::from(self.target_count)
     }
 
     pub fn ops(&self) -> &[Op] {

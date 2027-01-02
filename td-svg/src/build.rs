@@ -284,11 +284,25 @@ enum Outline<'e> {
     None,
 }
 
+// MAX_NODES leaves room for both numbers in the old node index's word.
+#[derive(Clone, Copy)]
+struct Slot {
+    node: u16,
+    target: Option<core::num::NonZeroU16>,
+}
+
+impl Slot {
+    const EMPTY: Self = Self {
+        node: u16::MAX,
+        target: None,
+    };
+}
+
 pub(crate) struct Builder<'d, 's> {
     document: &'d Document,
     memory: &'d Budget,
     work: &'d Work,
-    ids: &'d [(&'d str, NodeId)],
+    ids: BudgetVec<(&'d str, NodeId)>,
     sheets: &'s Sheets<'s>,
     properties: Option<&'d crate::CustomProperties>,
     page_properties: Option<&'d crate::CustomProperties>,
@@ -296,7 +310,7 @@ pub(crate) struct Builder<'d, 's> {
     dash_pool: BudgetVec<(f32, bool)>,
     initial: Style,
     matching: Matching,
-    slots: BudgetVec<u32>,
+    slots: BudgetVec<Slot>,
     nodes: BudgetVec<Node>,
     lengths: BudgetVec<Given>,
     /// The viewport's axes what is being read took a percentage of.
@@ -351,23 +365,45 @@ fn compose(outer: Transform, inner: Transform) -> Option<Transform> {
     composed.usable().then_some(composed)
 }
 
-pub(crate) fn ids<'d>(
+pub(crate) struct Sources<'d> {
+    pub(crate) ids: BudgetVec<(&'d str, NodeId)>,
+    slots: BudgetVec<Slot>,
+    target_count: u16,
+}
+
+pub(crate) fn sources<'d>(
     document: &'d Document,
     memory: &Budget,
     work: &Work,
-) -> Result<BudgetVec<(&'d str, NodeId)>, Error> {
+    inline: bool,
+) -> Result<Sources<'d>, Error> {
     let mut ids = room(BudgetVec::new(memory))?;
+    let mut slots = room(BudgetVec::filled(memory, document.len(), Slot::EMPTY))?;
+    let mut target_count = 0u16;
     for (id, node) in document.nodes() {
         let Some(element) = node.element() else {
             continue;
         };
+        if inline && element.namespace == Namespace::Svg {
+            target_count = target_count
+                .checked_add(1)
+                .ok_or(Error::Limit(Limit::Nodes))?;
+            slots
+                .get_mut(id.index())
+                .ok_or(Error::Limit(Limit::Nodes))?
+                .target = core::num::NonZeroU16::new(target_count);
+        }
         if let Some(name) = attribute::get(element, "id", work)? {
             room(ids.try_push((name, id)))?;
         }
     }
     work.charge(style::sorting(ids.len()))?;
     ids.sort_unstable();
-    Ok(ids)
+    Ok(Sources {
+        ids,
+        slots,
+        target_count,
+    })
 }
 
 /// The size a root `svg` is drawn at when nothing says: its width and
@@ -396,7 +432,7 @@ impl<'d, 's> Builder<'d, 's> {
         memory: &'d Budget,
         options: Options,
         work: &'d Work,
-        ids: &'d [(&'d str, NodeId)],
+        sources: Sources<'d>,
         sheets: &'s Sheets<'s>,
         pool: BudgetVec<(Property, Value)>,
         dash_pool: BudgetVec<(f32, bool)>,
@@ -407,7 +443,7 @@ impl<'d, 's> Builder<'d, 's> {
             document,
             memory,
             work,
-            ids,
+            ids: sources.ids,
             sheets,
             properties,
             page_properties,
@@ -415,7 +451,7 @@ impl<'d, 's> Builder<'d, 's> {
             dash_pool,
             initial: Style::initial(options.color),
             matching: Matching::new(memory, sheets.len())?,
-            slots: room(BudgetVec::filled(memory, document.len(), u32::MAX))?,
+            slots: sources.slots,
             nodes: room(BudgetVec::new(memory))?,
             lengths: room(BudgetVec::new(memory))?,
             relative: 0,
@@ -451,6 +487,7 @@ impl<'d, 's> Builder<'d, 's> {
                 clip_shapes: room(BudgetVec::new(memory))?,
                 clip_uses: room(BudgetVec::new(memory))?,
                 work: 0,
+                target_count: sources.target_count,
                 image: false,
                 own: options.object(),
                 boxed: options.object.is_some(),
@@ -465,14 +502,21 @@ impl<'d, 's> Builder<'d, 's> {
             return Ok(None);
         };
         match style::url_text(href).strip_prefix('#') {
-            Some(id) => style::find(self.ids, id, self.work),
+            Some(id) => style::find(&self.ids, id, self.work),
             None => Ok(None),
         }
     }
 
+    fn slot(&self, id: NodeId) -> Result<Slot, Error> {
+        self.slots
+            .get(id.index())
+            .copied()
+            .ok_or(Error::Limit(Limit::Nodes))
+    }
+
     /// The node's own markup, read on its first visit.
     fn node(&mut self, id: NodeId, element: &Element) -> Result<Node, Error> {
-        let slot = self.slots.get(id.index()).copied().unwrap_or(u32::MAX);
+        let slot = self.slot(id)?.node;
         if let Some(node) = self.nodes.get(slot as usize) {
             return Ok(*node);
         }
@@ -481,7 +525,7 @@ impl<'d, 's> Builder<'d, 's> {
             let mut reader = Reader {
                 properties: self.properties,
                 memory: self.memory,
-                ids: self.ids,
+                ids: &self.ids,
                 work,
                 dashes: &mut self.dash_pool,
             };
@@ -526,11 +570,12 @@ impl<'d, 's> Builder<'d, 's> {
             reads,
             geometry: None,
         };
-        let index = u32::try_from(self.nodes.len()).map_err(|_| Error::Limit(Limit::Nodes))?;
+        let index = u16::try_from(self.nodes.len()).map_err(|_| Error::Limit(Limit::Nodes))?;
         room(self.nodes.try_push(node))?;
-        if let Some(slot) = self.slots.get_mut(id.index()) {
-            *slot = index;
-        }
+        self.slots
+            .get_mut(id.index())
+            .ok_or(Error::Limit(Limit::Nodes))?
+            .node = index;
         Ok(node)
     }
 
@@ -1168,7 +1213,7 @@ impl<'d, 's> Builder<'d, 's> {
         node: &Node,
         at: &At,
     ) -> Result<Geometry, Error> {
-        let slot = self.slots.get(id.index()).copied().unwrap_or(u32::MAX) as usize;
+        let slot = usize::from(self.slot(id)?.node);
         if let Some(Node {
             geometry: Some((axes, viewport, geometry)),
             ..
@@ -1419,7 +1464,14 @@ impl<'d, 's> Builder<'d, 's> {
         }
         let clip = self.write_chain(&at.clips, own)?;
         self.room_for(1)?;
+        let target = if self.inline && style.pointer {
+            let owner = at.hosts.first().copied().flatten().unwrap_or(id);
+            self.slot(owner)?.target
+        } else {
+            None
+        };
         room(self.out.ops.try_push(Op::Shape(Shape {
+            target,
             path,
             transform: at.transform,
             bounds,

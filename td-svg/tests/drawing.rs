@@ -474,6 +474,52 @@ fn a_dash_array_is_even_and_positive() {
 /// `opacity` on a shape with one paint is the shape's; `display: none`
 /// draws nothing below it; `visibility: hidden` hides the shape, a
 /// visible child still drawn.
+fn assert_targets(drawing: &Drawing, expected: &[Option<u16>]) {
+    let actual = shapes(drawing);
+    assert_eq!(actual.len(), expected.len());
+    for (shape, want) in actual.iter().zip(expected) {
+        assert_eq!(shape.target.map(core::num::NonZeroU16::get), *want);
+    }
+}
+
+#[test]
+fn inline_shapes_name_elements_including_the_outermost_use() {
+    let markup = svg(r##"<title>Graph</title><!-- label -->
+        <defs><g id="a"><circle r="4"/></g><use id="b" href="#a"/></defs>
+        <use href="#b"/><rect id="p" width="5" height="5"/>
+        <use href="#a"/><rect id="p" width="4" height="4"/>"##);
+    let drawing = read(&markup);
+    assert_targets(&drawing, &[Some(7), Some(8), Some(9), Some(10)]);
+    assert_eq!(drawing.target_count(), 10);
+    let image = parse(
+        &markup,
+        &budget(),
+        Options {
+            image: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_targets(&image, &[None; 4]);
+    assert_eq!(image.target_count(), 0);
+}
+
+#[test]
+fn pointer_events_follow_the_cascade_without_changing_ink() {
+    let markup = svg("<style>.off { pointer-events:none !important }</style>\
+         <g pointer-events='none'><circle r='1'/>\
+         <circle style='pointer-events: auto' r='2'/>\
+         <circle pointer-events='visiblePainted' r='3'/>\
+         <circle pointer-events='typo' r='4'/>\
+         <circle pointer-events='initial' r='5'/></g>\
+         <circle class='off' style='pointer-events:auto' r='6'/>\
+         <circle style='pointer-events:unset' r='7'/>");
+    assert_targets(
+        &read(&markup),
+        &[None, Some(5), Some(6), None, Some(8), None, Some(10)],
+    );
+}
+
 #[test]
 fn opacity_display_and_visibility() {
     let (_, shape) = one("<rect width='1' height='1' opacity='0.25'/>");
@@ -3263,6 +3309,7 @@ fn each_visit_is_charged() {
         "stroke-dashoffset='0'",
         "color='red'",
         "visibility='visible'",
+        "pointer-events='auto'",
         "clip-rule='nonzero'",
         "opacity='1'",
         "display='inline'",
