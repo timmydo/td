@@ -32,7 +32,7 @@ const PRODUCT_COST: usize = 4;
 const ROW_COST: usize = 5;
 const HARD_ROWS: usize = 16;
 
-/// Cache the first four sampled layers. Additional ones keep the
+/// Cache the first four blurred corners on each row. Additional ones keep the
 /// point-by-point path so stack space stays independent of MAX_SHADOWS.
 const CACHED: usize = 4;
 
@@ -194,8 +194,10 @@ const MOST: usize = td_css::values::MAX_SHADOWS;
 struct Samples {
     rows: [(f64, f64, f64); ROWS],
     len: usize,
-    left: f64,
-    right: f64,
+    min_left: f64,
+    max_left: f64,
+    min_right: f64,
+    max_right: f64,
     scale: f64,
 }
 
@@ -204,16 +206,20 @@ impl Samples {
         let mut samples = Self {
             rows: [(0.0, 0.0, 0.0); ROWS],
             len: 0,
-            left: f64::NEG_INFINITY,
-            right: f64::INFINITY,
+            min_left: f64::INFINITY,
+            max_left: f64::NEG_INFINITY,
+            min_right: f64::INFINITY,
+            max_right: f64::NEG_INFINITY,
             scale: cast.sigma * core::f64::consts::SQRT_2,
         };
         cast.weights(y, |l, r, weight| {
             if let Some(row) = samples.rows.get_mut(samples.len) {
                 *row = (l, r, weight);
                 samples.len += 1;
-                samples.left = samples.left.max(l);
-                samples.right = samples.right.min(r);
+                samples.min_left = samples.min_left.min(l);
+                samples.max_left = samples.max_left.max(l);
+                samples.min_right = samples.min_right.min(r);
+                samples.max_right = samples.max_right.max(r);
             }
         });
         samples
@@ -221,8 +227,12 @@ impl Samples {
 
     fn share(&self, x: f64, charge: impl FnOnce(usize) -> bool) -> Option<f64> {
         // At |z| >= 7 the tail is below 1e-21 and erf rounds to +/-1.
-        let left = x - self.left < 7.0 * self.scale;
-        let right = self.right - x < 7.0 * self.scale;
+        let far = 7.0 * self.scale;
+        if self.min_left - x >= far || x - self.max_right >= far {
+            return charge(1).then_some(0.0);
+        }
+        let left = x - self.max_left < far;
+        let right = self.min_right - x < far;
         let axes = usize::from(left) + usize::from(right);
         if !charge(1 + ROWS / 4 + axes * self.len) {
             return None;
@@ -325,7 +335,7 @@ impl Shade {
     /// What shows at device point (`x`, `y`): the shadows composed on the
     /// ground, or the ground.
     pub(super) fn at(&self, x: f64, y: f64) -> u32 {
-        composed(self.casts(), &self.ground, self.screen, |_, cast| {
+        composed(self.casts(), &self.ground, self.screen, |cast| {
             Some(cast.share(x, y))
         })
         .unwrap_or(self.screen)
@@ -362,11 +372,11 @@ fn composed(
     casts: &[Option<Cast>],
     ground: &Ground,
     screen: u32,
-    mut sample: impl FnMut(usize, &Cast) -> Option<f64>,
+    mut sample: impl FnMut(&Cast) -> Option<f64>,
 ) -> Option<u32> {
     let (mut colour, mut alpha) = ([0.0; 3], 0.0);
-    for (i, cast) in casts.iter().flatten().enumerate() {
-        let share = sample(i, cast)? * cast.alpha;
+    for cast in casts.iter().flatten() {
+        let share = sample(cast)? * cast.alpha;
         for (out, c) in colour.iter_mut().zip(cast.colour) {
             *out = c * share + *out * (1.0 - share);
         }
@@ -496,11 +506,14 @@ fn cast_all(p: &mut Painter, casts: &[Option<Cast>], caster: &Caster, ground: Gr
                 .any(|&(reach, whole)| within(reach) && !within(whole));
             let stop = if falling { (x + cell).min(end) } else { end };
             let centre = (x as f64 + stop as f64) / 2.0;
-            let colour = composed(casts, &ground, screen, |i, cast| {
-                if let Some(slot) = cache
-                    .get_mut(i)
-                    .filter(|_| cast.sigma >= 0.5 && cast.integrated(sample))
-                {
+            let mut slots = cache.iter_mut();
+            let colour = composed(casts, &ground, screen, |cast| {
+                let cached = if cast.sigma >= 0.5 && cast.integrated(sample) {
+                    slots.next()
+                } else {
+                    None
+                };
+                if let Some(slot) = cached {
                     if slot.is_none() && !p.work(3 * ROWS) {
                         return None;
                     }
@@ -596,6 +609,10 @@ mod tests {
             alpha: 1.0,
         };
         let samples = Samples::new(&cast, 3.0);
+        for x in [-70.0, 270.0] {
+            assert_eq!(samples.share(x, |cost| cost == 1), Some(cast.share(x, 3.0)));
+            assert_eq!(samples.share(x, |_| false), None);
+        }
         for (x, axes) in [(3.5, 1), (100.0, 0), (203.5, 1)] {
             assert!(samples
                 .share(x, |cost| cost == 1 + ROWS / 4 + axes * ROWS)

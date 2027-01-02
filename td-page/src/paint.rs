@@ -6811,6 +6811,47 @@ mod tests {
         assert!(single > 20_000, "{single}");
     }
 
+    #[test]
+    fn a_hard_shadow_leaves_all_four_corner_slots_free() {
+        let caster = shadow::Caster {
+            outer: [100.0, 100.0, 200.0, 200.0],
+            radii: [(20.0, 20.0); 4],
+        };
+        let shadows = [10.0, 9.0, 8.0, 7.0, 6.0, 0.0].map(black_shadow);
+        // Five reaches cut the row twice. Four corners share vertical
+        // weights. Each cell has four left ends, a fifth corner
+        // sampled directly and the hard shadow below them.
+        let setup = 3 * 6 + 2 + 3 * 6 + 2 * 5;
+        let worked = setup + 4 * 48 + 2 * (4 * 21 + 80 + 16);
+        for available in [MAX_PAINT_WORK, worked - 1] {
+            let mut out = Vec::new();
+            let mut sink = |d| out.push(d);
+            let mut p = painter(&mut sink);
+            p.worked = MAX_PAINT_WORK - available;
+            let shade =
+                shadow::Shade::of(&mut p, &shadows, 1.0, &caster, Ground::of(0xffffff)).unwrap();
+            shadow::paint(
+                &mut p,
+                &shade,
+                &caster,
+                Rect {
+                    width: 2,
+                    ..dot(110, 98)
+                },
+            );
+            p.flush();
+            assert_eq!(p.cut, available < worked);
+            if !p.cut {
+                assert_eq!(p.worked, worked);
+                for x in [110, 111] {
+                    let direct = shade.at(x as f64 + 0.5, 98.5);
+                    assert_ne!(direct, 0xffffff);
+                    assert_eq!(pixel(&out, x, 98), Some(direct));
+                }
+            }
+        }
+    }
+
     /// A rounded box's curve mixes its colour with the shadow beneath it,
     /// not the ground: a focus ring's corner shows no notch of the page.
     #[test]

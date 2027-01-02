@@ -6759,8 +6759,10 @@ a list a unit an entry.
   fixed stack space, at 3 units per sample for a span and two erf.
   Each cell costs one unit plus one per four samples for accumulation
   and one per horizontal erf. Omit an end when all its arguments
-  round erf to the same limit (absolute argument at least 7). Other
-  layers and individual points on the box edge still charge 80 units
+  round erf to the same limit (absolute argument at least 7). When
+  both ends round to the same limit as each other, one unit suffices
+  to return zero. Other layers and individual points on the box edge
+  still charge 80 units
   a rounded corner, its 16 samples each a span and four erf.
   Making a box's shadows costs 3 a shadow that shows, though none of
   its rows meets the clip.
