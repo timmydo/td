@@ -1504,7 +1504,7 @@
     function recordNodes(index,key) {
         const list=create(NodeList.prototype);
         let length=0;
-        for(;;) {
+        while(key!==null) {
             const id=native("record",index,key,length);
             if(id===null) break;
             constant(list,length++,wrap(id));
@@ -1525,12 +1525,12 @@
             if(moved) apply(each,moved,[check]);
         }
     }
-    function queueRecord(i) {
-        const id=native("record",i,"target");
+    function queueRecord(i,id=native("record",i,"target"),attribute=undefined) {
         if(id===null) return;
         const path=native("ancestors",id);
         if(!path.length)return;
-        const type=native("record",i,"type"), name=native("record",i,"name");
+        const type=attribute===undefined?native("record",i,"type"):"attributes";
+        const name=type==="attributes"?(attribute??native("record",i,"name")):null;
         const interested=new MapType();
         let removed=null, matched=false;
         visitRegistrations(id,path,r=>{
@@ -1562,10 +1562,11 @@
             constant(record,"attributeName",name);
             constant(record,"attributeNamespace",null);
             constant(record,"oldValue",old ? native("record",i,"old") : null);
-            constant(record,"addedNodes",recordNodes(i,"added"));
-            constant(record,"removedNodes",recordNodes(i,"removed"));
-            constant(record,"previousSibling",wrap(native("record",i,"previous")));
-            constant(record,"nextSibling",wrap(native("record",i,"next")));
+            const children=type==="childList";
+            constant(record,"addedNodes",recordNodes(i,children?"added":null));
+            constant(record,"removedNodes",recordNodes(i,children?"removed":null));
+            constant(record,"previousSibling",children?wrap(native("record",i,"previous")):null);
+            constant(record,"nextSibling",children?wrap(native("record",i,"next")):null);
             s.records[s.records.length]=record;
             apply(put,pending,[s,s]);
         }]);
@@ -1624,10 +1625,18 @@
         const start=native("recordCount");
         try {return mutate(args);}
         finally {
-            const end=native("recordCount");
-            if(hasInert) maintainOwners(start,end);
-            if(watching) for(let i=start;i<end;i++) queueRecord(i);
-            if(defined || hasScripts) elementRecords(start,end,args[0]==="setHTML");
+            const end=native("recordEnd",start,args[1]);
+            if(typeof end==="string") {
+                if(watching) queueRecord(start,args[1],end);
+                if(defined || hasScripts) {
+                    const item=attributeReaction(start,args[1],end);
+                    if(item) flushCustom(nullArray([item],null));
+                }
+            } else {
+                if(hasInert) maintainOwners(start,end);
+                if(watching) for(let i=start;i<end;i++) queueRecord(i);
+                if(defined || hasScripts) elementRecords(start,end,args[0]==="setHTML");
+            }
         }
     }
     const lower = String.prototype.toLowerCase;
@@ -2133,6 +2142,20 @@
         candidates(id,"upgrade",list,only);
         flushCustom(list);
     }
+    function attributeReaction(i,id,name=undefined) {
+        const node=apply(get,wrappers,[id]);
+        if(!node) return;
+        const def=apply(weakGet,instances,[node]);
+        if(name===undefined) name=native("record",i,"name");
+        if(hasScripts && name==="async") {
+            const script=apply(weakGet,createdScripts,[node]);
+            if(script) script.forceAsync=false;
+        }
+        if(hasScripts && name==="src" && connectedNode(id)) addedScript(id,node);
+        if(def && def.observed && def.observed[name])
+            return {__proto__:null,node,fn:def.attribute,
+                args:[name,native("record",i,"old"),native("getAttribute",id,name),null]};
+    }
     function elementRecords(start,end,parsed) {
         const list=nullArray([],null);
         for(let i=start;i<end;i++) {
@@ -2141,17 +2164,8 @@
             const id=native("record",i,"target");
             if(id===null) continue;
             if(type==="attributes") {
-                const node=apply(get,wrappers,[id]);
-                if(!node) continue;
-                const def=apply(weakGet,instances,[node]), name=native("record",i,"name");
-                if(hasScripts && name==="async") {
-                    const script=apply(weakGet,createdScripts,[node]);
-                    if(script) script.forceAsync=false;
-                }
-                if(hasScripts && name==="src" && connectedNode(id)) addedScript(id,node);
-                if(def && def.observed && def.observed[name])
-                    list[list.length]={__proto__:null,node,fn:def.attribute,
-                        args:[name,native("record",i,"old"),native("getAttribute",id,name),null]};
+                const item=attributeReaction(i,id);
+                if(item) list[list.length]=item;
             } else if(type==="childList") {
                 const connected=connectedNode(id);
                 for(let pass=defined?0:1;pass<2;pass++) {

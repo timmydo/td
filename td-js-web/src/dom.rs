@@ -1344,6 +1344,22 @@ impl Host for Environment<'_> {
         if is(b"recordCount") {
             return Ok(Reply::Number(dom.tree.record_count() as f64));
         }
+        if is(b"recordEnd") {
+            let start = call.number(1)? as usize;
+            let end = dom.tree.record_count();
+            // A single attribute edit can share its name and receiver
+            // across observers and custom element reactions.
+            if start.checked_add(1) == Some(end) {
+                if let Some(record) = dom.tree.record(start) {
+                    if let Some(name) = record.attribute_name {
+                        if dom.resolve(call.number(2)?).ok() == Some(record.target) {
+                            return Ok(Reply::Text(name));
+                        }
+                    }
+                }
+            }
+            return Ok(Reply::Number(end as f64));
+        }
         if is(b"record") {
             return dom.record_field(call);
         }

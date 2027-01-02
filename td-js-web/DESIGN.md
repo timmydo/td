@@ -1979,7 +1979,11 @@ only. Animation frames advance on a simulated clock.
 The dispatcher sequences MutationObserver delivery on the same
 private promise FIFO as queueMicrotask. It reads the suffix of
 td-html's record queue produced by each binding edit, before any
-other script can run. A watched textContent replacement exposes
+other script can run. For one attribute record on the edit's
+receiver, the end query verifies the full node identity and returns
+the stored name. Observers and reactions share this result. Only
+child-list records fetch sibling and node list entries. A watched
+textContent replacement exposes
 the old text child first so its identity can be reported. An
 already discarded private fragment has no observer. The full queue
 remains available to the rendering update and shares td-html's

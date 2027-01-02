@@ -2,6 +2,69 @@
 use super::*;
 
 #[test]
+fn watched_chart_attributes_share_the_edit_summary() {
+    use crate::dom::counted::CALLS;
+    let mut p = page("<svg><circle id=point /></svg>", false);
+    run(
+        &mut p,
+        r#"
+        const point=document.getElementById("point");
+        const a=new MutationObserver(()=>{}), b=new MutationObserver(()=>{});
+        a.observe(document,{attributes:true,subtree:true});
+        b.observe(point,{attributeOldValue:true});
+        customElements.define("x-counter",class extends HTMLElement {});
+        new DOMParser().parseFromString("<b></b>","text/html");
+    "#,
+    );
+    CALLS.set(0);
+    run(
+        &mut p,
+        r#"
+        for(let i=0;i<64;i++)point.setAttribute("cx",i);
+        const left=a.takeRecords(),right=b.takeRecords();
+        if(left.length!==64||right.length!==64) throw 1;
+        for(let i=0;i<64;i++){
+            const r=left[i],s=right[i];
+            if(r===s||r.target!==point||r.type!=="attributes"||r.attributeName!=="cx"||
+               r.addedNodes.length||r.removedNodes.length||r.addedNodes===r.removedNodes||
+               r.previousSibling!==null||s.nextSibling!==null||r.oldValue!==null||
+               s.oldValue!==(i===0?null:String(i-1))) throw 2;
+        }
+    "#,
+    );
+    let calls = CALLS.get();
+    println!("64 SVG writes with two observers used {calls} binding calls");
+    assert!(calls < 450, "{calls}");
+}
+
+#[test]
+fn custom_reactions_see_queued_changes_before_a_nested_edit() {
+    let mut p = page("<x-tone id=t></x-tone>", false);
+    run(
+        &mut p,
+        r#"
+        const tone=document.getElementById("t"), records=[];
+        const obs=new MutationObserver(()=>{throw 1});
+        obs.observe(tone,{attributeOldValue:true});
+        customElements.define("x-tone",class extends HTMLElement {
+            static get observedAttributes(){return ["data-color"]}
+            attributeChangedCallback(name,old,value) {
+                const list=obs.takeRecords(), r=list[0];
+                if(list.length!==1 || r.attributeName!==name || r.target!==this ||
+                   r.oldValue!==old || r.addedNodes.length || r.removedNodes.length) return;
+                records.push(value);
+                if(value==="red")this.setAttribute(name,"blue");
+            }
+        });
+        tone.setAttribute("DATA-COLOR","red");
+        tone.removeAttribute("data-COLOR");
+        if(records.length!==3||records[0]!=="red"||records[1]!=="blue"||
+           records[2]!==null||obs.takeRecords().length) throw 2;
+    "#,
+    );
+}
+
+#[test]
 fn observer_batches() {
     let mut p = page("<p id=x>start</p>", false);
     run(
