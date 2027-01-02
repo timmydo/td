@@ -1017,6 +1017,41 @@ fn private_startup_uses_the_same_script_policy_without_a_profile() {
 
 #[test]
 #[ignore = "ready supplies the disposable native compositor"]
+fn empty_live_gets_release_their_slots_without_reading() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/index";
+    const POLL: &str = "https://example.org/poll";
+    const PAGE: &[u8] = br#"<title>Waiting</title><script>
+      (async()=>{
+        for(let i=0;i<6;i++) {
+          const response=await fetch("/poll");
+          await response.body.getReader().closed;
+          if(response.bodyUsed) throw 1;
+        }
+        document.title="Complete";
+      })().catch(()=>document.title="Failed");
+    </script>"#;
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-empty-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-empty").unwrap();
+    let service = MockFetch::start(
+        runtime.path(),
+        vec![
+            (HOME, "text/html", PAGE.to_vec()),
+            (POLL, "text/plain", Vec::new()),
+        ],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+    web.placement(&compositor);
+    web.until(&[("loading", "none"), ("title", "Complete - td-web")]);
+    assert_eq!(service.asked(), [HOME, POLL, POLL, POLL, POLL, POLL, POLL]);
+    web.request(&["action", "close"]);
+    assert!(web.finish());
+    compositor.stop();
+}
+
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
 fn script_fetch_headers_precede_frames_and_cancel_closes_the_connection() {
     use td_fs::TempDir;
     const HOME: &str = "https://example.org/index";

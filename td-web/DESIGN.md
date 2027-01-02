@@ -3647,8 +3647,11 @@ A live body keeps the script worker and its slot, sharing the 30 s
 deadline with the initial queue wait, redirects and body transfer.
 The broker dial uses td-fs with a deadline of at most 250 ms. Socket
 reads and writes check cancellation at most 100 ms apart while blocked.
-The worker takes one frame up to 64 KiB into fixed scratch on demand.
-Coalesce complete frames already buffered locally up to that cap.
+The worker reads the first frame into its fixed 64 KiB scratch
+after publishing the head. An immediate end releases even an unread
+empty stream. Hold any first data there until the renderer asks.
+Take further frames on demand, coalescing complete frames already
+buffered locally up to that cap.
 Only one budgeted chunk waits for the renderer. The worker waits for
 its delivery before another pull. The render lane alone delivers
 frames and settles reads. The window uses 1 ms polling through a

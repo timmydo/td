@@ -1105,7 +1105,9 @@ A Fetch GET may take a live reply. Only a host-filtered head starts
 a stream. Each outstanding body read marks demand on the ticket.
 The host checks `wants_chunk()` before handing over up to 64 KiB.
 The queue accepts one frame per pull and enforces the cumulative
-4 MiB limit. An empty frame ends the response. A transport failure
+4 MiB limit. An empty frame ends the response. Before any data it
+may arrive without a pull, closing every branch of an empty stream
+and releasing its slot even if only the status is used. A transport failure
 after the head errors the stream and pending reads. Each task
 rechecks its grant before resuming the script.
 

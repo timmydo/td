@@ -119,7 +119,8 @@ pub enum FetchReply<'a> {
         status: u16,
         redirected: bool,
     },
-    /// One requested frame, at most 64 KiB. An empty frame ends the stream.
+    /// One requested frame, at most 64 KiB. An empty frame ends the
+    /// stream and may arrive without a pull on an empty response.
     Chunk(&'a [u8]),
     NetworkError,
     Abort,
@@ -180,7 +181,9 @@ impl Queue {
         if p.streaming {
             match reply {
                 FetchReply::Chunk(bytes) => {
-                    if !p.identity.pull.swap(false, Ordering::AcqRel) {
+                    if !p.identity.pull.swap(false, Ordering::AcqRel)
+                        && !(bytes.is_empty() && p.sent == 0)
+                    {
                         return None;
                     }
                     if bytes.len() <= 65536 && bytes.len() <= MAX_RESPONSE - p.sent {

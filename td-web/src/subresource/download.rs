@@ -1,5 +1,5 @@
 //! One script GET can keep its original worker and slot after headers.
-//! The renderer asks for one frame at a time without waiting for I/O.
+//! The renderer asks for one data frame at a time without waiting for I/O.
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex,
@@ -67,13 +67,27 @@ impl Feed {
                 || Instant::now() >= self.deadline
         };
         let mut scratch = [0; td_fetch_client::Download::FRAME_CAPACITY];
+        // Status-only polling never asks for a frame. Recognize an empty
+        // stream promptly, holding any first data in scratch until pulled.
+        let Ok(first) = body.pull(&mut scratch, &gone) else {
+            return;
+        };
+        let mut initial = Some(first);
         while !gone() {
-            if self.ready.load(Ordering::Acquire) || !self.ticket.wants_chunk() {
+            if self.ready.load(Ordering::Acquire)
+                || (initial != Some(0) && !self.ticket.wants_chunk())
+            {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
-            let Ok(n) = body.pull_available(&mut scratch, &gone) else {
-                break;
+            let n = match initial.take() {
+                Some(n) => n,
+                None => {
+                    let Ok(n) = body.pull_available(&mut scratch, &gone) else {
+                        break;
+                    };
+                    n
+                }
             };
             let Some(bytes) = scratch.get(..n) else { break };
             let Ok(frame) = Buffer::copy(budget, bytes) else {
