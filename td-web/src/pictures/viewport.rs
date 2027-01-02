@@ -14,12 +14,12 @@ pub(super) struct Window {
 impl Window {
     pub(super) fn changed(&mut self) {
         self.band = None;
-        self.scan = self.active;
+        self.scan |= self.active;
     }
 
-    pub(super) fn laid(&mut self) {
-        self.changed();
-        self.scan = true;
+    pub(super) fn laid(&mut self, needs_scan: bool) {
+        self.band = None;
+        self.scan = self.tight || needs_scan;
     }
 
     pub(super) fn inherit(&mut self) {
@@ -35,6 +35,13 @@ impl Window {
 }
 
 impl Pictures {
+    pub(super) fn needs_viewport(&self) -> bool {
+        let icons = usize::from(self.inbox.icon_origin.is_some());
+        self.window.active
+            || self.entries.len() > td_page::inline::MAX_PICTURES
+            || self.backdrops.len().saturating_sub(icons) > EAGER_BACKGROUNDS
+    }
+
     /// Reconcile after scrolling or a change of layout, choices or
     /// answers. One viewport ahead and behind, none under pressure.
     pub fn viewport(&mut self, laid: &Laid, scroll: i64, mut let_go: impl FnMut(Dropped)) -> bool {
@@ -52,9 +59,7 @@ impl Pictures {
             self.window.tight = false;
         }
         let icons = usize::from(self.inbox.icon_origin.is_some());
-        self.window.active |= self.entries.len() > td_page::inline::MAX_PICTURES
-            || self.backdrops.len().saturating_sub(icons) > EAGER_BACKGROUNDS
-            || (moved && self.window.tight);
+        self.window.active = self.needs_viewport() || (moved && self.window.tight);
         if !self.window.active {
             return false;
         }
@@ -113,23 +118,33 @@ impl Pictures {
             });
         }
 
-        let mut releases = 0;
-        for (at, entry) in self.entries.iter().enumerate() {
-            if entry.near != Some(true)
-                && entry.event != Some(true)
-                && matches!(&entry.state, State::Shown {inline,..} if !inline.is_painted())
-                && self.repaint_at != Some(at)
-            {
-                releases += 1;
-            }
-        }
-        releases += self
-            .backdrops
+        let pending = |at: usize, entry: &Entry| {
+            entry.event == Some(true)
+                || self.repaint_at == Some(at)
+                || self
+                    .choices
+                    .get(at)
+                    .is_some_and(|c| c.out() || c.arrived.is_some())
+                || self.agains.get(at).is_some_and(|a| a.arrived.is_some())
+        };
+        let releasable =
+            |state: &State| matches!(state, State::Shown {inline,..} if !inline.is_painted());
+        let mut releases = self
+            .entries
             .iter()
-            .filter(|b| {
-                !b.near && matches!(&b.state, State::Shown {inline,..} if !inline.is_painted())
+            .enumerate()
+            .filter(|(at, entry)| {
+                entry.near != Some(true) && releasable(&entry.state) && !pending(*at, entry)
             })
             .count();
+        if complete {
+            releases += self
+                .backdrops
+                .iter()
+                .skip(icons)
+                .filter(|b| !b.near && releasable(&b.state))
+                .count();
+        }
         // A jump can move hundreds of pictures at once. Send one item
         // down the renderer lane even when the release list won't fit.
         let mut batch = if releases > 1 {
@@ -182,14 +197,7 @@ impl Pictures {
             };
         let mut changed = false;
         for (at, entry) in self.entries.iter_mut().enumerate() {
-            if entry.event == Some(true)
-                || self.repaint_at == Some(at)
-                || self
-                    .choices
-                    .get(at)
-                    .is_some_and(|c| c.out() || c.arrived.is_some())
-                || self.agains.get(at).is_some_and(|a| a.arrived.is_some())
-            {
+            if pending(at, entry) {
                 continue;
             }
             if reconcile(

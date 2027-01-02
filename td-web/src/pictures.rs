@@ -1367,6 +1367,9 @@ impl Pictures {
         // every other drawing wanted, so they come together. Neither a
         // slot nor the `data:` lane an image waits on holds them back.
         let gone = self.inbox.stopped();
+        if !gone && asker.laid.is_none() && self.needs_viewport() {
+            return;
+        }
         if gone {
             for entry in self
                 .entries
@@ -2621,7 +2624,8 @@ impl Pictures {
     /// Laid at a new width, height or scale, one refused for want of work
     /// is to be asked again once `repaint` gives the work again.
     pub fn looked(&mut self, laid: &Laid) {
-        self.window.laid();
+        self.window
+            .laid(self.needs_viewport() || self.term.used() > self.term.limit() / 2);
         // A drawing skipped for want of a box, as a media rule hid it, is
         // wanted again once this layout gives it one; stopped, if Escape
         // stopped the pictures meanwhile, its inbox closed to it.
@@ -4490,6 +4494,51 @@ pub(crate) mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn a_pending_viewport_scan_survives_a_choice_change() {
+        let laid = crate::made::laid("<img srcset='a 1x, b 2x'>");
+        let mut pictures = windowed(&laid);
+        pictures.looked(&laid);
+        assert!(!pictures.window.scan);
+        let _pressure = pictures.term.charge(pictures.term.limit() / 2).unwrap();
+        pictures.looked(&laid);
+        pictures.rechoose(
+            laid.tree(),
+            &Environment {
+                width: 421.,
+                ..Environment::default()
+            },
+        );
+        assert!(pictures.window.scan);
+    }
+
+    #[test]
+    fn a_release_batch_leaves_out_pictures_awaiting_a_replacement() {
+        let laid = crate::made::laid(
+            "<img srcset='a 1x, b 2x'><img src=c><img src=d><div style='height:5000px'></div>",
+        );
+        let mut pictures = windowed(&laid);
+        pictures.window.inherit();
+        pictures.choices[0].lower = true;
+        let body = png(2, 2);
+        for entry in pictures.entries.iter_mut() {
+            let Outcome::Shown(inline) =
+                decoded(&body, None, (1., 1.), &pictures.term, &pictures.inbox, true)
+            else {
+                panic!("small PNG");
+            };
+            entry.state = State::Shown { inline, came: 0 };
+        }
+        let mut sizes = None;
+        pictures.viewport(&laid, 2000, |old| {
+            if let Dropped::Inlines(batch) = old {
+                sizes = Some((batch.len(), batch.capacity()));
+            }
+        });
+        assert_eq!(sizes, Some((2, 2)));
+        assert!(matches!(pictures.entries[0].state, State::Shown { .. }));
     }
 
     #[test]

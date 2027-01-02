@@ -5057,6 +5057,8 @@ build).
 `EAGER_BACKGROUNDS` (64) distinct backgrounds, excluding the tab icon,
 ask for pictures in the viewport and one viewport above and below it.
 Use the same window on a smaller page once scrolled under pressure.
+While a relayout has let go of the old layout, wait for the new one
+before asking for pictures on a page using this window.
 Above half the pictures term use only the viewport. Restore lookahead
 on a scroll below a quarter. Track scroll separately from the last
 scan so layout and answer changes do not lose the pressure transition.

@@ -24977,6 +24977,31 @@ mod tests {
     }
 
     #[test]
+    fn a_gallery_waits_for_layout_before_requesting_images() {
+        let src = base64(&png(3, 3, [0, 255, 0]));
+        let hidden = format!("<img style='display:none' src='data:image/png;base64,{src}'>");
+        let markup = format!(
+            "{}<img src='data:image/png;base64,{src}'>",
+            hidden.repeat(td_page::inline::MAX_PICTURES)
+        );
+        let mut app = app(Table::default().page("https://example.org/many", "text/html", &markup));
+        typed(&mut app, "example.org/many");
+        pictured(&mut app);
+        assert_eq!(fits(&app).len(), 1);
+        app.let_go_pictures();
+        let held = hold_render(&app);
+        let layout = app.current.doc.page_mut().unwrap().laid.take();
+        app.start_pictures();
+        app.pictures();
+        let asked = pictures::tests::asked(shown(&app));
+        app.current.doc.page_mut().unwrap().laid = layout;
+        drop(held);
+        assert_eq!(asked, 0);
+        pictured(&mut app);
+        assert_eq!(fits(&app).len(), 1);
+    }
+
+    #[test]
     fn a_thousand_pictures_come_into_view_within_the_same_budget() {
         let picture = png(9, 9, [1, 1, 1]);
         let markup = format!(
