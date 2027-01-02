@@ -137,6 +137,30 @@ pub(crate) fn kind(ast: &Ast, node: NodeId) -> R<Kind> {
     Ok(ast.node(node).ok_or(CompileError::Internal)?.kind)
 }
 
+/// Looks through parentheses.
+pub(super) fn bare(ast: &Ast, mut node: NodeId) -> R<NodeId> {
+    while let Kind::Paren(inner) = kind(ast, node)? {
+        node = inner;
+    }
+    Ok(node)
+}
+
+/// A possible direct call. The interpreter still checks the function
+/// identity. Parentheses preserve the reference, optional calls do not.
+pub(super) fn direct_eval(ast: &Ast, call: Kind) -> R<bool> {
+    let Kind::Call {
+        callee,
+        optional: false,
+        ..
+    } = call
+    else {
+        return Ok(false);
+    };
+    Ok(
+        matches!(kind(ast,bare(ast,callee)?)?,Kind::Identifier(atom) if ast.atom(atom).iter().copied().eq("eval".encode_utf16())),
+    )
+}
+
 fn formal_target(ast: &Ast, node: NodeId) -> R<NodeId> {
     Ok(match kind(ast, node)? {
         Kind::Assign { target, .. } => target,
@@ -879,16 +903,13 @@ pub(crate) fn analyze(ast: &Ast, root: NodeId, budget: &Budget) -> R<Analysis> {
             units.len() == 9 && units.iter().copied().eq("arguments".encode_utf16())
         })
         .map_or(NONE, |i| i as u32);
-    let dynamic = ast
-        .nodes
-        .iter()
-        .any(|n| matches!(n.kind, Kind::With { .. }))
-        || (0..atoms).any(|i| {
-            ast.atom(crate::ast::Atom(i as u32))
-                .iter()
-                .copied()
-                .eq("eval".encode_utf16())
-        });
+    let mut dynamic = false;
+    for node in ast.nodes.iter() {
+        if matches!(node.kind, Kind::With { .. }) || direct_eval(ast, node.kind)? {
+            dynamic = true;
+            break;
+        }
+    }
     let a = Analysis {
         dynamic,
         funcs: BudgetVec::new(budget).map_err(oom)?,

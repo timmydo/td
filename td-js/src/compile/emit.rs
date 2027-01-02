@@ -11,7 +11,7 @@
 //! writes a register of its own, copied out only when it ends abruptly by
 //! `break` or `continue`.
 
-use super::analyze::{analyze, kind, Analysis, BindKind};
+use super::analyze::{analyze, bare, kind, Analysis, BindKind};
 use super::{CompileError, NONE};
 use crate::ast::{Ast, DeclKind, FunctionKind, Kind, NodeId, Text};
 use crate::bytecode::{
@@ -241,14 +241,6 @@ fn get<T: Copy>(v: &BudgetVec<T>, i: u32) -> R<T> {
 
 fn len32<T>(v: &BudgetVec<T>) -> R<u32> {
     u32::try_from(v.len()).map_err(|_| CompileError::TooLarge)
-}
-
-/// Looks through parentheses.
-fn bare(ast: &Ast, mut node: NodeId) -> R<NodeId> {
-    while let Kind::Paren(inner) = kind(ast, node)? {
-        node = inner;
-    }
-    Ok(node)
 }
 
 /// Whether `node` is an anonymous function definition (§8.4.3).

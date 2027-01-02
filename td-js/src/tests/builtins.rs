@@ -975,6 +975,42 @@ fn dynamic_compilation() {
         ("let fs=[];for(let i=0;i<3;i++)fs.push(()=>eval('i'));print(fs[0](),fs[2]());","0 2\n"),
     ]);
 }
+/// ECMA-262 §13.3.6. Direct eval retains access to locals.
+#[test]
+fn only_potential_direct_eval_and_with_require_dynamic_scopes() {
+    let dynamic = |source| {
+        let parsed = super::ok(source);
+        crate::compile::analyze::analyze(&parsed.ast, parsed.root, &super::budget())
+            .unwrap()
+            .dynamic
+    };
+    for src in [
+        "const alias=eval;function f(x){return alias('x')}",
+        "(0,eval)('x')",
+        "eval?.('x')",
+        "globalThis.eval('x')",
+        "function f(eval){return eval}",
+        "({eval:'eval'})",
+        "eval`x`",
+        "new eval()",
+    ] {
+        assert!(!dynamic(src), "{src}");
+    }
+    for src in [
+        "function f(x){return ((eval))('x')}",
+        "function f(eval){return eval('x')}",
+        "function f(x){return ()=>eval('x')}",
+        "eval(...args)",
+        "with({}){}",
+    ] {
+        assert!(dynamic(src), "{src}");
+    }
+    cases(&[
+        ("let x=1; const go=eval;function f(x){print(go('x'), (0,eval)('x'), eval?.('x'),globalThis.eval('x'),x)}f(7)","1 1 1 1 7\n"),
+        ("let x=1; function f(x){return ()=>((eval))('++x')} let next=f(4);print(next(),next(),x)","5 6 1\n"),
+    ]);
+}
+
 #[test]
 fn global_eval_function_redeclaration() {
     let (_b, mut e) = engine(STRESS);

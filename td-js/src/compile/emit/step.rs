@@ -10,7 +10,7 @@ use super::{
 };
 use crate::ast::{AssignOp, BinaryOp, DeclKind, Kind, NodeId, PropertyKind, UnaryOp, UpdateOp};
 use crate::bytecode::{Handler, Op, NO_REG, REG_NEW_TARGET, REG_THIS};
-use crate::compile::analyze::{kind, BindKind};
+use crate::compile::analyze::{direct_eval, kind, BindKind};
 use crate::compile::emit::Const;
 use crate::compile::{CompileError, NONE};
 pub(super) use pattern::Input;
@@ -1637,9 +1637,7 @@ impl Emitter<'_> {
                     self.add_op(Op::LoadConst, &[call + 3, c])?;
                 }
                 self.arguments(args, call, argc, first)?;
-                let direct = !optional
-                    && site.is_none()
-                    && matches!(kind(ast,c)?,Kind::Identifier(atom) if ast.atom(atom).iter().copied().eq("eval".encode_utf16()));
+                let direct = direct_eval(ast, k)?;
                 if matches!(kind(ast, c)?, Kind::Super) {
                     self.add_op(Op::SuperCall, &[dst, call, argc])?;
                     self.after_super(dst)?;

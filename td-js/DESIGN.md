@@ -1321,9 +1321,12 @@ As built:
 Dynamic compilation (§19.2.1, §20.2.1) asks the host's
 `allow_compile_strings` before compiling. A refusal throws EvalError.
 A direct call requires both the identifier and the intrinsic function.
-A script containing the name `eval` or a `with` statement keeps
-local bindings in environments
-with private maps from names to slots. Eval declarations use a fresh
+A script containing a possible direct call or a `with` statement
+keeps local bindings in environments with private maps from names
+to slots. Analysis and emission use the same test for a call of
+the identifier `eval`, including one in parentheses. Merely taking
+its value, accessing a property, optional calls and tagged templates
+do not require these maps. Eval declarations use a fresh
 lexical record. In sloppy code variables reach the nearest function
 record or the global object. Closures retain those records. Indirect
 eval and constructed functions start at the global environment.
