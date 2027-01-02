@@ -16,9 +16,13 @@ The `dmabuf-evidence` unit runs it as root only when the kernel command
 line carries both `td.autotest=1` and `td.vgem-dmabuf=1`, the words that
 make the compositor name vgem's render node (`td-compositor/DESIGN.md`,
 "A dmabuf is imported"). The unit tells it the human's uid and gid and the
-compositor's Wayland and control sockets.
+compositor's Wayland and control sockets. The direct boot uses two vCPUs.
 
 ## Identity
+
+The unit declares `cgroup=session`. Before opening the card the probe
+moves itself into `td-user-1000/session`. The CPU load and the build
+inherit that leaf, so they compete against `system` at the root.
 
 vgem's card and render nodes stay `root:root` 0600: td-seatd never
 selects or grants them. The probe finds them in `/sys/class/drm` by name
@@ -33,11 +37,11 @@ After the drop it checks that opening either vgem node is refused.
 
 What keeps root the one opener is that the card descriptor never leaves
 the probe: it is opened close-on-exec, as std opens every file, and so
-are the PRIME exports and the memfd, so `td-ctl`, which the probe runs as
-the human, inherits none of them; and a process that drops from root is
-made non-dumpable by the kernel, so the human cannot reach the probe's
-descriptors through `/proc` or ptrace. Only dmabufs go to the
-compositor, never the card.
+are the PRIME exports and the memfd. The probe runs `td-ctl` and
+`td-util` as the human and they inherit none of these descriptors.
+The kernel makes a process that drops from root non-dumpable, so the
+human cannot reach the probe's descriptors through `/proc` or ptrace.
+Only dmabufs go to the compositor, never the card.
 
 Dumb buffers need the card node: DRM refuses `MODE_CREATE_DUMB` on a
 render node. The render node is only named, by the compositor; the probe
@@ -53,9 +57,9 @@ first word is a marker the check requires in this order:
 `-RELEASE`, `-HOSTILE-MEMFD`, `-HOSTILE-STRIDE`, `-HOSTILE-FOREIGN`,
 `-HOSTILE-OVERSIZED`, `-HOSTILE-BOUNDS`, `-HOSTILE-FORMAT`,
 `-HOSTILE-IMMED`, `-HOSTILE-BUDGET`, `-HOSTILE-UNSIGNALLED`,
-`-HOSTILE-REWRITE`, `-HOSTILE-FLOOD`, `-WITNESS`, then `TD-DMABUF-OK`. Any
-failure prints `TD-DMABUF-FAIL` and why instead. `TD-DMABUF-END` is always
-last; the check stops the guest on it.
+`-HOSTILE-REWRITE`, `-HOSTILE-FLOOD`, `-WITNESS`, `-LOAD`, then
+`TD-DMABUF-OK`. Any failure prints `TD-DMABUF-FAIL` and why instead.
+`TD-DMABUF-END` is always last. The check stops the guest on it.
 
 Buffers are 64 by 64 XRGB8888 vgem dumb buffers, exported through PRIME
 and filled with one colour each through a mapping of the exporter's
@@ -107,6 +111,15 @@ copy's middle pixel. The probe reads state; it never looks at the screen.
   stay within 2 s. Trusted drawing itself is not observed: the
   compositor's responsiveness is inferred from that client's frames and
   the control socket's answers.
+- After those timing checks the probe verifies its session membership,
+  weight 100 on `td-user-1000` and 1000 on both `system` and
+  `system/wayland`. With a runnable loop per guest CPU, it builds a
+  small initramfs from the guest's `/bin/td-init` with
+  `td-util gen_init_cpio`. After reading the header it alternates the first
+  window's two buffers four times. Each frame needs its callback and
+  the changed pixel, then another 128 KiB of archive, more than a pipe
+  holds. The build must finish with whole blocks and a successful exit.
+  `TD-DMABUF-LOAD` records progress without a latency threshold.
 
 The check also requires the compositor's own log lines: naming vgem's
 render node (the same `226:N` the probe read); saying that the hoarding
@@ -122,12 +135,14 @@ following case's line, on either side of its own case's line.
 `wire.rs` is the Wayland wire format, `conn.rs` one connection (pings
 answered, configures acknowledged and releases counted while it waits),
 `report.rs` the control report's grammar, `say.rs` the marks, `sysfs.rs`
-vgem's discovery and `sys.rs` the unsafe surface. Nothing allocates per
-event; requests and events live in fixed buffers.
+vgem's discovery and `sys.rs` the unsafe surface. `load.rs` joins and
+checks the session, starts the CPU workers and reads the build output
+between frames. Requests and events live in fixed buffers.
 
 ## Testing
 
 Host tests cover the wire codec, the report's grammar and refusals,
-vgem's discovery over a fixture sysfs, and the confinement contract.
-Everything else needs vgem and the compositor and runs in the boot
-check.
+vgem's discovery over a fixture sysfs, the confinement contract,
+interleaving frames with build output, truncated archives and stopping
+the workers after a failed frame. The boot check exercises the cgroups,
+vgem, the compositor and the image's packer together.

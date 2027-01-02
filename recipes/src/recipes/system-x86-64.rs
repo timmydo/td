@@ -3126,6 +3126,7 @@ fn build_desktop_td_svc_conf() -> String {
          [wayland]\n\
          type=daemon\n\
          cgroup=service\n\
+         cpu-weight=1000\n\
          exec=/bin/td-authd terminal-serve --primary --peer-uid {compositor_uid}\n\
          pair-exec=/bin/td-login exec-service-as {compositor_user} -- /bin/td-compositor run --card /run/td-seat-card --framebuffer /dev/fb0 --input /dev/input --socket {wayland_socket} --portal-socket {portal_wayland_socket} --control-socket {control_socket} --terminal-authority stdin --application-ready-socket {firefox_window_ready_socket} --application-app-id {firefox_app_id} --application-content-rgb-a {firefox_content_rgb_a} --application-content-rgb-b {firefox_content_rgb_b}\n\
          after=seat,sandbox-default\n\
@@ -3396,13 +3397,16 @@ fn build_desktop_td_svc_conf() -> String {
          \n\
          # Boot evidence under the autotest token and the dmabuf token only\n\
          # (applications/hardware-rendering.md, \"Testing\"): td-dmabuf-probe,\n\
-         # which only the disposable test volume carries, runs as root, opens\n\
-         # vgem's card node, drops to the human's identity before it speaks\n\
+         # which only the disposable test volume carries, joins the human's\n\
+         # session (so the load competes with system), opens vgem's card\n\
+         # node as root, drops to the human's identity before it speaks\n\
          # Wayland, and prints a TD-DMABUF- line for each proof: the import,\n\
-         # fences, CPU composition, release and each hostile client. Without\n\
-         # both tokens it exits 0 at once; with them and no probe it fails.\n\
+         # fences, CPU composition, release, each hostile client and progress\n\
+         # under CPU load. Without both tokens it exits 0 at once; with them\n\
+         # and no probe it fails.\n\
          [dmabuf-evidence]\n\
          type=oneshot\n\
+         cgroup=session\n\
          exec=/bin/sh -c 'line=\" $(/bin/cat /proc/cmdline) \"; case \"$line\" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; case \"$line\" in *\" {vgem_dmabuf_token} \"*) :;; *) exit 0;; esac; exec {dmabuf_probe} {ui_uid} {ui_gid} {wayland_socket} {control_socket}'\n\
          after=wayland\n\
          requires=wayland\n\
@@ -8754,8 +8758,8 @@ mod tests {
         }
     }
 
-    /// Every unit whose leader is td-login declares `cgroup=session`, and no
-    /// other unit does.
+    /// Every unit whose leader moves to a session declares `cgroup=session`,
+    /// and no other unit does.
     ///
     /// td-login joins the uid-1000 session leaf before it drops privilege, so
     /// such a unit's processes leave any leaf td-svc made for it. Declaring it
@@ -8765,11 +8769,12 @@ mod tests {
     /// derived from the `exec=` line rather than compared against a list — a
     /// list would have to be updated by the same person who forgot.
     #[test]
-    fn a_unit_that_hands_its_process_to_td_login_says_so() {
+    fn a_unit_that_hands_its_process_to_a_session_says_so() {
         let handoff_leaders = [
             "/bin/td-login exec-primary ",
             "/bin/td-login exec-service-as tda",
             "/bin/td-authd application-start ",
+            DMABUF_PROBE_PATH,
         ];
         let mut session = Vec::new();
         let mut service = Vec::new();
@@ -11169,6 +11174,36 @@ td_login() {
         );
     }
 
+    #[test]
+    fn only_the_desktop_wayland_pair_requests_a_larger_cpu_share() {
+        assert_eq!(unit_key("wayland", "cgroup").as_deref(), Some("service"));
+        assert_eq!(unit_key("wayland", "cpu-weight").as_deref(), Some("1000"));
+        for (unit, keys) in parse_td_svc_conf() {
+            if unit != "wayland" {
+                for (_, value) in keys.iter().filter(|(key, _)| key == "cpu-weight") {
+                    assert!(
+                        value.parse::<u32>().is_ok_and(|weight| weight <= 100),
+                        "{unit} also requests a larger share"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            unit_key("forge-worker", "cgroup").as_deref(),
+            Some("session")
+        );
+        for sys in [&SERVER, &BUILDER, &FORGE, &MAIL] {
+            let table = parse_table(&build_td_svc_conf(sys));
+            for (unit, keys) in table {
+                assert!(
+                    !keys.iter().any(|(key, _)| key == "cpu-weight"),
+                    "{}: {unit} changed the server's CPU shares",
+                    sys.stem
+                );
+            }
+        }
+    }
+
     /// The `[wayland]` pair, td-authd and the compositor, is captured where
     /// the desktop's owner can read it (td-svc/DESIGN.md §8) and still
     /// reaches the console, where the boot oracles read the compositor's
@@ -12597,8 +12632,12 @@ td_login() {
             Some("wayland")
         );
         assert_eq!(unit_after("dmabuf-evidence"), vec!["wayland"]);
-        // Root runs it: no unit key names another account or a cgroup.
-        assert_eq!(unit_key("dmabuf-evidence", "cgroup"), None);
+        // Root opens the card. The probe puts its work in the human's
+        // session, outside the service subtree it competes against.
+        assert_eq!(
+            unit_key("dmabuf-evidence", "cgroup").as_deref(),
+            Some("session")
+        );
         assert!(!exec.contains("td-login"));
         // The compositor reads the same word (its test mode).
         const DMABUF: &str = include_str!("../../../td-compositor/src/dmabuf.rs");

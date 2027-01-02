@@ -3586,6 +3586,10 @@ fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
                 .nth(from)
                 .and_then(|line| line.strip_prefix("TD-DMABUF-DEVICE main_device="))
                 .and_then(|rest| rest.split_whitespace().next());
+        } else if *marker == "TD-DMABUF-LOAD"
+            && lines().nth(from) != Some("TD-DMABUF-LOAD cpus=2 frames=4 initramfs=ok")
+        {
+            return Err("missing frame or build progress under CPU load".into());
         }
         from += 1;
     }
@@ -3738,7 +3742,8 @@ pub(crate) fn run_dmabuf(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
     })?;
     println!(
         "PASS: td-compositor imported, fenced, composited and released vgem dmabufs and \
-         bounded every hostile client while a well-behaved one kept drawing ({} probe lines)",
+         bounded every hostile client while a well-behaved one kept drawing. Frames and an \
+         initramfs build advanced with both CPUs busy ({} probe lines)",
         proofs
     );
     Ok(())
@@ -13623,6 +13628,8 @@ mod tests {
             }
             if *marker == "TD-DMABUF-DEVICE" {
                 good.push_str("TD-DMABUF-DEVICE main_device=226:129 vgem=renderD129\n");
+            } else if *marker == "TD-DMABUF-LOAD" {
+                good.push_str("TD-DMABUF-LOAD cpus=2 frames=4 initramfs=ok\n");
             } else {
                 good.push_str(&format!("{marker} detail=1\n"));
             }
@@ -13630,6 +13637,14 @@ mod tests {
         good.push_str("TD-DMABUF-END\n");
         let read = validate_dmabuf_console(&good).unwrap();
         assert_eq!(read, td_recipe::shared::DMABUF_PROBE_MARKERS.len());
+        for incomplete in [
+            good.replace("TD-DMABUF-LOAD cpus=2 frames=4 initramfs=ok\n", ""),
+            good.replace("cpus=2", "cpus=1"),
+            good.replace("frames=4", "frames=0"),
+            good.replace("initramfs=ok", "initramfs=failed"),
+        ] {
+            assert!(validate_dmabuf_console(&incomplete).is_err());
+        }
         // Another program's line left unfinished hides the mark behind it,
         // unless that begins with a newline, as the probe's do.
         let hidden = good.replace("TD-DMABUF-OK", "td-authd: half a lineTD-DMABUF-OK");

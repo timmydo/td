@@ -54,9 +54,15 @@ pub(super) struct Machine<'a> {
 /// The sound arguments of a direct boot that switches outputs, and ACPI for
 /// every one td-vmm allows it (td-vmm/DESIGN.md, "UEFI boot"): without the
 /// tables Linux ticks from the PIT and can stop.
-fn platform_args(hotplug: bool) -> &'static [&'static str] {
+fn platform_args(hotplug: bool, extra_append: &str) -> &'static [&'static str] {
     if hotplug {
         &["--sound-hotplug", "pci-slot"]
+    } else if extra_append
+        .split_ascii_whitespace()
+        .any(|token| token == VGEM_DMABUF_CMDLINE_TOKEN)
+    {
+        // The dmabuf client also exercises progress on a busy SMP guest.
+        &["--acpi", "--cpus", "2"]
     } else {
         &["--acpi"]
     }
@@ -306,7 +312,7 @@ pub(super) fn boot(
                 .audio_switch
                 .as_ref()
                 .is_some_and(|audio| audio.hotplug);
-            command.args(platform_args(hotplug));
+            command.args(platform_args(hotplug, plan.extra_append));
             if wakes {
                 command.args(["--control", "control"]);
             }
@@ -700,8 +706,12 @@ mod tests {
 
     #[test]
     fn every_direct_boot_but_a_sound_hotplug_has_acpi() {
-        assert_eq!(platform_args(false), ["--acpi"]);
-        assert_eq!(platform_args(true), ["--sound-hotplug", "pci-slot"]);
+        assert_eq!(platform_args(false, AUTOTEST_CMDLINE_TOKEN), ["--acpi"]);
+        assert_eq!(platform_args(true, ""), ["--sound-hotplug", "pci-slot"]);
+        assert_eq!(
+            platform_args(false, "td.autotest=1 td.vgem-dmabuf=1"),
+            ["--acpi", "--cpus", "2"]
+        );
     }
 
     /// A direct boot takes the feed link or the user network, not both;

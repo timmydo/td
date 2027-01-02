@@ -1779,6 +1779,7 @@ pub const DMABUF_PROBE_MARKERS: &[&str] = &[
     "TD-DMABUF-HOSTILE-REWRITE",
     "TD-DMABUF-HOSTILE-FLOOD",
     "TD-DMABUF-WITNESS",
+    "TD-DMABUF-LOAD",
     "TD-DMABUF-OK",
 ];
 /// What td-dmabuf-probe prints instead of its pass, with why.

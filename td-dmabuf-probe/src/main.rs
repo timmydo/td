@@ -4,13 +4,15 @@
 //! vgem's dumb buffers and fences: the import, a commit held on a fence and
 //! released by it, CPU composition read back from the compositor's
 //! `dmabuf` report, a replaced buffer's release, and each hostile client
-//! the plan names, while a well-behaved client keeps drawing. Each proof
-//! is one `TD-DMABUF-` line on standard output; the last is `TD-DMABUF-OK`,
+//! the plan names, while a well-behaved client keeps drawing. Finally it
+//! checks frame and build progress under CPU load. Each proof is one
+//! `TD-DMABUF-` line on standard output; the last is `TD-DMABUF-OK`,
 //! or `TD-DMABUF-FAIL` with why.
 #![deny(unsafe_code)]
 
 mod conn;
 mod fail;
+mod load;
 mod report;
 mod say;
 mod sys;
@@ -165,6 +167,7 @@ fn run() -> Res<()> {
     )?;
     let wayland = PathBuf::from(args.next().ok_or(Fail::new("no Wayland socket named"))?);
     let control = PathBuf::from(args.next().ok_or(Fail::new("no control socket named"))?);
+    load::join_session()?;
     let vgem = sysfs::vgem(Path::new("/sys/class/drm")).map_err(Fail::new)?;
     let card_path = Path::new("/dev/dri").join(vgem.card.as_str());
     let render_path = Path::new("/dev/dri").join(vgem.render.as_str());
@@ -199,7 +202,7 @@ fn run() -> Res<()> {
     let ids = Ids::bind(&mut main)?;
     device(&mut main, &ids, render, vgem.render.as_str())?;
     let window = toplevel(&mut main, &ids, "td-dmabuf-probe-main")?;
-    let (a, b) = composite(&probe, &mut main, &ids, window)?;
+    let [(a, first), (b, second)] = composite(&probe, &mut main, &ids, window)?;
     let stop = AtomicBool::new(false);
     let frames = AtomicU64::new(0);
     let gap = AtomicU64::new(0);
@@ -250,6 +253,22 @@ fn run() -> Res<()> {
     if !shown.dmabuf {
         return Err(Fail::new("the first window no longer shows its dmabuf"));
     }
+    // Keep load out of the hostile clients' timing bounds. Each new frame
+    // must also change the pixel, starting with A over the B just seen.
+    let (cpus, frames) = load::run(|frame| {
+        let (buffer, pixel) = if frame % 2 == 0 {
+            (first, PIXEL_A)
+        } else {
+            (second, PIXEL_B)
+        };
+        let callback = show(&mut main, window, buffer)?;
+        expect_got(main.done(callback, secs(10)?)?)?;
+        await_window(&probe, &mut main, "td-dmabuf-probe-main", |w| {
+            w.dmabuf && w.pixel == Some(pixel)
+        })?;
+        Ok(())
+    })?;
+    say!("TD-DMABUF-LOAD cpus={cpus} frames={frames} initramfs=ok");
     drop((a, b));
     Ok(())
 }
@@ -630,7 +649,7 @@ fn drain(conn: &mut Conn, pause: Duration) -> Res<()> {
 /// The first window: an import through `create`, its composition, a
 /// commit held on an unsignalled fence and applied once it signals, and
 /// the replaced buffer's release.
-fn composite(probe: &Probe<'_>, conn: &mut Conn, ids: &Ids, window: Window) -> Res<(Bo, Bo)> {
+fn composite(probe: &Probe<'_>, conn: &mut Conn, ids: &Ids, window: Window) -> Res<[(Bo, u32); 2]> {
     let app = "td-dmabuf-probe-main";
     let a = bo(probe.card, SIZE, SIZE, PIXEL_A)?;
     let first = imported(import(conn, ids, &Plane::of(&a), false)?)?;
@@ -675,7 +694,7 @@ fn composite(probe: &Probe<'_>, conn: &mut Conn, ids: &Ids, window: Window) -> R
         return Err(Fail::new("the shown buffer was released"));
     }
     say!("TD-DMABUF-RELEASE buffer={first:#x} shown={second:#x} kept=yes");
-    Ok((a, b))
+    Ok([(a, first), (b, second)])
 }
 
 /// What a client cannot predict is refused with `failed`, and the client

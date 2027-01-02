@@ -74,6 +74,31 @@ fn enable_workload_io(control: &Path) -> io::Result<()> {
     require_words(&read_control(control)?, &["io"], "root subtree control")
 }
 
+/// Only a service asking for a larger share raises the parent's. A
+/// background service with a low weight must not demote its siblings.
+fn system_weight(units: &[Unit]) -> Option<u32> {
+    units
+        .iter()
+        .filter(|unit| unit.cgroup == crate::table::Cgroup::Service)
+        .filter_map(|unit| unit.limits.cpu_weight)
+        .max()
+        .filter(|weight| *weight > DEFAULT_CPU_WEIGHT)
+}
+
+fn apply_system_weight(control: &Path, units: &[Unit]) -> io::Result<()> {
+    let Some(weight) = system_weight(units) else {
+        return Ok(());
+    };
+    let mut digits = [0; 10];
+    let value = td_alloc::format_into(&mut digits, format_args!("{weight}"))
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    write_control(control, value)?;
+    if read_control(control)? != value {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 /// Create the parent every per-service leaf hangs from, and enable the
 /// controllers its children need.
 ///
@@ -81,14 +106,22 @@ fn enable_workload_io(control: &Path) -> io::Result<()> {
 /// application root is uid-1000's, this is td-svc's own, and a failure of one
 /// must not decide the other. Like the delegation, a failure here is diagnosed
 /// and supervision continues — I5's console outranks accounting.
-pub(crate) fn prepare_system() -> io::Result<()> {
+pub(crate) fn prepare_system(units: &[Unit]) -> io::Result<()> {
     let system = Path::new(SYSTEM);
     create_leaf(system)?;
     // Below the root the no-internal-process rule applies, so this directory
     // must stay empty for its children to hold controllers at all. Nothing
     // places a process here; the check states that rather than trusting it.
     require_empty(&system.join("cgroup.procs"), "system cgroup")?;
-    enable_controllers(system, "system cgroup")
+    enable_controllers(system, "system cgroup")?;
+    let weight = Path::new("/sys/fs/cgroup/system/cpu.weight");
+    if let Err(error) = apply_system_weight(weight, units) {
+        crate::logs::log_fmt(format_args!(
+            "could not set or verify {}: {error}",
+            weight.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Where a unit's processes are accounted, or why they are not.
@@ -603,6 +636,46 @@ mod tests {
         // A regular file only echoes the request, not the active controllers.
         assert!(enable_workload_io(&control).is_err());
         assert_eq!(fs::read_to_string(&control).unwrap(), "+io\n");
+    }
+
+    #[test]
+    fn a_service_share_is_relative_to_both_levels_of_siblings() {
+        let (units, problems) = crate::table::parse(
+            "[background]\ntype=daemon\nexec=/work\ncpu-weight=10\n\
+             [wayland]\ntype=daemon\ncgroup=service\nexec=/draw\ncpu-weight=1000\n\
+             [other]\ntype=daemon\nexec=/other\ncpu-weight=200\n",
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(system_weight(&units), Some(1000));
+        assert_eq!(controls(&units[1].limits)[3], ("cpu.weight", "1000".into()));
+        assert_eq!(system_weight(&units[..1]), None);
+
+        let root = td_fs::TempDir::new("td-svc-weight").unwrap();
+        let control = root.join("cpu.weight");
+        assert!(apply_system_weight(&control, &units).is_err());
+        fs::write(&control, "100\n").unwrap();
+        apply_system_weight(&control, &units).unwrap();
+        assert_eq!(fs::read_to_string(&control).unwrap(), "1000\n");
+        // A regular file preserves the tail, simulating a write which
+        // succeeded but left a different value on read-back.
+        fs::write(&control, "1000\n100\n").unwrap();
+        assert_eq!(
+            apply_system_weight(&control, &units).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn an_unweighted_table_leaves_the_parent_alone() {
+        let (units, problems) = crate::table::parse("[server]\ntype=daemon\nexec=/serve\n");
+        assert!(problems.is_empty() && !units.is_empty());
+        let root = td_fs::TempDir::new("td-svc-unweighted").unwrap();
+        let control = root.join("cpu.weight");
+        apply_system_weight(&control, &units).unwrap();
+        assert!(!control.exists());
+        fs::write(&control, "75\n").unwrap();
+        apply_system_weight(&control, &units).unwrap();
+        assert_eq!(fs::read_to_string(&control).unwrap(), "75\n");
     }
 
     /// `cgroup.procs` reads `0` as "the writing process". td-svc writing it

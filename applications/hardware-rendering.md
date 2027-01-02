@@ -1252,6 +1252,12 @@ td-vmm exposes a framebuffer. Its tests cannot establish GPU acceleration.
   naming vgem's node, of refusing the hoard with what it holds inside the
   budget, and of ending the fence and copy clients,
   each beside its client's lines. Atomic KMS runs on virtio-gpu.
+
+  A separate phase keeps both guest CPUs busy from the human's session.
+  The probe checks the service and session shares, alternates the first
+  window's colours and checks each callback and composited pixel while
+  an initramfs build advances. This phase tests progress without a
+  frame-time limit.
 - **Plane assignment.** Host tests over plane shapes recorded from both
   targets.
 - **Hardware.** "Targets and acceptance" is the hardware oracle, run on

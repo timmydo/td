@@ -325,8 +325,10 @@ same isolated link. The `native-boot-dmabuf` step boots the persistent
 system once in the dmabuf test mode (`td.autotest=1 td.vgem-dmabuf=1`)
 with `td-dmabuf-probe` on its volume, and requires every line the probe
 prints, in order, and the compositor's log of naming vgem's render node
-and of ending the fence and copy runs
-(`applications/hardware-rendering.md`, "Testing"). Run it after warming
+and of ending the fence and copy runs. The probe also checks the CPU
+weights, then proves that frames and an initramfs build make progress
+with both vCPUs busy (`applications/hardware-rendering.md`, "Testing").
+Run it after warming
 with `td-recipe-eval native-boot-dmabuf /absolute/path/to/td-vmm`.
 
 The `native-boot-reviewer` step boots the persistent system once, without

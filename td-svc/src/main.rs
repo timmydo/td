@@ -417,18 +417,16 @@ fn main() -> ExitCode {
                     "application cgroup delegation failed: {error}"
                 ));
             }
-            // Reported and survived, exactly as the delegation above is: a
-            // machine that cannot account its services still owes I5 a console.
-            // Each unit reports its own leaf failure at start, so this line is
-            // the parent's and not a prediction about any service.
-            if let Err(error) = cgroup::prepare_system() {
-                logs::log_fmt(format_args!("service cgroup parent unavailable: {error}"));
-            }
             let admission = td_alloc::Alloc::UNLIMITED;
             let (units, problems) = load(&path, &admission).unwrap_or_else(|_| {
                 emit_err(TABLE_STORAGE);
                 (Vec::new(), Vec::new())
             });
+            // Each unit reports its own leaf failure at start. A machine
+            // without service accounting still owes I5 a console.
+            if let Err(error) = cgroup::prepare_system(&units) {
+                logs::log_fmt(format_args!("service cgroup parent unavailable: {error}"));
+            }
             for problem in problems {
                 supervise::log(&problem);
             }

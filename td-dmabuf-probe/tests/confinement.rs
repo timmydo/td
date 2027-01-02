@@ -39,6 +39,7 @@ fn only_sys_holds_unsafe_code() {
             "conn.rs",
             "device.rs",
             "fail.rs",
+            "load.rs",
             "main.rs",
             "report.rs",
             "say.rs",
@@ -152,11 +153,13 @@ fn the_probe_drops_root_before_it_speaks_wayland_or_starts_a_thread() {
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
     let main = compact(&source);
     assert_eq!(main.matches("sys::drop_to(").count(), 1);
+    let session = main.find("load::join_session()").unwrap();
     let card = main.find(".open(&card_path)").unwrap();
     let drop = main.find("sys::drop_to(uid,gid)").unwrap();
     let connect = main.find("Conn::open(").unwrap();
     let thread = main.find("spawn_scoped(").unwrap();
-    assert!(card < drop && drop < connect && drop < thread);
+    let load = main.find("load::run(").unwrap();
+    assert!(session < card && card < drop && drop < connect && drop < thread && drop < load);
     // The nodes are opened only before the drop, and checked refused after.
     assert_eq!(main.matches("File::options()").count(), 1);
 }

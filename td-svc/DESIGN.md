@@ -164,6 +164,29 @@ it — these are the system's services and uid 1000 owns no part of them — and
 unlike the hierarchy root, it is NOT exempt from the no-internal-process rule,
 so it carries controllers for its children and never a process.
 
+CPU weights divide available time only among runnable siblings. When
+preparing `system` at startup, td-svc also gives it the largest
+`cpu-weight` requested by a service above the kernel default of 100.
+It writes `cpu.weight` and reads it back. A failure is logged and
+leaves service startup enabled. Without such a request it leaves the
+parent alone, as on the server, builder, forge and mail images. A table
+reload applies leaf controls on the next start as usual. It does not
+prepare the parent again.
+
+On the desktop `wayland` (td-compositor and td-authd) requests 1000.
+That leaf competes with other services, and `system` at 1000 competes
+with the user, application and workload groups at the root. Neither
+weight sets a quota. A build can use every idle CPU.
+
+Every service shares the parent's advantage. Give a new CPU-heavy
+background service a low `cpu-weight` so it yields to other services.
+This only changes competition within `system`. The administrator's
+occasional source build runs under `system/td-admin/build`
+(`td-update/ADMIN.md`, "Source and build boundary"). The forge worker
+uses `cgroup=session` and enters `td-user-1000/session`. The forge
+and mail databases run in `system/forge-db` and `system/mta-db` on
+their respective server images.
+
 A unit's leaf is named after the unit, so the name has to be a legal directory
 in a cgroup. That is why `.` is not in the name character class: a cgroup
 directory shares its namespace with the kernel's own interface files, every
@@ -258,7 +281,9 @@ into a leaf its processes have already left — §3's accepted-and-ignored rule,
 applied to a promise the kernel would keep against the wrong cgroup. A leader
 is handed off when it IS `td-login`, and equally when a shell leader
 `exec`s one and is replaced; without the `exec` the shell stays and the unit
-keeps its leaf.
+keeps its leaf. In the dmabuf test boot, the `dmabuf-evidence` shell
+execs the probe, which joins the human's session itself before it
+drops root (`td-dmabuf-probe/DESIGN.md`).
 
 There is a third case the model does not carry: a unit whose leader stays but
 whose real work moves on. `firefox-evidence`, `firefox-input`, `greeter`,
@@ -398,9 +423,10 @@ The author chooses the restart policy: omitting `restart` retains the usual
 
 `memory-max` takes a byte count with an optional binary `K`, `M` or `G`;
 `pids-max` a count; `cpu-weight` 1..=10000, which is a share under contention
-and never a ceiling. **An absent limit is unbounded, not defaulted.** cgroup
-v2's own default is `max`, and a number nobody chose is how a service acquires
-a bound its author never reasoned about. Zero is refused for both counts:
+and never a ceiling. An absent weight gives the leaf the kernel default
+of 100. Section 2 describes how the startup table sets the parent's
+weight. An absent memory or process limit gives the leaf `max` so no
+service acquires a bound its author never chose. Zero is refused for both counts:
 `memory.max=0` kills the service on its first page, and a unit that may hold
 no process cannot start, so neither spelling can be what a table meant.
 `memory-max` also sets `memory.swap.max` to the same figure, and its absence
@@ -1843,8 +1869,8 @@ signal a group at all. `/proc` itself crosses from the deployment initramfs
 with `switch_root`, which needs it to free that initramfs, so it is there
 before PID 1 reads its table; `sysinit` runs the rest, cgroup2 beside
 `/proc` and `/sys` included, to completion before any `respawn` line. PID 1
-and system services stay at the hierarchy root under cgroup v2's root
-exception.
+and td-svc stay at the hierarchy root under cgroup v2's root exception.
+System services get the leaves described in §2.
 
 A console waits at most `CONSOLE_PATIENCE` and then starts with its
 ordering ignored (**I5**). On a first boot on a loaded host, td-firstboot's
@@ -2696,7 +2722,8 @@ workload delegation (`td-user-*`, `td-app-*`, `td-workload-*`,
 - a leaf named `session`, any account's, never whole: it holds the
   human's terminal and every `cgroup=session` unit (`terminal`, `fetchd`,
   `egressd`, `vm-guest`, `forge-worker`, `forge-reviewer`, `media-watch` and
-  `td-jobs` for the human, an application account's `mail-fetch`,
+  `td-jobs` for the human, `dmabuf-evidence` in its test boot, an
+  application account's `mail-fetch`,
   `news-fetch` and `web-fetch`) and td-jail's stage 1 and cleanup
   watcher. A sandbox's sibling `builders` leaf has the same treatment
   because unrelated checks share it. In either case
