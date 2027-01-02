@@ -112,12 +112,15 @@ only the error. Only a complete drawing can be returned.
 
 ### Local object bounds
 
-`object_bounds(&Document, NodeId, &Budget)` reads one object directly
+`object_bounds` takes a document, node ID, memory budget and optional
+computed custom properties from the page. It reads one object directly
 from a live td-html document. It returns a local `Rect` in user units
 or none for an unsupported node, plus the work spent even on refusal.
 It charges attribute reads as in §7 and each visited child, text byte
-and parsed declaration, with a separate 131,072-unit ceiling per read.
-No drawing, selector matching or HTML layout is needed.
+and parsed declaration, plus substitution work as in §7, with a
+separate 131,072-unit ceiling per read. A host can first check
+`label_uses_variables` with its own equal ceiling to avoid consulting
+the page for literal sizes.
 
 The subset covers rect, circle, ellipse and line with absolute lengths,
 and a single horizontal run for text. It excludes transforms, stroke,
@@ -126,7 +129,11 @@ baseline is 13/16 em from the top. ASCII whitespace collapses across
 text nodes and nested tspan boundaries. Other subtrees are omitted.
 The origin uses single absolute x, y, dx and dy. Text-anchor (start,
 middle or end) and font-size come from the text element's attributes
-and inline declarations. The base and default size is 16 user units.
+and inline declarations. A size can use var() and its fallbacks. The
+measurer and painter take these variables from the outer SVG box on
+the page. The local color palette does not affect lengths. A unitless
+nonzero size is accepted only in an attribute. The base and default
+size is 16 user units.
 This does not handle inherited styles, per-span positions, bidi or
 shaping. Empty runs have the zero box. `label_font_size` reads just
 the font size of a text element at the same work bound, independent

@@ -33,9 +33,9 @@ fn object_bounds_charge_even_a_refused_text_run() {
             .is_some_and(|e| e.namespace == td_html::document::Namespace::Svg)
     });
     let (svg, _) = elements.next().unwrap();
-    assert_eq!(object_bounds(&doc, svg, &b).0.unwrap(), None);
+    assert_eq!(object_bounds(&doc, svg, &b, None).0.unwrap(), None);
     let (label, _) = elements.next().unwrap();
-    let (result, spent) = object_bounds(&doc, label, &b);
+    let (result, spent) = object_bounds(&doc, label, &b, None);
     assert!(matches!(result, Err(Error::Limit(Limit::Work))));
     assert_eq!(spent, MAX_BOUNDS_WORK);
 }
@@ -53,10 +53,10 @@ fn empty_label_size_charges_only_the_properties_it_needs() {
         .nodes()
         .filter_map(|(_, node)| node.element())
         .filter(|e| e.name.as_str() == "text");
-    let (answer, spent) = label_font_size(labels.next().unwrap(), &b);
+    let (answer, spent) = label_font_size(labels.next().unwrap(), &b, None);
     assert_eq!(answer.unwrap(), 9.);
     assert!(spent > 0 && spent < MAX_BOUNDS_WORK);
-    let (answer, spent) = label_font_size(labels.next().unwrap(), &b);
+    let (answer, spent) = label_font_size(labels.next().unwrap(), &b, None);
     assert!(matches!(answer, Err(Error::Limit(Limit::Work))));
     assert_eq!(spent, MAX_BOUNDS_WORK);
 }
@@ -84,6 +84,39 @@ fn label_options() -> Options {
         labels: Some(&FACE),
         ..Options::default()
     }
+}
+
+#[test]
+fn label_sizes_use_page_variables_and_fallbacks_without_inheriting_image_values() {
+    let memory = budget();
+    let vars = page_variables("--main:.75rem;--px:10;--bad:paint");
+    let markup = svg(r#"<style>:root {--main:24px}</style>
+        <text y="12" style="font-size:var(--main,8px)">?</text>
+        <text y="12" font-size="var(--px, 7)">?</text>
+        <text y="12" font-size="6" style="font-size:var(--bad)">?</text>
+        <text y="12" style="font-size:var(--missing, var(--main,25%))!important;font-size:20px">?</text>"#);
+    let read = |image, max_work| {
+        parse_spent_with_properties(
+            &markup,
+            &memory,
+            Options {
+                image,
+                max_work,
+                ..label_options()
+            },
+            Some(&vars),
+        )
+    };
+    let (inline, spent) = read(false, MAX_WORK);
+    let heights = |drawing: &Drawing| {
+        shapes(drawing)
+            .iter()
+            .map(|s| s.bounds.height)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(heights(&inline.unwrap()), [12., 10., 6., 12.]);
+    assert_eq!(heights(&read(true, MAX_WORK).0.unwrap()), [8., 7., 6., 4.]);
+    assert!(matches!(read(false,spent-1),(Err(Error::Limit(Limit::Work)),n) if n==spent-1));
 }
 
 #[test]

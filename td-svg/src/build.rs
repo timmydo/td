@@ -291,6 +291,7 @@ pub(crate) struct Builder<'d, 's> {
     ids: &'d [(&'d str, NodeId)],
     sheets: &'s Sheets<'s>,
     properties: Option<&'d crate::CustomProperties>,
+    page_properties: Option<&'d crate::CustomProperties>,
     pool: BudgetVec<(Property, Value)>,
     dash_pool: BudgetVec<(f32, bool)>,
     initial: Style,
@@ -400,6 +401,7 @@ impl<'d, 's> Builder<'d, 's> {
         pool: BudgetVec<(Property, Value)>,
         dash_pool: BudgetVec<(f32, bool)>,
         properties: Option<&'d crate::CustomProperties>,
+        page_properties: Option<&'d crate::CustomProperties>,
     ) -> Result<Self, Error> {
         Ok(Self {
             document,
@@ -408,6 +410,7 @@ impl<'d, 's> Builder<'d, 's> {
             ids,
             sheets,
             properties,
+            page_properties,
             pool,
             dash_pool,
             initial: Style::initial(options.color),
@@ -1276,7 +1279,15 @@ impl<'d, 's> Builder<'d, 's> {
                 segments: &mut self.out.segments,
                 work: self.work,
             };
-            crate::label::outline(self.document, id, element, self.memory, face, &mut sink)?;
+            crate::label::outline(
+                self.document,
+                id,
+                element,
+                self.memory,
+                face,
+                self.page_properties,
+                &mut sink,
+            )?;
         } else {
             let outline = self.outline(element, node, at)?;
             let mut sink = Sink {

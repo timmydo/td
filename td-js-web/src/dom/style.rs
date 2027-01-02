@@ -315,7 +315,9 @@ impl Dom {
             else {
                 return Ok(Some(Reply::Text("")));
             };
-            let (result, spent) = td_svg::label_font_size(label, self.tree.budget());
+            let properties = self.label_properties(host, id, call)?;
+            let (result, spent) =
+                td_svg::label_font_size(label, self.tree.budget(), properties.as_ref());
             call.charge(spent as u32);
             check(host)?;
             let size = match result {

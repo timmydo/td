@@ -109,6 +109,52 @@ fn svg_measurements_require_host_geometry() {
 }
 
 #[test]
+fn variable_sizes_measure_and_follow_the_outer_svg() {
+    let mut h = Layout::default();
+    let s = start(
+        &mut h,
+        r#"<svg id="chart" style="--tick:.75rem"><g>
+        <text id="label" font-size="var(--fallback,10)">1234</text></g></svg>
+        <svg id="next" style="--tick:10px"></svg><script>
+        const label=document.getElementById("label"), chart=document.getElementById("chart");
+        const style=getComputedStyle(label);
+        function check(n){
+            const b=label.getBBox();
+            if(style.fontSize!==n+"px" || b.width!==n*2 || b.height!==n ||
+               label.getComputedTextLength()!==b.width) throw n;
+        }
+        check(10);
+        label.style.fontSize="var(--tick, 6px)";
+        check(12);
+        chart.style.setProperty("--tick","14px");
+        check(14);
+        document.getElementById("next").appendChild(label);
+        check(10);
+        label.remove();
+        if(label.getBBox().height!==6 || label.getComputedTextLength()!==12 ||
+           style.fontSize!=="")throw 1;
+        </script>"#,
+    )
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn literal_label_sizes_need_no_page_style() {
+    let mut h = Layout {
+        fail: true,
+        ..Layout::default()
+    };
+    let s = start(
+        &mut h,
+        r#"<svg><text id="lit" style="font-size:12px">a</text></svg>
+    <script>if(document.getElementById("lit").getBBox().height!==12)throw 1;</script>"#,
+    )
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
 fn svg_font_size_is_live_on_attached_text_without_a_retained_style() {
     let mut h = Layout::default();
     let s=start(&mut h,r#"<svg id="chart"><text id="label" font-size="12">tick</text></svg><script>

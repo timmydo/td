@@ -325,6 +325,53 @@ impl Dom {
         })
     }
 
+    fn label_properties(
+        &self,
+        host: &mut dyn crate::PageHost,
+        id: NodeId,
+        call: &mut Binding<'_>,
+    ) -> Result<Option<td_svg::CustomProperties>, Termination> {
+        let Some(label) = self
+            .tree
+            .node(id)
+            .and_then(|n| n.element())
+            .filter(|e| e.namespace == Namespace::Svg && e.name.as_str() == "text")
+        else {
+            return Ok(None);
+        };
+        if !host.has_computed_style() {
+            return Ok(None);
+        }
+        let (needed, spent) = td_svg::label_uses_variables(label);
+        call.charge(spent as u32);
+        if !needed {
+            return Ok(None);
+        }
+        // Only the outermost drawing has a box in the page cascade.
+        let mut at = id;
+        let mut root = None;
+        while let Some(node) = self.tree.node(at) {
+            call.charge(1);
+            check(host)?;
+            let Some(e) = node.element().filter(|e| e.namespace == Namespace::Svg) else {
+                break;
+            };
+            if e.name.as_str() == "svg" {
+                root = Some(at);
+            }
+            let Some(parent) = node.parent() else { break };
+            at = parent;
+        }
+        let Some(root) = root else { return Ok(None) };
+        if !self.attached_element(host, call, root)? {
+            return Ok(None);
+        }
+        let Some(style) = host.computed_style(crate::LayoutSource(self), root, call)? else {
+            return Ok(None);
+        };
+        Ok(Some(style.style.custom_properties()?))
+    }
+
     // Detached allocation leaves no mutation record. Invalidate a private
     // snapshot even if its slot is reused before publication.
     fn free_node(&mut self, id: NodeId) -> Result<(), MutationError> {
@@ -1121,7 +1168,13 @@ impl Host for Environment<'_> {
                 return Err(BindingError::Type("Expected SVG text"));
             }
             check(self.host)?;
-            let (result, work) = td_svg::object_bounds(dom.tree.document(), id, dom.tree.budget());
+            let properties = dom.label_properties(self.host, id, call)?;
+            let (result, work) = td_svg::object_bounds(
+                dom.tree.document(),
+                id,
+                dom.tree.budget(),
+                properties.as_ref(),
+            );
             call.charge(work as u32);
             check(self.host)?;
             let rect = match result {

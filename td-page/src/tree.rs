@@ -944,16 +944,11 @@ impl Tree {
                         || element.attributes.iter().any(|attribute| {
                             if !matches!(
                                 attribute.name.as_str(),
-                                "style" | "fill" | "stroke" | "stop-color" | "color"
+                                "style" | "fill" | "stroke" | "stop-color" | "color" | "font-size"
                             ) {
                                 return false;
                             }
-                            let value = attribute.value.as_str();
-                            value.contains('\\')
-                                || value
-                                    .as_bytes()
-                                    .windows(4)
-                                    .any(|s| s.eq_ignore_ascii_case(b"var("))
+                            td_css::variables::may_reference(attribute.value.as_str())
                         })
                 }) {
                     variable_drawings.try_push(rank)?;
@@ -2675,6 +2670,20 @@ pub(crate) mod tests {
                 "{item}"
             );
         }
+    }
+
+    #[test]
+    fn variable_label_sizes_require_repainting_on_page_style_changes() {
+        let tree = tree(
+            "<svg><text font-size='var(--tick)'>1</text></svg>\
+             <svg><text font-size='12'>2</text></svg>",
+        );
+        let flags: Vec<_> = tree
+            .pictures()
+            .iter()
+            .map(|&id| tree.drawing_uses_variables(id))
+            .collect();
+        assert_eq!(flags, [true, false]);
     }
 
     #[test]

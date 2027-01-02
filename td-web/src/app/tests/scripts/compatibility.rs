@@ -3,6 +3,43 @@
 use super::*;
 
 #[test]
+fn a_chart_measures_tick_labels_with_the_containing_pages_variables() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r#"<!doctype html>
+        <style>body {--tick:.75rem} body.large {--tick:14px}</style>
+        <body><svg width="100" height="40"><g><text id="tick" y="20" font-size="var(--tick,6px)">1234</text></g></svg>
+        <p id="report"></p><script>
+          const tick=document.getElementById("tick");
+          const style=getComputedStyle(tick);
+          function measure() {
+              const box=tick.getBBox();
+              document.getElementById("report").textContent =
+                  "size="+style.fontSize+"/"+box.height+"/"+tick.getComputedTextLength();
+          }
+          measure();
+          document.onclick=()=>{document.body.className="large";measure()};
+        </script>"#,
+    );
+    pictured(&mut app);
+    assert!(
+        page_text(&app).contains("size=12px/12/24"),
+        "{}",
+        page_text(&app)
+    );
+    dispatch(&mut app);
+    pictured(&mut app);
+    assert!(
+        page_text(&app).contains("size=14px/14/28"),
+        "{}",
+        page_text(&app)
+    );
+    assert_eq!(table.urls(), [HERE]);
+}
+
+#[test]
 fn documentation_navigation_tracks_css_breakpoints_and_zoom() {
     let (mut app, table) = visit(
         true,

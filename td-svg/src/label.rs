@@ -8,19 +8,39 @@ use td_html::document::{Document, Element, Namespace, NodeId};
 /// The most work one synchronous measurement may take.
 pub const MAX_BOUNDS_WORK: u64 = 1 << 17;
 
+/// Whether the label may need its page's variables. A probe that
+/// exhausts the bound can skip the page lookup: measurement will fail
+/// reading the same attributes.
+pub fn label_uses_variables(element: &Element) -> (bool, u64) {
+    let (result, spent) = measure(|work| {
+        for key in ["font-size", "style"] {
+            if attribute::get(element, key, work)?.is_some_and(td_css::variables::may_reference) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    });
+    (result.unwrap_or(false), spent)
+}
+
 /// The object's own untransformed box, excluding stroke and filters.
 /// No box for an unsupported element. Return the charge even on refusal.
 pub fn object_bounds(
     doc: &Document,
     id: NodeId,
     memory: &Budget,
+    properties: Option<&crate::CustomProperties>,
 ) -> (Result<Option<Rect>, Error>, u64) {
-    measure(|work| bounds(doc, id, memory, work))
+    measure(|work| bounds(doc, id, memory, work, properties))
 }
 
 /// Size in user units, including when the text has no ink or is empty.
-pub fn label_font_size(element: &Element, memory: &Budget) -> (Result<f64, Error>, u64) {
-    measure(|work| metrics(element, memory, work, false).map(|(size, _)| size))
+pub fn label_font_size(
+    element: &Element,
+    memory: &Budget,
+    properties: Option<&crate::CustomProperties>,
+) -> (Result<f64, Error>, u64) {
+    measure(|work| metrics(element, memory, work, properties, false).map(|(size, _)| size))
 }
 
 fn measure<T>(read: impl FnOnce(&Work) -> Result<T, Error>) -> (Result<T, Error>, u64) {
@@ -38,7 +58,13 @@ fn coordinate(element: &Element, name: &str, work: &Work) -> Result<f64, Error> 
         .unwrap_or(0.0))
 }
 
-fn bounds(doc: &Document, id: NodeId, memory: &Budget, work: &Work) -> Result<Option<Rect>, Error> {
+fn bounds(
+    doc: &Document,
+    id: NodeId,
+    memory: &Budget,
+    work: &Work,
+    properties: Option<&crate::CustomProperties>,
+) -> Result<Option<Rect>, Error> {
     let Some(e) = doc
         .node(id)
         .and_then(|n| n.element())
@@ -48,7 +74,7 @@ fn bounds(doc: &Document, id: NodeId, memory: &Budget, work: &Work) -> Result<Op
     };
     let length = |name| coordinate(e, name, work);
     let (x, y, width, height) = match e.name.as_str() {
-        "text" => return run(doc, id, e, memory, work).map(|(rect, _)| Some(rect)),
+        "text" => return run(doc, id, e, memory, work, properties).map(|(rect, _)| Some(rect)),
         "rect" => (
             length("x")?,
             length("y")?,
@@ -98,10 +124,11 @@ fn anchor(text: &str) -> Option<f64> {
     }
 }
 
-fn css_size(value: &Component) -> Option<f64> {
+fn css_size(value: &Component, presentation: bool) -> Option<f64> {
     let (number, scale) = match value {
         Component::Token(Token::Dimension(n, unit)) => (n, number::unit_px(unit)?),
         Component::Token(Token::Percentage(n)) => (n, 0.16),
+        Component::Token(Token::Number(n)) if presentation => (n, 1.),
         Component::Token(Token::Number(n)) if n.representation.parse::<f64>().ok()? == 0.0 => {
             return Some(0.0)
         }
@@ -111,17 +138,48 @@ fn css_size(value: &Component) -> Option<f64> {
     (size >= 0.0 && size.is_finite()).then_some(number::clamp(size))
 }
 
+fn variable_size(
+    values: &[Component],
+    presentation: bool,
+    memory: &Budget,
+    work: &Work,
+    properties: Option<&crate::CustomProperties>,
+) -> Result<Option<f64>, Error> {
+    let td_css::variables::Substitution::Tokens(tokens) =
+        style::substitute(memory, work, properties, values)?
+    else {
+        return Ok(None);
+    };
+    let [value] = style::trimmed(&tokens) else {
+        return Ok(None);
+    };
+    Ok(css_size(value, presentation))
+}
+
+fn declared_size(
+    element: &Element,
+    memory: &Budget,
+    work: &Work,
+    properties: Option<&crate::CustomProperties>,
+) -> Result<Option<f64>, Error> {
+    let Some(text) = attribute::get(element, "font-size", work)? else {
+        return Ok(None);
+    };
+    if td_css::variables::may_reference(text) {
+        let value = syntax::parse_components_with_budget(text, memory).map_err(style::css)?;
+        return variable_size(value.value(), true, memory, work, properties);
+    }
+    Ok(number::length(text).map(|n| n.of(16.)).filter(|s| *s >= 0.))
+}
+
 fn metrics(
     element: &Element,
     memory: &Budget,
     work: &Work,
+    properties: Option<&crate::CustomProperties>,
     with_anchor: bool,
 ) -> Result<(f64, f64), Error> {
-    let mut size = attribute::get(element, "font-size", work)?
-        .and_then(number::length)
-        .map(|n| n.of(16.0))
-        .filter(|s| *s >= 0.0)
-        .unwrap_or(16.0);
+    let mut size = declared_size(element, memory, work, properties)?.unwrap_or(16.);
     let mut align = if with_anchor {
         attribute::get(element, "text-anchor", work)?
             .and_then(|s| anchor(s.trim()))
@@ -138,7 +196,12 @@ fn metrics(
             work.charge(1)?;
             let [value] = d.value() else { continue };
             if d.name().eq_ignore_ascii_case("font-size") && (d.important() || !size_important) {
-                if let Some(px) = css_size(value) {
+                let px = if matches!(value, Component::Function { .. }) {
+                    variable_size(d.value(), false, memory, work, properties)?
+                } else {
+                    css_size(value, false)
+                };
+                if let Some(px) = px {
                     size = px;
                     size_important = d.important();
                 }
@@ -164,8 +227,9 @@ fn run(
     element: &Element,
     memory: &Budget,
     work: &Work,
+    properties: Option<&crate::CustomProperties>,
 ) -> Result<(Rect, usize), Error> {
-    let (size, align) = metrics(element, memory, work, true)?;
+    let (size, align) = metrics(element, memory, work, properties, true)?;
     let mut count = 0usize;
     cells(doc, id, work, |_| {
         count += 1;
@@ -233,10 +297,11 @@ pub(crate) fn outline(
     element: &Element,
     memory: &Budget,
     face: &crate::LabelFace,
+    properties: Option<&crate::CustomProperties>,
     sink: &mut crate::path::Sink<'_>,
 ) -> Result<(), Error> {
     let work = sink.work;
-    let (rect, count) = run(doc, id, element, memory, work)?;
+    let (rect, count) = run(doc, id, element, memory, work, properties)?;
     // At most four runs of ink on each of sixteen rows in a cell.
     if count > crate::MAX_LABEL_CELLS || rect.height <= 0.0 || rect.width <= 0.0 {
         return Ok(());

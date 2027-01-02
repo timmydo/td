@@ -15,7 +15,7 @@ mod path;
 mod style;
 mod transform;
 
-pub use label::{label_font_size, object_bounds, MAX_BOUNDS_WORK};
+pub use label::{label_font_size, label_uses_variables, object_bounds, MAX_BOUNDS_WORK};
 pub use model::{
     Align, AspectRatio, Cap, Clip, ClipShape, ClipUse, Drawing, Fill, FillRule, Gradient,
     GradientKind, Intrinsic, Join, Op, Paint, Point, Rect, Rgba, Segment, Shape, Span, Spread,
@@ -377,6 +377,7 @@ fn read(
         }
     }
     let palette = style::palette(&sheets, properties, memory, work)?;
+    let page_properties = properties;
     let properties = palette.as_ref().or(properties);
     let ids = build::ids(&document, memory, work)?;
     let mut pool = BudgetVec::new(memory).map_err(|_| Error::Memory)?;
@@ -390,7 +391,16 @@ fn read(
     };
     let read = style::read_sheets(&sheets, &mut reader, &mut pool)?;
     let drawing = build::Builder::new(
-        &document, memory, options, work, &ids, &read, pool, dashes, properties,
+        &document,
+        memory,
+        options,
+        work,
+        &ids,
+        &read,
+        pool,
+        dashes,
+        properties,
+        page_properties,
     )?
     .build(root)?;
     Ok(Drawing {

@@ -10,6 +10,16 @@ pub const MAX_VARIABLE_DEPTH: usize = 64;
 pub const MAX_SUBSTITUTION_COMPONENTS: usize = 262_144;
 pub const MAX_SUBSTITUTION_BYTES: usize = 4 * 1024 * 1024;
 
+/// Conservative check before parsing an attribute. CSS escapes can
+/// spell a function name, including var, without the literal bytes.
+pub fn may_reference(text: &str) -> bool {
+    text.contains('\\')
+        || text
+            .as_bytes()
+            .windows(4)
+            .any(|s| s.eq_ignore_ascii_case(b"var("))
+}
+
 pub(crate) type Tokens = BudgetShared<BudgetVec<Component>>;
 type CustomValue = Option<Tokens>;
 /// One computed custom property. Its stored bytes are kept beside it, so an

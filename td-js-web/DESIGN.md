@@ -2445,7 +2445,12 @@ With the same opt-in, SVG text and the rect, circle, ellipse and line
 elements expose SVGGraphicsElement.getBBox. Text also exposes
 SVGTextContentElement.getComputedTextLength. Both read local user
 units from the current DOM via td-svg's bounded object measurement
-(td-svg/DESIGN.md §2), independent of the host's HTML layout cache.
+(td-svg/DESIGN.md §2). For a text size that may reference a variable,
+a host supporting computed styles can supply the outermost SVG box's
+page map. Charge the bounded attribute check, the ancestor walk and
+any layout needed to read that map. A detached drawing or a missing
+map still supports fallbacks. Literal sizes require no style lookup
+for these geometry reads.
 getBBox returns a fresh DOMRect and uses the fill box only. Options,
 group and path bounds and full font metrics are outside the subset.
 Work including a refusal is charged to the binding. Measurement limits
@@ -2565,7 +2570,8 @@ query. Nonempty pseudo-element arguments are unsupported. A node
 without a retained style, including an unlaid or detached node,
 gives an empty declaration, with one exception. Attached SVG text
 with no retained style exposes just font-size, in pixels, from the
-same local metrics as getBBox. This works for empty labels too.
+same local metrics and page variables as getBBox. This works for
+empty labels too.
 The binding reads no visited state.
 
 Indices enumerate td-css longhands in roster order. Custom properties

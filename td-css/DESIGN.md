@@ -402,8 +402,9 @@ winner selection and cycle resolution. `resolve` expands token references
 in a parsed value, distinguishing unchanged and invalid values from
 substituted tokens. An absent map makes every name missing, so
 references can still use their fallbacks. The consumer charges
-the original syntax and
-supplies the property grammar.
+the original syntax and supplies the property grammar. Before parsing
+an attribute, `variables::may_reference` conservatively detects a var()
+function or any escape that could spell one.
 
 `spent` includes the step that exceeds the allowance. Argument and
 fallback scans spend one per component before inspecting each slice,

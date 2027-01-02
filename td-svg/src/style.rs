@@ -342,7 +342,7 @@ fn space(component: &Component) -> bool {
     matches!(component, Component::Token(Token::Whitespace))
 }
 
-fn trimmed(value: &[Component]) -> &[Component] {
+pub(crate) fn trimmed(value: &[Component]) -> &[Component] {
     let start = value.iter().position(|c| !space(c));
     let end = value.iter().rposition(|c| !space(c));
     match start.zip(end) {
@@ -542,6 +542,18 @@ const DISPLAY: &[&str] = &[
     "ruby-text-container",
 ];
 
+pub(crate) fn substitute(
+    memory: &Budget,
+    work: &Work,
+    properties: Option<&crate::CustomProperties>,
+    value: &[Component],
+) -> Result<td_css::variables::Substitution, Error> {
+    let mut budget = td_css::variables::Budget::limited(memory, work.left()).map_err(css)?;
+    let result = budget.resolve(properties, value);
+    work.charge(budget.spent())?;
+    result.map_err(css)
+}
+
 /// One declaration's value, valid or none (CSS ignores an invalid one).
 pub(crate) fn declare(
     reader: &mut Reader<'_>,
@@ -556,11 +568,7 @@ pub(crate) fn declare(
     ) && matches!(value, [Component::Function { .. }])
     {
         use td_css::variables::Substitution;
-        let mut budget =
-            td_css::variables::Budget::limited(reader.memory, reader.work.left()).map_err(css)?;
-        let result = budget.resolve(reader.properties, value);
-        reader.work.charge(budget.spent())?;
-        match result.map_err(css)? {
+        match substitute(reader.memory, reader.work, reader.properties, value)? {
             Substitution::Unchanged => (),
             Substitution::Invalid => return Ok(None),
             Substitution::Tokens(tokens) => {
