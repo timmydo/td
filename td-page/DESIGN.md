@@ -203,6 +203,10 @@ checks the base as it was judged, ordered node identities and all image
 candidate inputs, including each picture's preceding sources. Inline SVG
 requires equal node contents and links throughout the drawing.
 The equality walk is iterative and the drawing roots are disjoint.
+The full comparison walks the direct image children of each picture
+together, comparing each preceding source once even across nested
+pictures. It can decline reuse if an image moves between pictures or
+a picture's list of image children changes, even for a blank image.
 When the set changes, a host may still keep an individual HTML image
 listed in both trees under the same node ID (including its generation)
 if the page policy, `same_base` and `same_image_inputs` agree. The latter
@@ -299,7 +303,13 @@ caller brings:
   `MAX_URL_WORK` a layout; td-picture is the decoding
   td's callers share, each at its own limits. `Inline::from_painted` moves
   a painted SVG's charged pixels and blank state into the page and selects
-  placement by its natural dimensions or its ratio alone;
+  placement by its natural dimensions or its ratio alone. A set can
+  also carry sizes for pictures whose pixels have been released.
+  `Laid::replaced_rects` gives their boxes in page CSS px after inner
+  scrolling and marks viewport-fixed boxes. `background_urls_in`
+  restricts discovery to a vertical band in those coordinates before
+  suppressing duplicate styles, always including the canvas and fixed
+  boxes;
 - a `page::Want` (viewport, window scale, zoom, body face, styles, colour scheme, pictures) and
   `fonts::Measure` over the caller's prose metrics, given the page's
   own fonts, if any, with `set_fonts`.
@@ -1069,10 +1079,11 @@ back to what it held, its earlier contents left alone. Nothing in the
 drawing is fetched or resolved here: its references are td-svg's,
 which reads the closed document it is given.
 
-`Tree::over` lists each drawing among `Tree::pictures`, in tree order
-with the `img`s, under `MAX_PICTURES`, those past it counted by kind in
-`Tree::past`; one inside another, a `foreignObject` or a template's
-contents is none. Nothing inside a drawing, or any subtree that is not
+`Tree::over` lists each drawing among `Tree::all_pictures`, in tree
+order with the `img`s. `Tree::same_images` compares the full list.
+`Tree::pictures` gives the first `MAX_PICTURES` for callers using a
+fixed prefix, with those past it counted by kind in `Tree::past`.
+One inside another, a `foreignObject` or a template's contents is none. Nothing inside a drawing, or any subtree that is not
 HTML, is the page's: an `img`, a `style` or sheet `link`, a `base`, a
 `title` or a link in a `foreignObject`, `title` or `desc` is not
 listed, applied or fetched, nor a fragment's target (`Tree::target`),

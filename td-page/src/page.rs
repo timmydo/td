@@ -2220,7 +2220,18 @@ impl Laid {
     /// laid but not shown (`visibility: hidden`), of no area, or a form
     /// control that draws itself names none; one `display: none` lays no
     /// box. The canvas's box names its URLs whatever its area.
-    pub fn background_urls(&self, mut visit: impl FnMut(Option<usize>, SheetBase, &str) -> bool) {
+    pub fn background_urls(&self, visit: impl FnMut(Option<usize>, SheetBase, &str) -> bool) {
+        self.background_urls_in(f64::NEG_INFINITY, f64::INFINITY, visit);
+    }
+
+    /// As `background_urls`, for a band in page CSS px. Always include
+    /// the canvas and pinned boxes. Filter before deduplicating styles.
+    pub fn background_urls_in(
+        &self,
+        top: f64,
+        bottom: f64,
+        mut visit: impl FnMut(Option<usize>, SheetBase, &str) -> bool,
+    ) {
         let styled = self.styled();
         let document = self.tree().document();
         let mut lately = backdrop::Lately::new();
@@ -2230,8 +2241,14 @@ impl Laid {
                 || g.border.height <= 0.0
                 || invisible(styled, g.style)
                 || backdrop::draws_itself(document, g);
-            if unseen && !canvas {
-                continue;
+            if !canvas {
+                if unseen {
+                    continue;
+                }
+                let y = g.border.y - self.border_motion(at as u32).1;
+                if (y > bottom || y + g.border.height < top) && !self.pinned(at as u32) {
+                    continue;
+                }
             }
             let Some(ComputedValue::Images(images)) = styled
                 .style(g.style)
@@ -2307,19 +2324,48 @@ impl Laid {
     /// as blocks, their content boxes; an inline-block's placeholder is
     /// none.
     pub fn replaced(&self) -> impl Iterator<Item = (NodeId, f64, f64)> + '_ {
+        self.replaced_rects()
+            .map(|(node, rect, _)| (node, rect.width, rect.height))
+    }
+
+    /// As `replaced`, with each box's position after inner scrolling
+    /// and whether its coordinates are fixed to the viewport.
+    pub fn replaced_rects(&self) -> impl Iterator<Item = (NodeId, Rect, bool)> + '_ {
         let inline = self
             .layout
             .lines
             .iter()
-            .flat_map(|line| line.replaced.iter())
-            .filter(|r| !r.atomic)
-            .map(|r| (r.node, r.width, r.height));
+            .filter(|line| !line.replaced.is_empty())
+            .flat_map(|line| {
+                let at = self.line_geometry(line);
+                let pinned = at.is_some_and(|a| self.layer_pinned(self.inner_layer(a)));
+                let (dx, dy) = self.motion(at);
+                line.replaced.iter().filter(|r| !r.atomic).map(move |r| {
+                    (
+                        r.node,
+                        Rect {
+                            x: r.x - dx,
+                            y: r.y - dy,
+                            width: r.width,
+                            height: r.height,
+                        },
+                        pinned,
+                    )
+                })
+            });
         let blocks = self
             .layout
             .boxes
             .iter()
-            .filter(|g| g.replaced)
-            .map(|g| (g.node, g.content.width, g.content.height));
+            .enumerate()
+            .filter(|(_, g)| g.replaced)
+            .map(|(at, g)| {
+                let mut rect = g.content;
+                let (dx, dy) = self.border_motion(at as u32);
+                rect.x -= dx;
+                rect.y -= dy;
+                (g.node, rect, self.pinned(at as u32))
+            });
         inline.chain(blocks)
     }
 

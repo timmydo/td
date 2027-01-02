@@ -13,7 +13,7 @@ pub use td_layout::block::painted_box_by_ratio as by_ratio;
 use td_layout::block::{painted_dimensions, IntrinsicSize};
 use td_pixels::Fitted;
 
-/// The most `img` elements a page lays a picture for.
+/// The prefix for readers with a fixed list and the canvas bitmap limit.
 pub const MAX_PICTURES: usize = 128;
 
 /// Told what dropped, on the thread its last drop runs on: a caller that
@@ -255,11 +255,37 @@ impl Inline {
     /// natural size is, and so is a painted one with a zero side; a
     /// density of 0 or not a number is laid at 1.
     pub fn intrinsic(&self) -> IntrinsicSize {
-        self.intrinsic_at(self.density)
+        self.natural_size().intrinsic()
     }
 
-    /// `intrinsic` at `density` rather than its own.
-    fn intrinsic_at(&self, density: f32) -> IntrinsicSize {
+    /// The layout inputs that survive releasing the pixels.
+    pub fn natural_size(&self) -> NaturalSize {
+        NaturalSize {
+            natural: self.natural,
+            kind: self.kind,
+            density: self.density,
+        }
+    }
+}
+
+/// A picture's dimensions or ratio, independent of its storage.
+#[derive(Clone, Copy, Debug)]
+pub struct NaturalSize {
+    natural: (u32, u32),
+    kind: Natural,
+    density: f32,
+}
+
+impl NaturalSize {
+    /// As `Shown::at`, for a candidate whose density depends on the viewport.
+    pub fn at(self, density: f64) -> Self {
+        Self {
+            density: density as f32,
+            ..self
+        }
+    }
+
+    pub fn intrinsic(self) -> IntrinsicSize {
         let (width, height) = self.natural;
         if self.kind == Natural::Ratio {
             return IntrinsicSize {
@@ -268,7 +294,7 @@ impl Inline {
                 ratio: (width > 0 && height > 0).then_some((width, height)),
             };
         }
-        let density = f64::from(density);
+        let density = f64::from(self.density);
         let density = if density.is_nan() || density <= 0.0 {
             1.0
         } else {
@@ -290,7 +316,9 @@ impl Inline {
             ..IntrinsicSize::picture(sixty_fourths(width), sixty_fourths(height))
         }
     }
+}
 
+impl Inline {
     pub fn picture(&self) -> &Fitted {
         &self.picture
     }
@@ -579,6 +607,7 @@ pub fn spend(work: &mut usize, cost: usize) -> bool {
 /// and the term their fitted copies are charged to.
 pub struct Set {
     shown: BudgetVec<Shown>,
+    sizes: Option<BudgetVec<(NodeId, NaturalSize)>>,
     backdrops: BudgetVec<Backdrop>,
     term: Budget,
     /// The overlap steps a layout's copies may take.
@@ -592,10 +621,18 @@ impl Set {
         shown.sort_unstable_by_key(|shown| (shown.node.index(), shown.node.generation()));
         Ok(Self {
             shown,
+            sizes: None,
             backdrops: BudgetVec::new(term)?,
             term: term.try_clone()?,
             work,
         })
+    }
+
+    /// Keep natural sizes in layout for nodes without resident pixels.
+    pub fn with_sizes(mut self, mut sizes: BudgetVec<(NodeId, NaturalSize)>) -> Self {
+        sizes.sort_unstable_by_key(|(n, _)| (n.index(), n.generation()));
+        self.sizes = Some(sizes);
+        self
     }
 
     /// With `backdrops`, ordered here by key.
@@ -673,8 +710,22 @@ impl Set {
     /// The intrinsic size `node`'s picture is laid at, at the density the
     /// set gives it (`Inline::intrinsic`), if it has come.
     pub fn intrinsic(&self, node: NodeId) -> Option<IntrinsicSize> {
-        self.find(node)
-            .map(|shown| shown.inline.intrinsic_at(shown.density))
+        if let Some(shown) = self.find(node) {
+            return Some(
+                shown
+                    .inline
+                    .natural_size()
+                    .at(f64::from(shown.density))
+                    .intrinsic(),
+            );
+        }
+        let sizes = self.sizes.as_ref()?;
+        let at = sizes
+            .binary_search_by_key(&(node.index(), node.generation()), |(n, _)| {
+                (n.index(), n.generation())
+            })
+            .ok()?;
+        sizes.get(at).map(|(_, size)| size.intrinsic())
     }
 
     pub fn term(&self) -> &Budget {

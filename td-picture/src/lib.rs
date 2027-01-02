@@ -2822,6 +2822,23 @@ mod tests {
         let set = Set::new(shown, &term, 1000).unwrap();
         assert_eq!(set.get(old).unwrap().serial(), stale);
         assert_eq!(set.get(new).unwrap().serial(), fresh);
+        let size = Inline::new(empty(&term).unwrap(), (42, 20), None).natural_size();
+        let mut sizes = BudgetVec::new(&term).unwrap();
+        sizes.try_push((old, size.at(2.))).unwrap();
+        let distant = Set::new(BudgetVec::new(&term).unwrap(), &term, 1000)
+            .unwrap()
+            .with_sizes(sizes);
+        assert!(distant.get(old).is_none());
+        assert!(distant.intrinsic(new).is_none());
+        let got = distant.intrinsic(old).unwrap();
+        assert_eq!((got.width, got.height), (Some(21 * 64), Some(10 * 64)));
+        assert_eq!(got.ratio, Some((42, 20)));
+        assert_eq!(size.at(1.5).intrinsic().width, Some(28 * 64));
+
+        let mut sizes = BudgetVec::new(&term).unwrap();
+        sizes.try_push((new, size)).unwrap();
+        let current = set.with_sizes(sizes);
+        assert_eq!(current.intrinsic(new).unwrap().width, Some(64));
     }
 
     /// `body` painted at scale 1 for `object`, if any, with `color`,

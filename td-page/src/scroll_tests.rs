@@ -72,6 +72,61 @@ mod cases {
         <div style='height:30px'><a href=/two>two</a></div></div>";
 
     #[test]
+    fn background_bands_filter_before_coalescing_shared_styles() {
+        let laid = page(
+            "<style>body{margin:0}.tile{height:60px;background-image:url(tile)}</style>\
+            <div class=tile></div><div class=tile></div><div class=tile></div>",
+        );
+        let mut hits = 0;
+        laid.background_urls_in(70., 110., |_, _, url| {
+            assert_eq!(url, "tile");
+            hits += 1;
+            true
+        });
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn picture_rects_and_backgrounds_follow_inner_scrolling() {
+        let mut page = page(
+            "<body style='margin:0;background-image:url(canvas)'>\
+          <div id=port style='height:70px;overflow:auto'>\
+          <div style='height:180px'></div>\
+          <div style='height:30px;background-image:url(inside)'>\
+          <img id=i src=i width=16 height=12></div>\
+          <img id=b style='display:block' src=b width=16 height=12>\
+          <div style='height:100px'></div></div>\
+          <div style='position:fixed;top:9px;width:50px;height:32px;background-image:url(pin)'>\
+          <img id=f src=f width=16 height=12></div>",
+        );
+        let urls = |p: &Laid| {
+            let mut found = Vec::new();
+            p.background_urls_in(0., 70., |_, _, url| {
+                found.push(url.to_string());
+                true
+            });
+            found.sort();
+            found
+        };
+        let row = |p: &Laid, name| {
+            let node = p.tree().target(name).unwrap();
+            let (_, rect, pinned) = p.replaced_rects().find(|&(n, ..)| n == node).unwrap();
+            (rect.y, pinned)
+        };
+        assert_eq!(urls(&page), ["canvas", "pin"]);
+        let fixed = row(&page, "f");
+        assert!(fixed.1);
+        let before = [row(&page, "i"), row(&page, "b")];
+        move_box(&mut page, "port", 0., 180.);
+        assert_eq!(urls(&page), ["canvas", "inside", "pin"]);
+        assert_eq!(row(&page, "f"), fixed);
+        for (name, (y, pinned)) in ["i", "b"].into_iter().zip(before) {
+            assert!(!pinned);
+            assert_eq!(row(&page, name), (y - 180., false));
+        }
+    }
+
+    #[test]
     fn a_sticky_table_header_tracks_its_port_and_stops_at_the_table_end() {
         for part in ["th", "thead tr", "thead", "thead,th", "thead,thead tr,th"] {
             let mut page=page(&format!("<style>body{{margin:0}} table{{border-spacing:0}} th,td{{padding:0;text-align:left;height:32px;width:110px}} {part}{{position:sticky;top:0;background:white}}</style>\

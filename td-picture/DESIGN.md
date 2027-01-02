@@ -49,6 +49,12 @@ the selected density and the budget for fitted copies. A lookup checks
 the whole node id so a reused slot cannot inherit an older picture. td-page
 re-exports these types for browser and mail callers.
 
+`Inline::natural_size` keeps only the dimensions, kind and density.
+After releasing the pixels a caller can pass these to `Set::with_sizes`,
+updating the density with `NaturalSize::at` for each new environment.
+The same node and generation can keep its intrinsic size without a
+picture to draw. A resident picture takes precedence.
+
 The set also holds a layout's background pictures by the URL a style
 names them with (`Backdrop`: the declaring sheet's index and the URL as
 written), ordered by an FNV-1a key over both. `Set::find_backdrop`

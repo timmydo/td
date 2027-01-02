@@ -46,7 +46,7 @@ pub struct Interaction {
     pub visible: bool,
 }
 
-/// The pictures past `MAX_PICTURES`, which the tree does not list, by
+/// The pictures past the `Tree::pictures` prefix, by
 /// what a click on one does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Past {
@@ -85,8 +85,8 @@ struct Tables {
     joined: BudgetVec<(u32, BudgetString)>,
     /// `img` elements with a `src` not blank, a `srcset` or a
     /// `picture`'s `source` with one, and inline drawings
-    /// (`Tree::drawing`), in tree order: the first `MAX_PICTURES` of
-    /// them, and how many more there are.
+    /// (`Tree::drawing`), in tree order. Count the suffix for readers
+    /// that lay only a prefix.
     pictures: BudgetVec<NodeId>,
     variable_drawings: BudgetVec<u32>,
     past: Past,
@@ -1271,6 +1271,12 @@ impl Tree {
     /// `srcset`, or a `source` of its `picture` with one), and the inline
     /// drawings (`drawing`), in tree order, at most `MAX_PICTURES`.
     pub fn pictures(&self) -> &[NodeId] {
+        let all = self.all_pictures();
+        all.get(..crate::inline::MAX_PICTURES).unwrap_or(all)
+    }
+
+    /// The entire list, for a reader that can release distant pixels.
+    pub fn all_pictures(&self) -> &[NodeId] {
         self.tables.pictures.as_slice()
     }
 
@@ -1327,35 +1333,113 @@ impl Tree {
         }
     }
 
+    /// For a member of this tree's `all_pictures`, the walk that listed
+    /// it has already excluded nested and inert SVG.
+    pub fn listed_drawing(&self, id: NodeId) -> bool {
+        self.document
+            .node(id)
+            .and_then(|node| node.element())
+            .is_some_and(|element| element.namespace == Namespace::Svg)
+    }
+
     /// Compare drawing contents and source identities. Candidates
     /// borrow spans of their original holders.
     pub fn same_images(&self, other: &Self) -> bool {
-        self.same_base(other)
-            && self.past() == other.past()
-            && self.pictures() == other.pictures()
-            && self.pictures().iter().all(|&id| {
-                if self.drawing(id) || other.drawing(id) {
-                    return self.drawing(id) && other.drawing(id) && self.same_drawing(other, id);
+        if !self.same_base(other)
+            || self.past() != other.past()
+            || self.all_pictures() != other.all_pictures()
+        {
+            return false;
+        }
+        let mut grouped = false;
+        for &id in self.all_pictures() {
+            let drawing = self.listed_drawing(id);
+            if drawing != other.listed_drawing(id) {
+                return false;
+            }
+            if drawing {
+                if !self.same_drawing(other, id) {
+                    return false;
                 }
-                self.same_image_inputs(other, id)
+            } else {
+                let parent = picture_of(&self.document, id);
+                if parent != picture_of(&other.document, id) || !self.same_img(other, id) {
+                    return false;
+                }
+                grouped |= parent.is_some();
+            }
+        }
+        // Visit direct children per picture so even interleaved nested
+        // pictures never restart their parent's source walk.
+        !grouped
+            || self.document.nodes().all(|(id, node)| {
+                !node
+                    .element()
+                    .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "picture")
+                    || self.same_picture(other, id)
             })
+    }
+
+    fn picture_imgs(&self, parent: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.document.children(parent).filter_map(|(id, node)| {
+            node.element()
+                .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "img")
+                .then_some(id)
+        })
+    }
+
+    fn same_picture(&self, other: &Self, parent: NodeId) -> bool {
+        let mut imgs = self.picture_imgs(parent).peekable();
+        let Some(&first) = imgs.peek() else {
+            return true;
+        };
+        let mut peers = other.picture_imgs(parent);
+        let mut before = PictureSources::new(&self.document, first);
+        let mut after = PictureSources::new(&other.document, first);
+        for img in imgs {
+            if peers.next() != Some(img)
+                || !self.same_preceding(other, img, &mut before, &mut after)
+            {
+                return false;
+            }
+        }
+        peers.next().is_none()
+    }
+
+    fn same_holder(&self, other: &Self, id: NodeId) -> bool {
+        ["srcset", "sizes", "media", "type"]
+            .iter()
+            .all(|name| self.attribute(id, name) == other.attribute(id, name))
+    }
+
+    fn same_img(&self, other: &Self, id: NodeId) -> bool {
+        self.src(id) == other.src(id) && self.same_holder(other, id)
+    }
+
+    fn same_preceding(
+        &self,
+        other: &Self,
+        id: NodeId,
+        before: &mut PictureSources<'_>,
+        after: &mut PictureSources<'_>,
+    ) -> bool {
+        before.img = id;
+        after.img = id;
+        before.all(|source| after.next() == Some(source) && self.same_holder(other, source))
+            && after.next().is_none()
     }
 
     /// For one HTML img listed by both trees, compare its sources
     /// without assuming the rest of the list is unchanged. The caller
     /// checks same_base once for the whole list.
     pub fn same_image_inputs(&self, other: &Self, id: NodeId) -> bool {
-        let source = |id| {
-            ["srcset", "sizes", "media", "type"]
-                .iter()
-                .all(|name| self.attribute(id, name) == other.attribute(id, name))
-        };
-        let before = PictureSources::new(&self.document, id);
-        let after = PictureSources::new(&other.document, id);
-        self.src(id) == other.src(id)
-            && source(id)
-            && before.eq(after)
-            && PictureSources::new(&self.document, id).all(source)
+        self.same_img(other, id)
+            && self.same_preceding(
+                other,
+                id,
+                &mut PictureSources::new(&self.document, id),
+                &mut PictureSources::new(&other.document, id),
+            )
     }
 
     /// The `img` elements that name a picture, and inline drawings, that
@@ -1384,6 +1468,10 @@ impl Tree {
 
     /// An element's attribute, including a disclosure's projected `open`.
     pub fn attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+        #[cfg(test)]
+        if name == "srcset" {
+            tests::SRCSETS.with(|n| n.set(n.get() + 1));
+        }
         if name == "open" {
             if let Some(open) = td_layout::StateProvider::details_open(self, id) {
                 return open.then_some("");
@@ -1725,19 +1813,17 @@ fn write_drawing(
     Ok(())
 }
 
-/// `id` listed in `pictures`, or counted in `past` beyond
+/// `id` listed in `pictures`, also counted in `past` beyond
 /// `MAX_PICTURES`.
 fn listed(
     pictures: &mut BudgetVec<NodeId>,
     past: &mut usize,
     id: NodeId,
 ) -> Result<(), BudgetError> {
-    if pictures.len() < crate::inline::MAX_PICTURES {
-        pictures.try_push(id)?;
-    } else {
+    if pictures.len() >= crate::inline::MAX_PICTURES {
         *past = past.saturating_add(1);
     }
-    Ok(())
+    pictures.try_push(id)
 }
 
 /// The last node of `id`'s subtree in tree order, `id` itself for a leaf.
@@ -1875,6 +1961,7 @@ pub(crate) mod tests {
     use super::*;
 
     thread_local! {
+        pub(crate) static SRCSETS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
         /// The ancestors `Tree::drawing` has walked on this thread.
         pub(crate) static ANCESTORS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
@@ -2459,6 +2546,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn image_comparison_visits_each_source_and_drawing_once() {
+        let source = format!(
+            "<picture><source srcset=a>{}<source sizes=80vw srcset=b><img src=c></picture>",
+            "<img src=d><picture><source srcset=e><img src=f></picture><svg></svg>".repeat(64)
+        );
+        let first = tree(&source);
+        let second = tree(&source);
+        assert_eq!(first.all_pictures().len(), 64 * 3 + 1);
+        SRCSETS.with(|n| n.set(0));
+        ANCESTORS.with(|n| n.set(0));
+        assert!(first.same_images(&second));
+        assert_eq!(SRCSETS.with(|n| n.get()), 2 * (64 * 3 + 3));
+        assert_eq!(ANCESTORS.with(|n| n.get()), 0);
+        assert!(!first.same_images(&tree(&source.replace("80vw", "90vw"))));
+    }
+
+    #[test]
     fn an_image_set_depends_on_its_sources_and_base() {
         let source="<base href=/x/><picture><source type=image/png srcset=p.png sizes=33vw><img src=y></picture><p>word";
         let first = tree(source);
@@ -2486,6 +2590,15 @@ pub(crate) mod tests {
             .map(|&id| tree.drawing_uses_variables(id))
             .collect();
         assert_eq!(flags, [true, false, true, false, true, true, false]);
+    }
+
+    #[test]
+    fn image_reuse_checks_inputs_after_the_mail_prefix() {
+        let many = "<img src=a>".repeat(crate::inline::MAX_PICTURES);
+        let before = tree(&format!("{many}<img src=first>"));
+        let after = tree(&format!("{many}<img src=second>"));
+        assert_eq!(before.pictures(), after.pictures());
+        assert!(!before.same_images(&after));
     }
 
     /// The pictures are the `img`s naming one and the inline drawings,
@@ -2527,6 +2640,8 @@ pub(crate) mod tests {
             "<svg width=1 height=1></svg>".repeat(most)
         ));
         assert_eq!(many.pictures().len(), most);
+        assert_eq!(many.all_pictures().len(), most + 4);
+        assert_eq!(many.src(many.all_pictures()[most + 3]), Some("z.png"));
         let past = Past {
             drawings: 1,
             linked: 1,

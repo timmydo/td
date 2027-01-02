@@ -169,8 +169,8 @@ impl<'a> Layout<'a> {
         // fixed across reuse. An unequal root list stays unequal.
         self.fixed_pictures = self.pictures.is_none()
             || self.previous.is_none_or(|old| {
-                old.pictures() != tree.pictures()
-                    || !old.pictures().iter().any(|&id| old.drawing(id))
+                old.all_pictures() != tree.all_pictures()
+                    || !old.all_pictures().iter().any(|&id| old.listed_drawing(id))
             });
         let pictures = self.pictures.filter(|_| same_images);
         let mut measure = measure_for(self.fonts, self.want, self.page);
@@ -615,8 +615,19 @@ mod tests {
 
     // Whether the tree matches exactly and whether it was publishable.
     fn measured(before: &str, after: &str, styles: bool, cancel: bool) -> (bool, bool) {
+        measure_with_pictures(before, after, styles, cancel, None)
+    }
+
+    fn measure_with_pictures(
+        before: &str,
+        after: &str,
+        styles: bool,
+        cancel: bool,
+        settled: Option<&str>,
+    ) -> (bool, bool) {
+        let extra = settled.unwrap_or_default();
         let source = format!(
-            r#"<style id=s>p{{color:red}}</style><p id=x>old</p><input id=q><img id=i src=pic><canvas id=c width=4 height=4></canvas><script>
+            r#"<style id=s>p{{color:red}}</style><p id=x>old</p><input id=q><img id=i src=pic>{extra}<canvas id=c width=4 height=4></canvas><script>
         const x=document.getElementById('x'), q=document.getElementById('q');
         x.textContent='new'; {before}
         x.offsetWidth;
@@ -627,6 +638,10 @@ mod tests {
         let script = page.child(SCRIPT).unwrap();
         let previous = td_html::document::parse(&source).unwrap();
         let previous = Tree::from_snapshot_with_edits(previous, &page, None, |_| None).unwrap();
+        let pictures = settled.map(|_| {
+            td_page::inline::Set::new(td_alloc::BudgetVec::new(&page).unwrap(), &page, 1 << 24)
+                .unwrap()
+        });
         let markup = BudgetShared::new(&page, BudgetString::copy(&page, &source).unwrap()).unwrap();
         let stopped = AtomicBool::new(false);
         let activity = Activity::new(Instant::now());
@@ -637,6 +652,7 @@ mod tests {
         };
         let mut layout = Layout::startup(&page, source.len(), None, want);
         layout.previous = Some(&previous);
+        layout.pictures = pictures.as_ref();
         host.layout = Some(layout);
         let options = EngineOptions {
             hash_key: [2, 3],
@@ -665,6 +681,16 @@ mod tests {
         }
         assert!(session.dirty());
         (measured == current, false)
+    }
+
+    #[test]
+    fn settled_sizes_require_remeasuring_drawings_past_the_mail_prefix() {
+        let pictures = format!(
+            "{}<svg><g><rect id=bar></rect></g></svg>",
+            "<img src=a>".repeat(td_page::inline::MAX_PICTURES)
+        );
+        let edit = "document.getElementById('bar').setAttribute('fill','red'); x.offsetWidth;";
+        assert!(measure_with_pictures("", edit, true, false, Some(&pictures)).0);
     }
 
     #[test]
@@ -698,6 +724,8 @@ mod tests {
             "group.remove();",
             "const box=document.createElement('div');document.body.appendChild(box);const root=box.attachShadow({mode:'open'}); svg.offsetWidth;root.appendChild(document.createElement('b'));",
             "svg.appendChild(document.createTextNode('direct'));",
+            "svg.appendChild(document.createTextNode('a'));svg.offsetWidth;svg.lastChild.data='b';",
+            "document.getElementById('c').getContext('2d').fillRect(0,0,4,4);",
             "svg.insertBefore(make('g'),group);svg.replaceChildren();",
             "const shadow=document.createElement('div');document.body.appendChild(shadow);x.offsetWidth;shadow.attachShadow({mode:'open'});",
             "svg.textContent='abc';",
