@@ -1371,6 +1371,7 @@ impl Tree {
                 !node
                     .element()
                     .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "picture")
+                    || self.rank(id) == NONE
                     || self.same_picture(other, id)
             })
     }
@@ -2640,6 +2641,42 @@ pub(crate) mod tests {
         }
         let ordinary = tree("<img srcset='a 2x'><img src=b><svg></svg>");
         assert_eq!(ordinary.picture_source_prefix(0), 3);
+    }
+
+    #[test]
+    fn image_comparison_ignores_picture_sources_outside_the_document() {
+        use td_html::document::mutable::{Fuel, MutableDocument};
+
+        let page = Budget::new(8 << 20).unwrap();
+        let limits = ParseLimits::default();
+        let markup = "<picture><source id=visible srcset=a><img src=x></picture>\
+                      <template><picture><source srcset=b><img src=y></picture></template>\
+                      <div id=host><picture><source id=hidden srcset=c><img src=z></picture></div>";
+        let first = tree(markup);
+        assert_eq!(first.all_pictures().len(), 2);
+        assert!(first.same_images(&tree(&markup.replace("srcset=b", "srcset=d"))));
+
+        let doc = parse_with_budget(markup, limits, &page).unwrap();
+        let mut live = MutableDocument::new(doc, limits).unwrap();
+        let project = |doc: &MutableDocument| {
+            Tree::from_snapshot(doc.snapshot(&page).unwrap(), &page).unwrap()
+        };
+        let initial = project(&live);
+        let hidden = initial.target("hidden").unwrap();
+        let visible = initial.target("visible").unwrap();
+        let mut fuel = Fuel::new(1 << 20);
+        live.replace_children(initial.target("host").unwrap(), None, &mut fuel)
+            .unwrap();
+        let before = project(&live);
+        assert_eq!(before.all_pictures().len(), 1);
+        live.set_attribute(hidden, "srcset", "e", &mut fuel)
+            .unwrap();
+        let after = project(&live);
+        assert!(before.same_images(&after));
+        assert!(after.same_images(&before));
+        live.set_attribute(visible, "srcset", "f", &mut fuel)
+            .unwrap();
+        assert!(!after.same_images(&project(&live)));
     }
 
     #[test]
