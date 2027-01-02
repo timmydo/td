@@ -6701,6 +6701,31 @@ mod tests {
         assert_eq!(glyphs(&out), "MonthYear");
     }
 
+    #[test]
+    fn a_wide_dialog_keeps_its_text_above_a_hard_ring_and_two_blurs() {
+        let page = laid(
+            "<body style='margin:0'><div style='margin:48px;background:white;\
+            width:640px;height:188px;border-radius:12px;\
+            box-shadow:0 0 0 1px #40506040,0 6px 12px -3px #2028300a,\
+            0 6px 18px #2028301f'>Settings<br>Labels</div>",
+        );
+        let mut view = frame();
+        view.pane.width = 800;
+        let memory = Budget::new(64 << 20).unwrap();
+        let mut out = Vec::new();
+        let painted = paint(
+            &page,
+            &mut measure(WANT),
+            &view,
+            view.pane,
+            &Marks::default(),
+            &mut Scratch::new(&memory),
+            &mut |d| out.push(d),
+        );
+        assert!(!painted.cut);
+        assert_eq!(glyphs(&out), "SettingsLabels");
+    }
+
     /// Shadows lie one over another, each at its share: two half-black
     /// rings make three quarters, and two soft layers a deeper shade than
     /// either. Where they leave the ground as it is, nothing is filled.
@@ -6820,9 +6845,9 @@ mod tests {
         let shadows = [10.0, 9.0, 8.0, 7.0, 6.0, 0.0].map(black_shadow);
         // Five reaches cut the row twice. Four corners share vertical
         // weights. Each cell has four left ends, a fifth corner
-        // sampled directly and the hard shadow below them.
+        // sampled directly and one test outside the hard shadow.
         let setup = 3 * 6 + 2 + 3 * 6 + 2 * 5;
-        let worked = setup + 4 * 48 + 2 * (4 * 21 + 80 + 16);
+        let worked = setup + 4 * 48 + 2 * (4 * 21 + 80 + 1);
         for available in [MAX_PAINT_WORK, worked - 1] {
             let mut out = Vec::new();
             let mut sink = |d| out.push(d);

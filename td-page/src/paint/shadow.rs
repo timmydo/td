@@ -104,6 +104,12 @@ impl Cast {
         let straight_to = b - bl.1.max(br.1);
         !(to <= from || (from >= straight_from && to <= straight_to))
     }
+    /// A hard shadow cannot cover any part of a pixel outside its box.
+    fn misses_pixel(&self, x: f64, y: f64) -> bool {
+        let [l, t, r, b] = self.shape;
+        self.sigma < 0.5 && (x + 0.5 <= l || x - 0.5 >= r || y + 0.5 <= t || y - 0.5 >= b)
+    }
+
     /// What the share at height `y` costs, in work units.
     fn cost(&self, y: f64) -> usize {
         if self.sigma < 0.5 {
@@ -508,6 +514,9 @@ fn cast_all(p: &mut Painter, casts: &[Option<Cast>], caster: &Caster, ground: Gr
             let centre = (x as f64 + stop as f64) / 2.0;
             let mut slots = cache.iter_mut();
             let colour = composed(casts, &ground, screen, |cast| {
+                if cast.misses_pixel(centre, sample) {
+                    return p.work(1).then_some(0.0);
+                }
                 let cached = if cast.sigma >= 0.5 && cast.integrated(sample) {
                     slots.next()
                 } else {
@@ -573,6 +582,36 @@ mod tests {
         assert_eq!(pill.share(-0.5, 20.5), 0.0);
         let edge = pill.share(100.5, 0.0);
         assert!(edge > 0.4 && edge < 0.6, "{edge}");
+    }
+
+    #[test]
+    fn a_hard_shadow_rejects_only_pixels_clear_of_its_box() {
+        let cast = Cast {
+            shape: [1.25, 2.25, 25.75, 20.75],
+            radii: [(4.0, 5.0); 4],
+            sigma: 0.25,
+            reach: 0.5,
+            colour: [0.0; 3],
+            alpha: 1.0,
+        };
+        for (x, y, dx, dy) in [
+            (0.75, 10.0, 0.25, 0.0),
+            (26.25, 10.0, -0.25, 0.0),
+            (10.0, 1.75, 0.0, 0.25),
+            (10.0, 21.25, 0.0, -0.25),
+        ] {
+            assert!(cast.misses_pixel(x, y));
+            assert_eq!(cast.share(x, y), 0.0);
+            assert!(!cast.misses_pixel(x + dx, y + dy));
+            assert_eq!(cast.share(x + dx, y + dy), 0.25);
+            let soft = Cast {
+                sigma: 0.5,
+                reach: REACH * 0.5,
+                ..cast
+            };
+            assert!(!soft.misses_pixel(x, y));
+            assert!(soft.share(x, y) > 0.0);
+        }
     }
 
     #[test]

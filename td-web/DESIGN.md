@@ -6755,7 +6755,10 @@ a list a unit an entry.
   spans) and a unit each place the row parts at, sorted, whether or
   not it samples a cell. Each sampled cell pays for each shadow's
   share. A rectangle costs 4 for its four erf, a hard shadow 16 for
-  its sampled rows. For each of the bottom four blurred corners, store
+  its sampled rows. In a row of cells a hard shadow costs just one
+  unit where its box misses the entire pixel. A blurred shadow can
+  still contribute beyond its box.
+  For each of the bottom four blurred corners, store
   the spans and vertical weights at the first cell of the row in
   fixed stack space, at 3 units per sample for a span and two erf.
   Each cell costs one unit plus one per four samples for accumulation
@@ -6763,8 +6766,8 @@ a list a unit an entry.
   round erf to the same limit (absolute argument at least 7). When
   both ends round to the same limit as each other, one unit suffices
   to return zero. Other layers and individual points on the box edge
-  still charge 80 units
-  a rounded corner, its 16 samples each a span and four erf.
+  still charge 80 units a rounded corner, its 16 samples each a span
+  and four erf.
   Making a box's shadows costs 3 a shadow that shows, though none of
   its rows meets the clip.
 - A box's gradients cost a unit a layer and a stop to make, whether
