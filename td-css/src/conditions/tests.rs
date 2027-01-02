@@ -154,6 +154,64 @@ fn supports_uses_property_grammar_and_boolean_not_unknown() {
         assert_eq!(supports_matches(q), Ok(false), "{q}");
     }
 }
+
+#[cfg(test)]
+mod selector_queries {
+    use super::*;
+
+    #[test]
+    fn require_one_fully_supported_complex_selector() {
+        for q in [
+            "selector(:popover-open)",
+            "SeLeCtOr( article:has(> button[popover]) + p::before )",
+            r"sele\63 tor(.tip:is(.a, .b):not(:hover))",
+            "(color:red) and (selector(:where(p, :checked)))",
+            "not selector(:future)",
+        ] {
+            assert_eq!(supports_matches(q), Ok(true), "{q}");
+        }
+        for q in [
+            "selector()",
+            "selector(p, a)",
+            "selector(> p)",
+            "selector(&)",
+            "selector(x|a)",
+            "selector(:unknown)",
+            "selector(::-webkit-unknown)",
+            "selector(::placeholder)",
+            "selector(p:is(:future, *))",
+            "selector(:not(:where(p, :is(.ok, :future))))",
+            "selector(:has(.a:has(.b)))",
+            "selector(button:where(p,))",
+            "not selector(:popover-open)",
+        ] {
+            assert_eq!(supports_matches(q), Ok(false), "{q}");
+        }
+        for q in ["selector(p)", "not selector(p)"] {
+            assert_eq!(media_matches(q, &Environment::default()), Ok(false), "{q}");
+        }
+    }
+
+    #[test]
+    fn propagate_limits_even_on_inactive_branches() {
+        let depth = crate::selectors::MAX_SELECTOR_DEPTH + 1;
+        let nested = format!(
+            "(color:red) or selector({}p{})",
+            ":is(".repeat(depth),
+            ")".repeat(depth)
+        );
+        assert_eq!(
+            supports_matches(&nested),
+            Err(Error::Limit("MAX_SELECTOR_DEPTH"))
+        );
+        let members = vec![".a"; crate::selectors::MAX_SELECTORS].join(",");
+        assert_eq!(
+            supports_matches(&format!("selector(:is({members}))")),
+            Err(Error::Limit("MAX_SELECTORS"))
+        );
+    }
+}
+
 #[test]
 fn query_bounds_apply_to_false_and_unknown_branches() {
     let env = Environment::default();

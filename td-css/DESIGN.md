@@ -459,10 +459,14 @@ not, false dominates and, true dominates or, and only a final true query
 matches. Unknown media types are false and can be negated. Invalid query
 members recover at the next top-level comma; an empty list matches. An
 and/or level cannot mix operators; a media-type suffix cannot have a
-top-level or. Supports uses boolean logic and queries exactly one
-implemented property/value declaration; unknown/general-enclosed syntax
-is false, including selector() queries. It tests computation grammar,
-not whether a layout engine exists. The public text entry points,
+top-level or. Supports uses boolean logic. Each test accepts one
+implemented property/value declaration or `selector()` with one
+complex selector (CSS Conditional Rules 4 §2). The selector compiler
+requires support recursively, including every argument of `:is()`
+and `:where()`. Inert pseudo-elements, invalid syntax and unknown
+features answer false. The usual selector and condition limits apply
+and refusals propagate. A support query tests the grammar without
+matching a document or running layout. The public text entry points,
 `conditions::media_matches`, `media_matches_with_budget` and
 `supports_matches`, have the same bounds and syntax handling used for
 compiled groups.

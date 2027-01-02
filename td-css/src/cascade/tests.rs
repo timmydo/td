@@ -973,6 +973,17 @@ fn relative_font_weights_and_keyword_sizes_follow_ua_tables() {
 }
 
 #[test]
+fn selector_queries_gate_the_popover_fallback_without_matching_a_node() {
+    let css = "p{color:blue}
+        @supports selector(:popover-open){p{color:red}}
+        @supports not selector(:popover-open){p{display:none}}
+        @supports selector(:is(p,:future)){p{color:blue}}";
+    let style = compute(css, "");
+    assert_eq!(style.get(Property::Color), Some(&red()));
+    assert_ne!(style.get(Property::Display), Some(&V::Keyword("none")));
+}
+
+#[test]
 fn inactive_at_rules_and_invalid_selector_lists_never_leak_styles() {
     let css =
         "@import 'x'; @media print{p{color:blue!important}} @supports(display:block){p{color:blue}}

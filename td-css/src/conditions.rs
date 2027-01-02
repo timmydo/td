@@ -324,6 +324,13 @@ fn condition(
     Ok(Some(result))
 }
 fn atom(v: &Component, env: Option<&Environment>, memory: &Budget) -> Result<Option<Truth>, Error> {
+    if let Component::Function { name, values } = v {
+        if env.is_none() && name.eq_ignore_ascii_case("selector") {
+            return Ok(Some(Truth::from(crate::selectors::SelectorList::supports(
+                values, memory,
+            )?)));
+        }
+    }
     let unknown = if env.is_some() {
         Truth::Unknown
     } else {

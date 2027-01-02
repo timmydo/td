@@ -256,12 +256,24 @@ impl Parent {
 struct CompileBudget {
     parent: Option<Parent>,
     relative_depth: Option<usize>,
+    support_query: bool,
     memory: Budget,
     members: usize,
     parts: usize,
 }
 
 impl CompileBudget {
+    fn new(memory: &Budget, parent: Option<Parent>, support_query: bool) -> Result<Self, Error> {
+        Ok(Self {
+            parent,
+            relative_depth: None,
+            support_query,
+            members: 0,
+            parts: 0,
+            memory: memory.try_clone()?,
+        })
+    }
+
     fn member(&mut self) -> Result<(), Error> {
         if self.members == MAX_SELECTORS {
             return Err(Error::Limit("MAX_SELECTORS"));
@@ -490,14 +502,19 @@ impl SelectorList {
             values,
             false,
             0,
-            &mut CompileBudget {
-                parent,
-                relative_depth: None,
-                members: 0,
-                parts: 0,
-                memory: memory.try_clone()?,
-            },
+            &mut CompileBudget::new(memory, parent, false)?,
         )
+    }
+
+    /// Conditional Rules 4 §2.1 requires every argument, even in :is().
+    pub(crate) fn supports(values: &[Component], memory: &Budget) -> Result<bool, Error> {
+        let mut budget = CompileBudget::new(memory, None, true)?;
+        budget.member()?;
+        match parse_complex(syntax::trim(values), 0, &mut budget) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) | Err(Error::InvalidSelector) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn specificities(&self) -> impl Iterator<Item = Specificity> + '_ {
@@ -586,7 +603,7 @@ fn parse_list(
         match parse_complex(syntax::trim(member), depth, budget) {
             Ok(Some(selector)) => selectors.try_push(selector)?,
             Ok(None) => {}
-            Err(Error::InvalidSelector) if forgiving => {}
+            Err(Error::InvalidSelector) if forgiving && !budget.support_query => {}
             Err(error) => return Err(error),
         }
     }
