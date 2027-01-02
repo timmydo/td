@@ -1024,9 +1024,12 @@ fn empty_live_gets_release_their_slots_without_reading() {
     const PAGE: &[u8] = br#"<title>Waiting</title><script>
       (async()=>{
         for(let i=0;i<6;i++) {
+          if((await fetch("/poll")).status!==202) throw 1;
+        }
+        for(let i=0;i<6;i++) {
           const response=await fetch("/poll");
           await response.body.getReader().closed;
-          if(response.bodyUsed) throw 1;
+          if(response.bodyUsed) throw 2;
         }
         document.title="Complete";
       })().catch(()=>document.title="Failed");
@@ -1044,7 +1047,10 @@ fn empty_live_gets_release_their_slots_without_reading() {
     let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
     web.placement(&compositor);
     web.until(&[("loading", "none"), ("title", "Complete - td-web")]);
-    assert_eq!(service.asked(), [HOME, POLL, POLL, POLL, POLL, POLL, POLL]);
+    let asked = service.asked();
+    assert_eq!(asked.len(), 13);
+    assert_eq!(asked[0], HOME);
+    assert!(asked[1..].iter().all(|url| url == POLL));
     web.request(&["action", "close"]);
     assert!(web.finish());
     compositor.stop();

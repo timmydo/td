@@ -72,10 +72,14 @@ fn a_live_empty_body_can_close_without_a_pull_and_release_the_slot() {
           for(let i=0;i<6;i++){
             const r=await fetch("poll");
             if(r.status!==202 || r.body===null) throw 1;
-            const reader=r.body.getReader();
+            const twin=r.clone();
+            const reader=r.body.getReader(), other=twin.body.getReader();
             await reader.closed;
+            await other.closed;
             reader.releaseLock();
-            if(r.bodyUsed || (await r.clone().text())!=="" || !(await r.body.getReader().read()).done) throw 2;
+            other.releaseLock();
+            if(r.bodyUsed || twin.bodyUsed || (await twin.text())!=="")throw 2;
+            if((await r.clone().text())!=="" || !(await r.body.getReader().read()).done)throw 3;
             x.textContent+=i;
           }
         })().catch(e=>x.textContent+="error");
@@ -105,6 +109,45 @@ fn a_live_empty_body_can_close_without_a_pull_and_release_the_slot() {
             .unwrap());
     }
     assert_timer_text(&mut s, ".012345");
+}
+
+#[test]
+fn a_nonempty_live_body_still_needs_a_pull_to_end() {
+    let mut host = Clock::default();
+    let mut s = page(
+        r#"<p id=x>.</p><script>
+        const x=document.querySelector("p");
+        fetch("path").then(async r=>{
+            const reader=r.body.getReader();
+            x.textContent+=(await reader.read()).value[0];
+            setTimeout(async()=>{
+                const end=await reader.read();
+                if(end.done) x.textContent+="!";
+            });
+        });
+    </script>"#,
+        &mut host,
+    );
+    let req = s.take_fetch().unwrap();
+    let ticket = &req.ticket;
+    assert!(s.deliver_reply(&mut host, ticket, stream()).unwrap());
+    assert!(ticket.wants_chunk());
+    assert!(s
+        .deliver_reply(&mut host, ticket, FetchReply::Chunk(b"A"))
+        .unwrap());
+    assert_timer_text(&mut s, ".65");
+    assert!(!ticket.wants_chunk());
+    assert!(!s
+        .deliver_reply(&mut host, ticket, FetchReply::Chunk(&[]))
+        .unwrap());
+    assert!(!ticket.cancelled());
+    s.run_due_timer(&mut host).unwrap();
+    assert!(ticket.wants_chunk());
+    assert!(s
+        .deliver_reply(&mut host, ticket, FetchReply::Chunk(&[]))
+        .unwrap());
+    assert!(ticket.cancelled());
+    assert_timer_text(&mut s, ".65!");
 }
 
 #[test]

@@ -154,6 +154,7 @@ fn serve(
             let preflight = method == "OPTIONS";
             asked.lock().unwrap().push((url.clone(), method, sent));
             let (status, kind, body) = match pages.iter().find(|(at, _, _)| *at == url) {
+                Some(("https://example.org/poll", kind, body)) => (202, *kind, body.as_slice()),
                 Some((_, kind, body)) => (200, *kind, body.as_slice()),
                 None => (404, "text/plain", &b"not here"[..]),
             };
