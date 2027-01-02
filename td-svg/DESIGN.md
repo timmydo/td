@@ -56,7 +56,8 @@ refusals in `Markup`.
 
 `Options` has six fields:
 - `labels` optionally supplies the 8 by 16 bitmap rows of printable
-  ASCII in order, from space to tilde. The default supplies none.
+  ASCII in order, from space to tilde, most significant bit on the
+  left. The default supplies none.
 - `color`: the `color` property's value at the root, which
   `currentColor` resolves to. It is black for an `<img>` picture, and
   the element's own computed `color` for an inline `<svg>`
@@ -369,8 +370,9 @@ the height is one for every width; an index finds them (§7).
   contributes one rectangle for each contiguous run of ink. The whole
   path takes the element's paint, opacity, clip and transform like a
   basic shape. It can be drawn through use, but cannot define a clip.
-  Other scalars take the question mark cell. Runs past 256 cells draw
-  nothing. At four runs per row a shape can thus reach at most 65,536
+  Other scalars take the question mark cell. Runs past
+  `MAX_LABEL_CELLS` draw nothing. At four runs per row a shape can
+  thus reach at most 65,536
   rectangle edges before stroking.
 - `defs`, `symbol`, `clipPath`, `linearGradient` and `radialGradient`
   draw only when referenced.
@@ -565,6 +567,7 @@ These bound one reference, or how a shape is drawn, and refuse nothing:
 | `MAX_USE_DEPTH`      | 8     | `use` inside `use`; a branch deeper is not drawn |
 | `MAX_GRADIENT_CHAIN` | 4     | a gradient's `href` chain; longer is broken      |
 | `MAX_DASHES`         | 16    | values in one dash array; more is ignored        |
+| `MAX_LABEL_CELLS`    | 256   | cells per text run, longer runs draw nothing     |
 | `MAX_CLIP_NEST`      | 4     | clips a shape is drawn through; more not drawn   |
 | `MAX_LAYERS`         | 2     | open layers; deeper opacity is folded (§4)       |
 

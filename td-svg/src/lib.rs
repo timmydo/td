@@ -74,6 +74,9 @@ pub const MAX_CLIP_WORK: usize = 1 << 18;
 /// The most values one `stroke-dasharray` gives, before an odd count is
 /// repeated; more is invalid, and the declaration is ignored.
 pub const MAX_DASHES: usize = 16;
+/// At most four ink runs per row, sixteen rows and four edges per run
+/// must fit the painter's 65,536 edges for one fill.
+pub const MAX_LABEL_CELLS: usize = 256;
 /// The most selectors in every `<style>` together.
 pub const MAX_SELECTORS: usize = 4096;
 /// The deepest group opacity is drawn in a layer of its own; deeper it is

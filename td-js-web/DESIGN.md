@@ -1652,9 +1652,14 @@ control, custom element and script registration as createElement. Before applyin
 [qualified names](https://dom.spec.whatwg.org/#validate-and-extract).
 Bad syntax raises InvalidCharacterError, an invalid namespace combination
 raises NamespaceError and valid unsupported names raise TypeError.
-Parsed and constructed elements expose namespaceURI. SVGElement
-and SVGSVGElement share the ordinary element bindings and report
-ownerSVGElement within consecutive SVG ancestors. The inline painter
+Parsed and constructed elements expose namespaceURI. SVGElement and
+its subclasses share the ordinary element bindings and report
+ownerSVGElement within consecutive SVG ancestors. Even without host
+geometry, SVGTextElement inherits through SVGTextContentElement and
+SVGGraphicsElement. SVGRectElement, SVGCircleElement, SVGEllipseElement
+and SVGLineElement inherit through SVGGeometryElement and
+SVGGraphicsElement. SVGSVGElement inherits directly from SVGElement
+because the root has no supported object bounds. The inline painter
 skips subtrees whose names would change when parsed as SVG in HTML.
 The normal mutation budgets cover geometry, transform, viewBox,
 paint and gradient stops, visibility and clipping, and the text,
@@ -2419,8 +2424,9 @@ units from the current DOM via td-svg's bounded object measurement
 (td-svg/DESIGN.md §2), independent of the host's HTML layout cache.
 getBBox returns a fresh DOMRect and uses the fill box only. Options,
 group and path bounds and full font metrics are outside the subset.
-Work including a refusal is charged to the binding. A work refusal
-raises RangeError and allocation failure terminates the task.
+Work including a refusal is charged to the binding. Measurement limits
+including style nesting raise RangeError. Allocation failure terminates
+the task.
 
 The host receives a LayoutSource with read-only access to live control
 state and a private snapshot for layout. It cannot publish a partial

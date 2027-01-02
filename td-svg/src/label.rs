@@ -20,7 +20,7 @@ pub fn object_bounds(
 
 /// Size in user units, including when the text has no ink or is empty.
 pub fn label_font_size(element: &Element, memory: &Budget) -> (Result<f64, Error>, u64) {
-    measure(|work| metrics(element, memory, work).map(|(size, _)| size))
+    measure(|work| metrics(element, memory, work, false).map(|(size, _)| size))
 }
 
 fn measure<T>(read: impl FnOnce(&Work) -> Result<T, Error>) -> (Result<T, Error>, u64) {
@@ -111,15 +111,24 @@ fn css_size(value: &Component) -> Option<f64> {
     (size >= 0.0 && size.is_finite()).then_some(number::clamp(size))
 }
 
-fn metrics(element: &Element, memory: &Budget, work: &Work) -> Result<(f64, f64), Error> {
+fn metrics(
+    element: &Element,
+    memory: &Budget,
+    work: &Work,
+    with_anchor: bool,
+) -> Result<(f64, f64), Error> {
     let mut size = attribute::get(element, "font-size", work)?
         .and_then(number::length)
         .map(|n| n.of(16.0))
         .filter(|s| *s >= 0.0)
         .unwrap_or(16.0);
-    let mut align = attribute::get(element, "text-anchor", work)?
-        .and_then(|s| anchor(s.trim()))
-        .unwrap_or(0.0);
+    let mut align = if with_anchor {
+        attribute::get(element, "text-anchor", work)?
+            .and_then(|s| anchor(s.trim()))
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
     if let Some(text) = attribute::get(element, "style", work)? {
         let declarations =
             syntax::parse_declarations_with_budget(text, memory).map_err(style::css)?;
@@ -133,7 +142,8 @@ fn metrics(element: &Element, memory: &Budget, work: &Work) -> Result<(f64, f64)
                     size = px;
                     size_important = d.important();
                 }
-            } else if d.name().eq_ignore_ascii_case("text-anchor")
+            } else if with_anchor
+                && d.name().eq_ignore_ascii_case("text-anchor")
                 && (d.important() || !align_important)
             {
                 if let Component::Token(Token::Ident(word)) = value {
@@ -155,7 +165,7 @@ fn run(
     memory: &Budget,
     work: &Work,
 ) -> Result<(Rect, usize), Error> {
-    let (size, align) = metrics(element, memory, work)?;
+    let (size, align) = metrics(element, memory, work, true)?;
     let mut count = 0usize;
     cells(doc, id, work, |_| {
         count += 1;
@@ -228,7 +238,7 @@ pub(crate) fn outline(
     let work = sink.work;
     let (rect, count) = run(doc, id, element, memory, work)?;
     // At most four runs of ink on each of sixteen rows in a cell.
-    if count > 256 || rect.height <= 0.0 || rect.width <= 0.0 {
+    if count > crate::MAX_LABEL_CELLS || rect.height <= 0.0 || rect.width <= 0.0 {
         return Ok(());
     }
     let px = f64::from(rect.height) / 16.;

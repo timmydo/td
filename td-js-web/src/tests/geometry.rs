@@ -61,6 +61,37 @@ fn svg_text_counts_scalars_and_collapses_across_spans() {
 }
 
 #[test]
+fn svg_measurement_limits_can_be_caught_without_laying_out_the_page() {
+    let mut h = Layout::default();
+    let page = format!(
+        r#"<svg><text id="long">{}</text>
+         <text id="deep" style="font-size:{}1px{}">ok</text></svg>"#,
+        "a".repeat(td_svg::MAX_BOUNDS_WORK as usize),
+        "calc(".repeat(td_css::MAX_NESTING + 1),
+        ")".repeat(td_css::MAX_NESTING + 1)
+    );
+    let s = start(
+        &mut h,
+        &(page
+            + r#"<script>
+        for (const id of ["long","deep"]) {
+            const t=document.getElementById(id);
+            let caught=0;
+            try{t.getBBox()}catch(e){if(e instanceof RangeError)caught++}
+            try{t.getComputedTextLength()}catch(e){if(e instanceof RangeError)caught++}
+            if(caught!==2)throw id;
+            t.removeAttribute("style");
+            t.textContent="ok";
+            if(t.getComputedTextLength()!==16)throw 3;
+        }
+        </script>"#),
+    )
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    assert!(h.versions.is_empty());
+}
+
+#[test]
 fn svg_measurements_require_host_geometry() {
     let mut h = Layout {
         disable_geometry: true,

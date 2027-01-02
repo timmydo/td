@@ -990,6 +990,7 @@ const SVG_STORAGE_SOURCES: &[&str] = &[
     "td-svg/src/attribute.rs",
     "td-svg/src/build.rs",
     "td-svg/src/index.rs",
+    "td-svg/src/label.rs",
     "td-svg/src/model.rs",
     "td-svg/src/number.rs",
     "td-svg/src/path.rs",

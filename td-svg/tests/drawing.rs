@@ -40,6 +40,39 @@ fn object_bounds_charge_even_a_refused_text_run() {
     assert_eq!(spent, MAX_BOUNDS_WORK);
 }
 
+#[test]
+fn empty_label_size_charges_only_the_properties_it_needs() {
+    let b = budget();
+    let huge = "a".repeat(MAX_BOUNDS_WORK as usize);
+    let doc = td_html::document::parse(&format!(
+        "<svg><text font-size='12' style='font-size:9px' text-anchor='{huge}'></text>\
+         <text font-size='{huge}'></text></svg>"
+    ))
+    .unwrap();
+    let mut labels = doc
+        .nodes()
+        .filter_map(|(_, node)| node.element())
+        .filter(|e| e.name.as_str() == "text");
+    let (answer, spent) = label_font_size(labels.next().unwrap(), &b);
+    assert_eq!(answer.unwrap(), 9.);
+    assert!(spent > 0 && spent < MAX_BOUNDS_WORK);
+    let (answer, spent) = label_font_size(labels.next().unwrap(), &b);
+    assert!(matches!(answer, Err(Error::Limit(Limit::Work))));
+    assert_eq!(spent, MAX_BOUNDS_WORK);
+}
+
+#[test]
+fn labels_do_not_supply_clip_shapes_even_with_a_face() {
+    let markup = svg("<defs><text id='word'>A</text></defs>\
+        <clipPath id='c'><text>A</text><use href='#word'/><rect width='3' height='4'/></clipPath>\
+        <rect width='10' height='10' clip-path='url(#c)'/>");
+    let drawing = parse(&markup, &budget(), label_options()).unwrap();
+    let uses = clip_uses(&drawing, &shapes(&drawing)[0]);
+    let clip = drawing.clip(uses[0].clip).unwrap();
+    let parts = drawing.clip_shapes(clip.shapes);
+    assert_eq!(parts.len(), 1);
+}
+
 fn label_options() -> Options {
     static FACE: LabelFace = {
         let mut face = [[0; 16]; 95];
@@ -75,14 +108,14 @@ fn labels_in_a_switch_require_a_face_and_reuse_geometry_across_uses() {
 fn labels_charge_the_face_and_leave_the_rest_of_the_drawing_at_the_cell_bound() {
     let markup = svg(&format!(
         "<text>{}</text><text>{}</text><rect width='2' height='1'/>",
-        "A".repeat(256),
-        "A".repeat(257)
+        "A".repeat(MAX_LABEL_CELLS),
+        "A".repeat(MAX_LABEL_CELLS + 1)
     ));
     let (read, spent) = parse_spent(&markup, &budget(), label_options());
     let drawing = read.unwrap();
     assert_eq!(shapes(&drawing).len(), 2);
-    assert_eq!(shapes(&drawing)[0].path.len, 256 * 10);
-    assert!(spent >= 256 * 8 * 16);
+    assert_eq!(shapes(&drawing)[0].path.len as usize, MAX_LABEL_CELLS * 10);
+    assert!(spent >= MAX_LABEL_CELLS as u64 * 8 * 16);
     let opts = Options {
         max_work: spent - 1,
         ..label_options()
